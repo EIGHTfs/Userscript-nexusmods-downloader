@@ -2,7 +2,7 @@
 // @name         Nexus Mods 增强（下载增强版）
 // @name:en      Nexus Mods Enhancer (Download Enhanced)
 // @namespace    nexusmods-enhancer-e8
-// @version      1.7.6
+// @version      1.7.7
 // @description  下载增强：按 mod 归档到「游戏名/Mod名」目录，断点续传、总进度条与单文件进度、已下载标记、图片单独下载、合集批量下载、脚本设置面板。另含原作的列表增强（80 条/页、9 种排序、中文筛选）、界面中文化与 AI 翻译分析。
 // @description:en  Download enhancements: per-mod folders under game/mod name, resumable downloads, total and per-file progress, downloaded markers, separate image download, collection batch download, settings panel. Also includes the original list enhancements (80 per page, 9 sort modes, Chinese filters), localized UI, and AI translation/analysis.
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
@@ -37,7 +37,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.7.6';
+    const VERSION = '1.7.7';
     const API = 'https://api.nexusmods.com/v2/graphql';
     const LOG_PREFIX = '[N网增强]';
     const AI_DEFAULT_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -1542,6 +1542,22 @@
             '    </div>',
             '  </details>',
 
+            // 调试分组：放一些只影响显示、不影响实际功能的小工具
+            '  <details class="nme-cfg-group" data-sec="debug">',
+            '    <summary class="nme-cfg-section">调试</summary>',
+            '    <div class="nme-cfg-row">',
+            '      <span class="nme-cfg-label">角色徽章预览</span>',
+            '      <select id="nme-cfg-rolepreview" class="nme-cfg-num">',
+            '        <option value="">真实身份</option>',
+            '        <option value="Member">Member</option>',
+            '        <option value="Supporter">Supporter</option>',
+            '        <option value="Premium Member">Premium Member</option>',
+            '        <option value="Mod Author">Mod Author</option>',
+            '      </select>',
+            '    </div>',
+            '    <div class="nme-ai-modal-help">仅切换面板顶部用户徽章的配色，不改任何实际身份与功能；刷新页面即恢复真实身份。</div>',
+            '  </details>',
+
             '  <div class="nme-ai-modal-foot">',
             '    <span id="nme-cfg-status" class="nme-ai-status"></span>',
             '    <button id="nme-cfg-cancel" class="nme-ai-btn" type="button">取消</button>',
@@ -1700,6 +1716,16 @@
                 btn.disabled = false;
             }
         });
+
+        // 调试：角色徽章预览（只改配色，不持久化，刷新即恢复真实身份）
+        const rolePreviewEl = pick('#nme-cfg-rolepreview');
+        if (rolePreviewEl) {
+            rolePreviewEl.value = dlRolePreview;
+            rolePreviewEl.addEventListener('change', function () {
+                dlRolePreview = rolePreviewEl.value;
+                refreshPanelBadges();
+            });
+        }
 
         // 从 AI 相关入口打开时，先展开 AI 分组再滚过去，否则折叠状态下根本看不到输入框
         if (focusSection === 'ai') {
@@ -3251,6 +3277,31 @@
     const DL_ROOT_BUTTON_HTML =
         '<button id="nme-dl-root-btn" class="nme-dl-btn" type="button">选择保存目录</button>';
 
+    // 预览用：强制指定一个角色，仅本机生效，用来查看不同身份的徽章配色
+    let dlRolePreview = '';
+
+    /**
+     * 当前登录用户的身份文案（用户菜单里的 Member / Premium Member / Supporter …）。
+     * 预览模式下返回被强行指定的值。
+     */
+    function pickViewerRole() {
+        if (dlRolePreview) return dlRolePreview;
+        const node = document.querySelector('.user-profile-menu-role');
+        return node ? (node.textContent || '').trim() : '';
+    }
+
+    /**
+     * 把身份文案归到四个配色档。
+     * 用「包含」而不是全等：站点文案可能是 Member / Premium Member / Supporter 等变体。
+     */
+    function roleBadgeKind(roleText) {
+        const text = String(roleText || '').toLowerCase();
+        if (text.indexOf('premium') >= 0) return 'premium';
+        if (text.indexOf('supporter') >= 0) return 'supporter';
+        if (text.indexOf('author') >= 0) return 'author';
+        return 'member';
+    }
+
     /**
      * 当前登录用户名。
      * 取自导航栏用户菜单的 .user-profile-menu-username（任意页面都存在）；
@@ -3276,17 +3327,35 @@
         return list.map(function (badge) {
             const kind = badge.kind || 'mod';
             const full = badge.title || badge.text;
+            const roleClass = badge.role ? ' nme-role-' + badge.role : '';
             return '<span' + (badge.id ? ' id="' + badge.id + '"' : '') +
-                ' class="nme-dl-badge nme-dl-badge-' + kind + '" title="' + escapeHtml(full) + '">' +
-                escapeHtml(badge.text) + '</span>';
+                ' class="nme-dl-badge nme-dl-badge-' + kind + roleClass + '" title="' +
+                escapeHtml(full) + '">' + escapeHtml(badge.text) + '</span>';
         }).join('');
     }
 
-    /** 徽章默认数据源：mod 名（取页面标题）+ 当前登录用户名 */
+    /** 重新渲染已挂载的徽章（预览角色后立即生效，不用刷新页面） */
+    function refreshPanelBadges() {
+        const fabTitle = document.getElementById('nme-fab-title');
+        if (fabTitle) fabTitle.innerHTML = renderPanelBadges(panelBadgesFromPage('N网 下载'));
+        // 详情页面板的 head；合集页的 head 里有动态 id（合集名），跳过错开
+        const heads = document.querySelectorAll('#nme-dl-bar .nme-dl-head');
+        for (let i = 0; i < heads.length; i++) {
+            if (heads[i].querySelector('#nme-dl-sub')) continue;
+            heads[i].innerHTML = renderPanelBadges(panelBadgesFromPage('N网 下载'));
+        }
+    }
+
+    /** 徽章默认数据源：mod 名（取页面标题）+ 当前登录用户名（带身份配色） */
     function panelBadgesFromPage(fallbackModName) {
+        const userName = pickViewerName();
         return [
             { text: pickModTitleFromDom() || fallbackModName || '', kind: 'mod' },
-            { text: pickViewerName(), kind: 'user' }
+            {
+                text: userName,
+                kind: 'user',
+                role: roleBadgeKind(pickViewerRole())
+            }
         ];
     }
 
@@ -5159,7 +5228,13 @@
             '  white-space:nowrap;font-size:.75rem;padding:.15rem .45rem;border-radius:.3rem;',
             '  border:1px solid rgba(255,255,255,.18);vertical-align:middle;}',
             '.nme-dl-badge-mod{font-weight:600;margin-right:.35rem;}',
-            '.nme-dl-badge-user{opacity:.72;}',
+            '.nme-dl-badge-user{opacity:.95;}',
+            // 用户徽章按身份配色：普通会员中性灰白、Supporter 青绿、Premium 紫、作者蓝。
+            // 身份文案取自用户菜单的 .user-profile-menu-role，未识别的一律走 member 档。
+            '.nme-role-member{color:#d8d8dd;border-color:rgba(255,255,255,.28);background:rgba(255,255,255,.06);}',
+            '.nme-role-supporter{color:#4db6ac;border-color:rgba(77,182,172,.5);background:rgba(77,182,172,.12);}',
+            '.nme-role-premium{color:#a78bfa;border-color:rgba(167,139,250,.5);background:rgba(167,139,250,.14);}',
+            '.nme-role-author{color:#60a5fa;border-color:rgba(96,165,250,.5);background:rgba(96,165,250,.12);}',
             '#nme-dl-bar .nme-dl-head{display:flex;align-items:baseline;gap:.55rem;flex-wrap:wrap;}',
             '#nme-dl-bar .nme-dl-title{font-weight:700;color:#d34a4a;}',
             '#nme-dl-bar .nme-dl-sub{font-size:.75rem;opacity:.6;}',
@@ -5654,6 +5729,7 @@
             });
 
             reg('归档下载：自测能否自动建文件夹', runArchiveSelfTest);
+
 
             reg('下载历史：重新检查更新', function () {
                 if (mountHistoryCheck()) {
