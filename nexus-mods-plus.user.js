@@ -2,7 +2,7 @@
 // @name         Nexus Mods 增强（下载增强版）
 // @name:en      Nexus Mods Enhancer (Download Enhanced)
 // @namespace    nexusmods-enhancer-e8
-// @version      1.7.5
+// @version      1.7.6
 // @description  下载增强：按 mod 归档到「游戏名/Mod名」目录，断点续传、总进度条与单文件进度、已下载标记、图片单独下载、合集批量下载、脚本设置面板。另含原作的列表增强（80 条/页、9 种排序、中文筛选）、界面中文化与 AI 翻译分析。
 // @description:en  Download enhancements: per-mod folders under game/mod name, resumable downloads, total and per-file progress, downloaded markers, separate image download, collection batch download, settings panel. Also includes the original list enhancements (80 per page, 9 sort modes, Chinese filters), localized UI, and AI translation/analysis.
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
@@ -37,7 +37,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.7.5';
+    const VERSION = '1.7.6';
     const API = 'https://api.nexusmods.com/v2/graphql';
     const LOG_PREFIX = '[N网增强]';
     const AI_DEFAULT_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -1259,7 +1259,15 @@
         }
         const titles = { ai: 'N网 AI · 翻译与分析', dl: 'N网 下载 · 文件与直链' };
         const t = $('#nme-fab-title');
-        if (t) t.textContent = titles[sec] || '';
+        if (t) {
+            if (sec === FAB_SEC_DL) {
+                // 浮层里面板自己的 head 被 CSS 隐藏（避免双重标题），
+                // 所以徽章渲染在这里，与面板 head 共用 renderPanelBadges
+                t.innerHTML = renderPanelBadges(panelBadgesFromPage('N网 下载'));
+            } else {
+                t.textContent = titles[sec] || '';
+            }
+        }
         const btns = $('#nme-fab-btns');
         if (btns) {
             const ba = btns.querySelector('#nme-fab-ai');
@@ -3258,6 +3266,31 @@
     }
 
     /**
+     * 标题区徽章的统一渲染。
+     * 浮动坞标题（#nme-fab-title）与面板 head（.nme-dl-head）共用这一处，
+     * 否则两处各写一套，改了一边另一边不生效。
+     */
+    function renderPanelBadges(badges) {
+        const list = (badges || []).filter(function (b) { return b && b.text; });
+        if (!list.length) return '';
+        return list.map(function (badge) {
+            const kind = badge.kind || 'mod';
+            const full = badge.title || badge.text;
+            return '<span' + (badge.id ? ' id="' + badge.id + '"' : '') +
+                ' class="nme-dl-badge nme-dl-badge-' + kind + '" title="' + escapeHtml(full) + '">' +
+                escapeHtml(badge.text) + '</span>';
+        }).join('');
+    }
+
+    /** 徽章默认数据源：mod 名（取页面标题）+ 当前登录用户名 */
+    function panelBadgesFromPage(fallbackModName) {
+        return [
+            { text: pickModTitleFromDom() || fallbackModName || '', kind: 'mod' },
+            { text: pickViewerName(), kind: 'user' }
+        ];
+    }
+
+    /**
      * 下载面板外壳：统一 title / 副标题 / 按钮区 / 状态行 的拼装。
      * 详情页与合集页只有「按钮清单、内容区、标题」不同，结构与容器都一致，
      * 抽出来避免两处各维护一套相同骨架（改样式或加通用控件时会漏改其中一边）。
@@ -3269,13 +3302,7 @@
         // 优先用徽章（mod 名 / 用户名）；没有徽章数据时退回原标题+副标题
         const badges = (opts.badges || []).filter(function (b) { return b && b.text; });
         if (badges.length) {
-            badges.forEach(function (badge) {
-                const kind = badge.kind || 'mod';
-                const full = badge.title || badge.text;
-                lines.push('  <span' + (badge.id ? ' id="' + badge.id + '"' : '') +
-                    ' class="nme-dl-badge nme-dl-badge-' + kind + '" title="' +
-                    escapeHtml(full) + '">' + escapeHtml(badge.text) + '</span>');
-            });
+            lines.push('  ' + renderPanelBadges(badges));
         } else {
             lines.push('  <span class="nme-dl-title">' + opts.title + '</span>');
             lines.push(opts.subtitleId
@@ -3307,10 +3334,7 @@
         if (!sec) return;
 
         const bar = buildDownloadPanel({
-            badges: [
-                { text: pickModTitleFromDom() || ('mod #' + ctx.modId), kind: 'mod' },
-                { text: pickViewerName(), kind: 'user' }
-            ],
+            badges: panelBadgesFromPage('mod #' + ctx.modId),
             actions: [
                 '<button id="nme-dl-refresh" class="nme-dl-btn" type="button">刷新文件列表</button>',
                 DL_FOLDER_TOGGLE_HTML,
@@ -5131,11 +5155,11 @@
             '#nme-dl-bar{margin:1rem 0;padding:.8rem .95rem;border:1px solid rgba(255,255,255,.16);',
             '  border-radius:.6rem;background:rgba(255,255,255,.04);}',
             // 标题区的两块徽章：mod 名 + 当前登录用户名
-            '#nme-dl-bar .nme-dl-badge{display:inline-block;max-width:60%;overflow:hidden;text-overflow:ellipsis;',
+            '.nme-dl-badge{display:inline-block;max-width:60%;overflow:hidden;text-overflow:ellipsis;',
             '  white-space:nowrap;font-size:.75rem;padding:.15rem .45rem;border-radius:.3rem;',
             '  border:1px solid rgba(255,255,255,.18);vertical-align:middle;}',
-            '#nme-dl-bar .nme-dl-badge-mod{font-weight:600;margin-right:.35rem;}',
-            '#nme-dl-bar .nme-dl-badge-user{opacity:.72;}',
+            '.nme-dl-badge-mod{font-weight:600;margin-right:.35rem;}',
+            '.nme-dl-badge-user{opacity:.72;}',
             '#nme-dl-bar .nme-dl-head{display:flex;align-items:baseline;gap:.55rem;flex-wrap:wrap;}',
             '#nme-dl-bar .nme-dl-title{font-weight:700;color:#d34a4a;}',
             '#nme-dl-bar .nme-dl-sub{font-size:.75rem;opacity:.6;}',
