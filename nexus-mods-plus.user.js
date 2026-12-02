@@ -2395,6 +2395,7 @@
      */
     async function beginResumeFetch(url, offset, record, say) {
         dlVisibilityController = new AbortController();
+        dlAbortReason = '';
         const headers = {};
         if (offset > 0) headers['Range'] = 'bytes=' + offset + '-';
         const response = await dlFetchForDownload(url, {
@@ -2445,6 +2446,14 @@
         let written = offset;
         let sinceClose = 0;
         let lastCloseAt = Date.now();
+        // 停滞看门狗：read() 挂起时事件循环仍能跑，所以定时器可以在这里主动掐断请求，
+        // 让 read 抛 AbortError 退出循环；判据只看「有没有字节推进」。
+        let lastAdvanceAt = Date.now();
+        const watchdog = setInterval(function () {
+            if (isStalled(lastAdvanceAt, Date.now())) {
+                dlAbortCurrentFetch('stall');
+            }
+        }, DL_STALL_CHECK_MS);
         let writable = await dlOpenWritable(dirHandle, fileName, offset);
         try {
             if (!response.body || typeof response.body.getReader !== 'function') {
@@ -2464,6 +2473,7 @@
                     await writable.write(value);
                     written += value.byteLength;
                     sinceClose += value.byteLength;
+                    lastAdvanceAt = Date.now();
                     if (typeof onProgress === 'function') onProgress({ loaded: written, total: total });
                     // 两个条件任一满足就落盘：
                     //   · 写满 4MB —— 快网速下按体积分块，避免 close 次数过多；
@@ -2486,6 +2496,8 @@
                 dlResumeSave(resumeKey, { fileName: fileName, offset: written, total: total });
             }
             throw streamError;
+        } finally {
+            clearInterval(watchdog);
         }
         return written;
     }
@@ -2612,8 +2624,14 @@
     // 回到前台再重入一次就是从 offset 接着下，用户看不到失败。
 
     /** 主动中止当前下载请求（仅用于切后台场景） */
-    function dlAbortCurrentFetch() {
+    // 上一次主动中止的原因：'visibility'（切后台）/ 'stall'（网速卡死）
+    // 两者都需要 abort 当前请求，但后续处理完全不同：
+    //   切后台 → 等页面可见再重试；卡死 → 立刻退避重试（此时页面本来就可见）。
+    let dlAbortReason = '';
+
+    function dlAbortCurrentFetch(reason) {
         if (!dlVisibilityController) return;
+        dlAbortReason = reason || 'visibility';
         try { dlVisibilityController.abort(); } catch (ignored) { /* 已结束就忽略 */ }
     }
 
@@ -2652,6 +2670,13 @@
             try {
                 return await fn();
             } catch (err) {
+                // 卡死导致的主动中止：页面本来就可见，不该走「等可见」分支，
+                // 直接标记成可重试错误抛给上层，由它退避后重新发起（断点会续上）
+                if (dlIsAbortError(err) && dlAbortReason === 'stall') {
+                    const stallError = new Error('下载停滞（' + Math.round(DL_STALL_MS / 1000) + ' 秒无进展）');
+                    stallError.isStall = true;
+                    throw stallError;
+                }
                 if (!dlIsAbortError(err)) {
                     // 非中止类错误：如果页面此刻不可见，多半是浏览器冻结导致的，
                     // 按「暂停」处理等回前台重试，别把「网络错误」直接甩给用户。
@@ -2983,11 +3008,24 @@
         };
         // 文件系统通道由本页自己发请求，切后台会被冻结 → 用守卫优雅暂停并在回前台自动续；
         // 浏览器下载通道（GM_download）由浏览器进程管理，后台照常下，不需要守卫。
-        const put = opts.rootHandle
-            ? await dlRunWithVisibilityGuard(function () {
-                return archivePutFile(folder, fileName, url, putOptions);
-            }, log)
-            : await archivePutFile(folder, fileName, url, putOptions);
+        // 卡死自动重试：每次重试都重新走 archivePutFile，
+        // 断点记录还在，所以会从上次落盘的位置接着下，而不是从头来。
+        let put = null;
+        for (let attempt = 0; ; attempt++) {
+            try {
+                put = opts.rootHandle
+                    ? await dlRunWithVisibilityGuard(function () {
+                        return archivePutFile(folder, fileName, url, putOptions);
+                    }, log)
+                    : await archivePutFile(folder, fileName, url, putOptions);
+                break;
+            } catch (stallError) {
+                const retriable = !!(stallError && stallError.isStall);
+                if (!retriable || attempt >= DL_STALL_RETRY_MAX) throw stallError;
+                log('下载停滞，正在重试（' + (attempt + 1) + '/' + DL_STALL_RETRY_MAX + '）…', 'warn');
+                await sleep(1000 * (attempt + 1));   // 逐步退避，别连发
+            }
+        }
         // put.fileName 才是真正落盘的名字（重定向后才拿到 CDN 真实文件名）
         const finalRelPath = folder + '/' + put.fileName;
         if (put.channel === 'fs') log('已写入所选目录：' + finalRelPath, 'ok');
@@ -3402,6 +3440,20 @@
 
     const DL_SPEED_WINDOW_MS = 5000;   // 速度按最近 5 秒的滑动窗口估算（太短会跳，太长反应慢）
 
+    const DL_STALL_MS = 15 * 1000;        // 连续 15 秒没有任何字节推进 → 判定卡死
+    const DL_STALL_CHECK_MS = 3000;       // 每 3 秒检查一次（不必更密，省开销）
+    const DL_STALL_RETRY_MAX = 3;         // 自动重试上限，超过转手动
+
+    /**
+     * 是否已经卡死。
+     * 判据只看「距上次有字节推进过了多久」，不看速度快慢——
+     * 慢速网络下 15KB/s 也一直在推进，不能被误判成卡死。
+     */
+    function isStalled(lastAdvanceAt, now) {
+        if (!lastAdvanceAt) return false;
+        return (now - lastAdvanceAt) >= DL_STALL_MS;
+    }
+
     /**
      * 下载速度估算器。
      * 只保留窗口内的 (时间, 累计字节) 采样，速度 = 窗口内增量 / 时间差，
@@ -3660,6 +3712,7 @@
             return;
         }
         const old = btn.textContent;
+        let failed = false;
         btn.disabled = true;
         btn.textContent = '获取中…';
         // 每个文件行自带一条进度：并发下载时各更新各的，不会互相覆盖
@@ -3716,9 +3769,11 @@
             if (rowUi) rowUi.finish();
             untrackDownloadProgress(file.fileId);
             dlStatus((e && e.message) || String(e), 'err');
+            failed = true;
         } finally {
             btn.disabled = false;
-            btn.textContent = old;
+            // 失败后按钮直接变成「重试」，一眼看出还能再试一次（断点还在，会接着下）
+            btn.textContent = failed ? '重试' : old;
         }
     }
 

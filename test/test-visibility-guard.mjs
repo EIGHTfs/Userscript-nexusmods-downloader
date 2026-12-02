@@ -35,8 +35,10 @@ function extractFunction(name) {
     throw new Error('函数体没有闭合：' + name);
 }
 
-const code = ['dlIsAbortError', 'dlWaitVisible', 'dlRunWithVisibilityGuard']
-    .map(extractFunction).join('\n\n');
+// 守卫现在还会读这两个：卡死判定的阈值 + 上一次主动中止的原因
+const code = 'const DL_STALL_MS = 15 * 1000;\nlet dlAbortReason = \'\';\n'
+    + ['dlIsAbortError', 'dlWaitVisible', 'dlRunWithVisibilityGuard']
+        .map(extractFunction).join('\n\n');
 
 const results = [];
 function check(name, actual, expected) {
