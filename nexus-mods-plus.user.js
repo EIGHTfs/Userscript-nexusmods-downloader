@@ -3206,6 +3206,20 @@
         '<button id="nme-dl-root-btn" class="nme-dl-btn" type="button">选择保存目录</button>';
 
     /**
+     * 当前登录用户名。
+     * 取自导航栏用户菜单的 .user-profile-menu-username（任意页面都存在）；
+     * 该节点同时带 title 属性，优先用它，避免文本被截断或加装饰。
+     * 取不到返回空串，调用方据此隐藏徽章，不留空壳。
+     */
+    function pickViewerName() {
+        const node = document.querySelector('.user-profile-menu-username');
+        if (!node) return '';
+        const title = (node.getAttribute('title') || '').trim();
+        const text = (node.textContent || '').trim();
+        return title || text;
+    }
+
+    /**
      * 下载面板外壳：统一 title / 副标题 / 按钮区 / 状态行 的拼装。
      * 详情页与合集页只有「按钮清单、内容区、标题」不同，结构与容器都一致，
      * 抽出来避免两处各维护一套相同骨架（改样式或加通用控件时会漏改其中一边）。
@@ -3213,15 +3227,25 @@
      * opts: { title, subtitle, subtitleId, actions: [], withTotal, body: [] }
      */
     function buildDownloadPanel(opts) {
-        const lines = [
-            '<div class="nme-dl-head">',
-            '  <span class="nme-dl-title">' + opts.title + '</span>',
-            opts.subtitleId
+        const lines = ['<div class="nme-dl-head">'];
+        // 优先用徽章（mod 名 / 用户名）；没有徽章数据时退回原标题+副标题
+        const badges = (opts.badges || []).filter(function (b) { return b && b.text; });
+        if (badges.length) {
+            badges.forEach(function (badge) {
+                const kind = badge.kind || 'mod';
+                const full = badge.title || badge.text;
+                lines.push('  <span' + (badge.id ? ' id="' + badge.id + '"' : '') +
+                    ' class="nme-dl-badge nme-dl-badge-' + kind + '" title="' +
+                    escapeHtml(full) + '">' + escapeHtml(badge.text) + '</span>');
+            });
+        } else {
+            lines.push('  <span class="nme-dl-title">' + opts.title + '</span>');
+            lines.push(opts.subtitleId
                 ? '  <span id="' + opts.subtitleId + '" class="nme-dl-sub">' + opts.subtitle + '</span>'
-                : '  <span class="nme-dl-sub">' + opts.subtitle + '</span>',
-            '</div>',
-            '<div class="nme-dl-actions">'
-        ];
+                : '  <span class="nme-dl-sub">' + opts.subtitle + '</span>');
+        }
+        lines.push('</div>');
+        lines.push('<div class="nme-dl-actions">');
         (opts.actions || []).forEach(function (actionHtml) { lines.push('  ' + actionHtml); });
         if (opts.withTotal) {
             lines.push(
@@ -3245,8 +3269,10 @@
         if (!sec) return;
 
         const bar = buildDownloadPanel({
-            title: 'N网 下载',
-            subtitle: '官方接口直链 · 个人文件下载',
+            badges: [
+                { text: pickModTitleFromDom() || ('mod #' + ctx.modId), kind: 'mod' },
+                { text: pickViewerName(), kind: 'user' }
+            ],
             actions: [
                 '<button id="nme-dl-refresh" class="nme-dl-btn" type="button">刷新文件列表</button>',
                 DL_FOLDER_TOGGLE_HTML,
@@ -3727,9 +3753,11 @@
         if (!sec) return;
 
         const bar = buildDownloadPanel({
-            title: 'N网 合集下载',
-            subtitle: '正在读取合集…',
-            subtitleId: 'nme-dl-sub',
+            // 合集名是异步读出来的，先占位并带 id，读到后再更新这一个徽章
+            badges: [
+                { text: '正在读取合集…', kind: 'mod', id: 'nme-dl-sub' },
+                { text: pickViewerName(), kind: 'user' }
+            ],
             actions: [
                 '<label class="nme-dl-meta">间隔 <input id="nme-dl-gap" class="nme-dl-gap" type="number" min="1" max="60" step="1"></label>',
                 DL_FOLDER_TOGGLE_HTML,
@@ -5047,6 +5075,12 @@
             // —— 下载增强 ——
             '#nme-dl-bar{margin:1rem 0;padding:.8rem .95rem;border:1px solid rgba(255,255,255,.16);',
             '  border-radius:.6rem;background:rgba(255,255,255,.04);}',
+            // 标题区的两块徽章：mod 名 + 当前登录用户名
+            '#nme-dl-bar .nme-dl-badge{display:inline-block;max-width:60%;overflow:hidden;text-overflow:ellipsis;',
+            '  white-space:nowrap;font-size:.75rem;padding:.15rem .45rem;border-radius:.3rem;',
+            '  border:1px solid rgba(255,255,255,.18);vertical-align:middle;}',
+            '#nme-dl-bar .nme-dl-badge-mod{font-weight:600;margin-right:.35rem;}',
+            '#nme-dl-bar .nme-dl-badge-user{opacity:.72;}',
             '#nme-dl-bar .nme-dl-head{display:flex;align-items:baseline;gap:.55rem;flex-wrap:wrap;}',
             '#nme-dl-bar .nme-dl-title{font-weight:700;color:#d34a4a;}',
             '#nme-dl-bar .nme-dl-sub{font-size:.75rem;opacity:.6;}',
