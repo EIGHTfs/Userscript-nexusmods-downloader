@@ -2,7 +2,7 @@
 // @name         Nexus Mods 增强（下载增强版）
 // @name:en      Nexus Mods Enhancer (Download Enhanced)
 // @namespace    nexusmods-enhancer-e8
-// @version      1.7.7
+// @version      1.7.8
 // @description  下载增强：按 mod 归档到「游戏名/Mod名」目录，断点续传、总进度条与单文件进度、已下载标记、图片单独下载、合集批量下载、脚本设置面板。另含原作的列表增强（80 条/页、9 种排序、中文筛选）、界面中文化与 AI 翻译分析。
 // @description:en  Download enhancements: per-mod folders under game/mod name, resumable downloads, total and per-file progress, downloaded markers, separate image download, collection batch download, settings panel. Also includes the original list enhancements (80 per page, 9 sort modes, Chinese filters), localized UI, and AI translation/analysis.
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
@@ -37,7 +37,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.7.7';
+    const VERSION = '1.7.8';
     const API = 'https://api.nexusmods.com/v2/graphql';
     const LOG_PREFIX = '[N网增强]';
     const AI_DEFAULT_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -3478,8 +3478,20 @@
 
     const DL_PROGRESS_BAR_WIDTH = 10;   // 文本进度条的格数
 
+    const DL_SPEED_WINDOW_MS = 5000;   // 速度按最近 5 秒的滑动窗口估算（太短会跳，太长反应慢）
+
+    // 连续 30 秒没有任何推进 → 判定卡死。
+    // 不能定太小：read() 按服务器分块返回，慢速网络下读完一个大块可能要几十秒，
+    // 这期间磁盘也不会增长，阈值太小会误杀正常下载。
+    const DL_STALL_MS = 30 * 1000;
+    const DL_STALL_CHECK_MS = 3000;       // 每 3 秒检查一次（不必更密，省开销）
+    const DL_STALL_RETRY_MAX = 3;         // 自动重试上限，超过转手动
+
     // 进行中的下载：fileId → { loaded, total }。用于汇总成一条总进度，
     // 而不是让多个下载抢状态行那一个位置。
+    // 注意常量必须写在 dlTotalMeter 之前：下面这行是模块级立即执行，
+    // createSpeedMeter() 内部要读 DL_SPEED_WINDOW_MS，落在后面就是 TDZ 报错，
+    // 整个脚本会一行都不跑。
     const dlActiveDownloads = new Map();
     const dlTotalMeter = createSpeedMeter();   // 总下载速度：按汇总后的累计字节采样
     let dlLastTotalLoaded = -1;
@@ -3563,15 +3575,6 @@
         const filled = Math.round(ratio * cells);
         return '[' + '█'.repeat(filled) + '░'.repeat(cells - filled) + ']';
     }
-
-    const DL_SPEED_WINDOW_MS = 5000;   // 速度按最近 5 秒的滑动窗口估算（太短会跳，太长反应慢）
-
-    // 连续 30 秒没有任何推进 → 判定卡死。
-    // 不能定太小：read() 按服务器分块返回，慢速网络下读完一个大块可能要几十秒，
-    // 这期间磁盘也不会增长，阈值太小会误杀正常下载。
-    const DL_STALL_MS = 30 * 1000;
-    const DL_STALL_CHECK_MS = 3000;       // 每 3 秒检查一次（不必更密，省开销）
-    const DL_STALL_RETRY_MAX = 3;         // 自动重试上限，超过转手动
 
     /**
      * 是否已经卡死。

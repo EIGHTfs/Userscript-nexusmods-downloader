@@ -139,6 +139,7 @@ node test/test-file-row.mjs             # 文件行渲染与转义
 node test/test-route-key.mjs            # 站内路由键判定
 node test/test-speed-meter.mjs          # 速度估算与停滞判据
 node test/test-visibility-guard.mjs     # 切后台暂停与恢复
+node test/test-toplevel-load.mjs        # 顶层执行（抓 TDZ 与顶层异常）
 ```
 
 ## 文档索引
