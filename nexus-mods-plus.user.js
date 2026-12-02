@@ -2,7 +2,7 @@
 // @name         Nexus Mods 增强（下载增强版）
 // @name:en      Nexus Mods Enhancer (Download Enhanced)
 // @namespace    nexusmods-enhancer-e8
-// @version      1.7.4
+// @version      1.7.5
 // @description  下载增强：按 mod 归档到「游戏名/Mod名」目录，断点续传、总进度条与单文件进度、已下载标记、图片单独下载、合集批量下载、脚本设置面板。另含原作的列表增强（80 条/页、9 种排序、中文筛选）、界面中文化与 AI 翻译分析。
 // @description:en  Download enhancements: per-mod folders under game/mod name, resumable downloads, total and per-file progress, downloaded markers, separate image download, collection batch download, settings panel. Also includes the original list enhancements (80 per page, 9 sort modes, Chinese filters), localized UI, and AI translation/analysis.
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
@@ -37,7 +37,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.7.4';
+    const VERSION = '1.7.5';
     const API = 'https://api.nexusmods.com/v2/graphql';
     const LOG_PREFIX = '[N网增强]';
     const AI_DEFAULT_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -3374,6 +3374,42 @@
         return '[' + '█'.repeat(filled) + '░'.repeat(cells - filled) + ']';
     }
 
+    const DL_SPEED_WINDOW_MS = 5000;   // 速度按最近 5 秒的滑动窗口估算（太短会跳，太长反应慢）
+
+    /**
+     * 下载速度估算器。
+     * 只保留窗口内的 (时间, 累计字节) 采样，速度 = 窗口内增量 / 时间差，
+     * 比「上一块 ÷ 上一块耗时」稳得多——后者在慢速网络下抖动极大。
+     */
+    function createSpeedMeter(windowMs) {
+        const windowSize = windowMs || DL_SPEED_WINDOW_MS;
+        const samples = [];
+        return {
+            /** 记录一次进度，返回当前速度（字节/秒）；样本不足两个时返回 0 */
+            push: function (loaded, now) {
+                const at = now == null ? Date.now() : now;
+                samples.push({ at: at, loaded: Number(loaded) || 0 });
+                while (samples.length > 2 && at - samples[0].at > windowSize) samples.shift();
+                if (samples.length < 2) return 0;
+                const first = samples[0];
+                const last = samples[samples.length - 1];
+                const elapsed = last.at - first.at;
+                if (elapsed <= 0) return 0;
+                const bytes = last.loaded - first.loaded;
+                return bytes > 0 ? (bytes * 1000) / elapsed : 0;
+            }
+        };
+    }
+
+    /** 速度格式化成可读文本；0 或无效值返回空串，调用方据此决定要不要显示 */
+    function fmtSpeed(bytesPerSecond) {
+        const speed = Number(bytesPerSecond) || 0;
+        if (speed <= 0) return '';
+        if (speed < 1024) return '<1 KB/s';
+        const kb = speed / 1024;
+        return (kb < 100 ? kb.toFixed(1) : Math.round(kb)) + ' KB/s';
+    }
+
     /**
      * 拿到（或创建）某个文件行自己的进度条 UI。
      * 每个行独立，天然互不干扰，多个下载同时进行也不会抢同一个位置。
@@ -3393,6 +3429,7 @@
         }
         const bar = wrap.querySelector('.nme-dl-prog-bar');
         const text = wrap.querySelector('.nme-dl-prog-text');
+        const meter = createSpeedMeter();
         return {
             start: function () {
                 wrap.style.display = '';
@@ -3403,9 +3440,11 @@
                 const loaded = Number(p && p.loaded) || 0;
                 const total = Number(p && p.total) || 0;
                 const percent = total ? Math.min(100, Math.round(loaded / total * 100)) : 0;
+                const speedText = fmtSpeed(meter.push(loaded));
                 paintProgressBar(bar, percent);   // 颜色随百分比渐变：红 → 橙 → 绿
                 text.textContent = fmtSize(loaded) +
-                    (total ? ' / ' + fmtSize(total) + ' · ' + percent + '%' : '');
+                    (total ? ' / ' + fmtSize(total) + ' · ' + percent + '%' : '') +
+                    (speedText ? ' · ' + speedText : '');
             },
             finish: function () { wrap.style.display = 'none'; }
         };
