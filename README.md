@@ -108,6 +108,27 @@ AI     API 地址、API Key、模型、测试连通性
         └── 868-1760599338-1231626948.png
 ```
 
+### 关于目录授权
+
+选目录只需一次。浏览器重启后权限会退回待确认，此时面板按钮显示「重新授权：xxx」，点一下即可，**不用重选目录**。
+
+### 已下载标记的取值范围
+
+文件页（`tab=files`）以站点标记为准，最准；其他页面只能靠本机记录（本脚本下载过的），或在面板顶部给一句 mod 级提示。
+
+## 已知边界
+
+| 情况 | 行为 |
+|---|---|
+| 合集批量下载 | 图片只下封面 1 张 |
+| mod 标题含 `\ / : * ? " < > \|` | 替换成 `_`，否则建目录失败 |
+| mod 标题超长 | 截断到 80 字符，去掉首尾的点与空格 |
+| 文件名没有扩展名 | 三级兜底：声明名 → 直链末段 → `<Mod名>-<版本>.zip` |
+| 同名文件已存在 | 改名为 `xxx (1).zip`，不覆盖已有文件 |
+| 单张图片下载失败 | 跳过，不影响压缩包 |
+| 关掉「按 mod 建文件夹」 | 文件直接落浏览器下载目录 |
+| 浏览器不支持 File System Access | 自动退回浏览器下载通道 |
+
 ## 测试
 
 ```
@@ -122,7 +143,6 @@ node test/test-visibility-guard.mjs     # 切后台暂停与恢复
 
 ## 文档索引
 
-- [使用说明](https://raw.githubusercontent.com/EIGHTfs/nexus-mods-plus-userscript/main/docs/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.md)
 - [发布说明](https://raw.githubusercontent.com/EIGHTfs/nexus-mods-plus-userscript/main/docs/%E5%8F%91%E5%B8%83%E8%AF%B4%E6%98%8E.md)
 - [1.3.3 原版备份](https://raw.githubusercontent.com/EIGHTfs/nexus-mods-plus-userscript/main/archive/nexus-mods-plus-1.3.3.orig.user.js)
 
