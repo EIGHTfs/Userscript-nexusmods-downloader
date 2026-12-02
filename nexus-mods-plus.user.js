@@ -2480,13 +2480,31 @@
         let written = offset;
         let sinceClose = 0;
         let lastCloseAt = Date.now();
-        // 停滞看门狗：read() 挂起时事件循环仍能跑，所以定时器可以在这里主动掐断请求，
-        // 让 read 抛 AbortError 退出循环；判据只看「有没有字节推进」。
+        // 停滞看门狗：read() 挂起时事件循环仍能跑，所以定时器可以主动掐断请求。
+        // 触发前先核实「磁盘上文件的实际大小」：
+        //   内存里的 written 与磁盘不一定同步（写入有缓冲），只要磁盘确实变大了，
+        //   就说明数据在进，立刻刷新计时、不中断。
+        //   这一步是必要的：read() 按服务器分块返回，块内到达的字节感知不到，
+        //   慢速网络下若服务器分块很大，光看内存计数会误判成停滞。
         let lastAdvanceAt = Date.now();
-        const watchdog = setInterval(function () {
-            if (isStalled(lastAdvanceAt, Date.now())) {
-                dlAbortCurrentFetch('stall');
+        let stalled = false;
+        const watchdog = setInterval(async function () {
+            if (stalled) return;
+            if (!isStalled(lastAdvanceAt, Date.now())) return;
+            try {
+                const probeHandle = await dirHandle.getFileHandle(fileName);
+                const probeFile = await probeHandle.getFile();
+                const onDisk = Number(probeFile.size) || 0;
+                if (onDisk > written) {
+                    written = onDisk;          // 以磁盘为准，顺手把内存计数补齐
+                    lastAdvanceAt = Date.now();
+                    return;
+                }
+            } catch (e) {
+                // 读不到大小（文件被删 / 权限问题）就按原判据继续
             }
+            stalled = true;
+            dlAbortCurrentFetch('stall');
         }, DL_STALL_CHECK_MS);
         let writable = await dlOpenWritable(dirHandle, fileName, offset);
         try {
@@ -3463,6 +3481,8 @@
     // 进行中的下载：fileId → { loaded, total }。用于汇总成一条总进度，
     // 而不是让多个下载抢状态行那一个位置。
     const dlActiveDownloads = new Map();
+    const dlTotalMeter = createSpeedMeter();   // 总下载速度：按汇总后的累计字节采样
+    let dlLastTotalLoaded = -1;
 
     /** 按百分比取颜色：0% 红 → 50% 橙黄 → 100% 绿 */
     function progressHue(percent) {
@@ -3495,15 +3515,28 @@
         // 只要有下载在进行就显示总进度；不再按「并发数 ≥2」隐藏
         if (!active) {
             wrap.hidden = true;
+            dlLastTotalLoaded = -1;   // 全部结束后重置，下次重新开始采样
             return;
         }
         wrap.hidden = false;
+
+        // 总速度：只在汇总字节真的推进时采样。
+        // 多文件并发时 refreshTotalProgress 会被高频调用，
+        // 若每次都 push，同一时刻的重复样本会把窗口增量摊薄、速度被算小。
+        let totalSpeed = 0;
+        if (loaded !== dlLastTotalLoaded) {
+            dlLastTotalLoaded = loaded;
+            totalSpeed = dlTotalMeter.push(loaded);
+        }
+
         const percent = total ? Math.min(100, Math.round(loaded / total * 100)) : 0;
         paintProgressBar(wrap.querySelector('.nme-dl-total-bar'), percent);
         const text = document.getElementById('nme-dl-total-text');
         if (text) {
+            const speedText = fmtSpeed(totalSpeed);
             text.textContent = '总进度 ' + active + ' 个文件 · ' +
-                (total ? percent + '% · ' + fmtSize(loaded) + ' / ' + fmtSize(total) : fmtSize(loaded));
+                (total ? percent + '% · ' + fmtSize(loaded) + ' / ' + fmtSize(total) : fmtSize(loaded)) +
+                (speedText ? ' · ' + speedText : '');
         }
     }
 
@@ -3533,7 +3566,10 @@
 
     const DL_SPEED_WINDOW_MS = 5000;   // 速度按最近 5 秒的滑动窗口估算（太短会跳，太长反应慢）
 
-    const DL_STALL_MS = 15 * 1000;        // 连续 15 秒没有任何字节推进 → 判定卡死
+    // 连续 30 秒没有任何推进 → 判定卡死。
+    // 不能定太小：read() 按服务器分块返回，慢速网络下读完一个大块可能要几十秒，
+    // 这期间磁盘也不会增长，阈值太小会误杀正常下载。
+    const DL_STALL_MS = 30 * 1000;
     const DL_STALL_CHECK_MS = 3000;       // 每 3 秒检查一次（不必更密，省开销）
     const DL_STALL_RETRY_MAX = 3;         // 自动重试上限，超过转手动
 
@@ -5221,7 +5257,9 @@
             '#nme-ai-cfg-modal .nme-ai-btn-accent{background:#d34a4a;border-color:#d34a4a;}',
 
             // —— 下载增强 ——
-            '#nme-dl-bar{margin:1rem 0;padding:.8rem .95rem;border:1px solid rgba(255,255,255,.16);',
+            // 显式给文字颜色：面板是插在站点页面里的，之前全靠继承，
+            // 一旦容器主题变化（或脱离站点上下文）就会变成黑字看不清
+            '#nme-dl-bar{color:#e9e9ec;margin:1rem 0;padding:.8rem .95rem;border:1px solid rgba(255,255,255,.16);',
             '  border-radius:.6rem;background:rgba(255,255,255,.04);}',
             // 标题区的两块徽章：mod 名 + 当前登录用户名
             '.nme-dl-badge{display:inline-block;max-width:60%;overflow:hidden;text-overflow:ellipsis;',

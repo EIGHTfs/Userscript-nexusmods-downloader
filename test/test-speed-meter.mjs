@@ -33,7 +33,7 @@ function extractFunction(name) {
 }
 
 const code = 'const DL_SPEED_WINDOW_MS = 5000;\n'
-    + 'const DL_STALL_MS = 15 * 1000;\n'
+    + 'const DL_STALL_MS = 30 * 1000;\n'
     + extractFunction('createSpeedMeter') + '\n'
     + extractFunction('fmtSpeed') + '\n'
     + extractFunction('isStalled');
@@ -102,9 +102,9 @@ check('格式化：非法值不崩', fmtSpeed(null), '');
 
 /* ---------- 停滞判据（只看有没有推进，不看速度） ---------- */
 const T0 = 1700000000000;
-check('停滞：14.9 秒未推进 → 不算卡死', isStalled(T0, T0 + 14900), false);
-check('停滞：刚好 15 秒 → 判卡死', isStalled(T0, T0 + 15000), true);
-check('停滞：30 秒未推进 → 判卡死', isStalled(T0, T0 + 30000), true);
+check('停滞：29.9 秒未推进 → 不算卡死', isStalled(T0, T0 + 29900), false);
+check('停滞：刚好 30 秒 → 判卡死', isStalled(T0, T0 + 30000), true);
+check('停滞：60 秒未推进 → 判卡死', isStalled(T0, T0 + 60000), true);
 check('停滞：刚推进过 → 不算卡死', isStalled(T0 + 29000, T0 + 30000), false);
 check('停滞：尚未开始下载（时间戳 0）不误判', isStalled(0, T0), false);
 
