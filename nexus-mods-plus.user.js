@@ -2,7 +2,7 @@
 // @name         Nexus Mods 增强（下载增强版）
 // @name:en      Nexus Mods Enhancer (Download Enhanced)
 // @namespace    nexusmods-enhancer-e8
-// @version      1.7.8
+// @version      1.7.9
 // @description  下载增强：按 mod 归档到「游戏名/Mod名」目录，断点续传、总进度条与单文件进度、已下载标记、图片单独下载、合集批量下载、脚本设置面板。另含原作的列表增强（80 条/页、9 种排序、中文筛选）、界面中文化与 AI 翻译分析。
 // @description:en  Download enhancements: per-mod folders under game/mod name, resumable downloads, total and per-file progress, downloaded markers, separate image download, collection batch download, settings panel. Also includes the original list enhancements (80 per page, 9 sort modes, Chinese filters), localized UI, and AI translation/analysis.
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
@@ -37,7 +37,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.7.8';
+    const VERSION = '1.7.9';
     const API = 'https://api.nexusmods.com/v2/graphql';
     const LOG_PREFIX = '[N网增强]';
     const AI_DEFAULT_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -2389,10 +2389,18 @@
     //     段内数据才真正进磁盘；中断最多丢最后一段，下次从上次 close 的偏移继续
     //   · 断点记录只在 close 成功后更新，保证记录不超过磁盘实际大小
 
-    const DL_SEGMENT_BYTES = 4 * 1024 * 1024;   // 每写满 4MB 落一次盘（快网速下按体积分块）
+    const DL_SEGMENT_BYTES = 4 * 1024 * 1024;   // 写满 4MB 落一次盘（快网速下主要靠这条）
     const DL_ABORT_ON_HIDDEN = false;           // 切后台是否主动中止下载（详见 init 处说明）
-    const DL_SEGMENT_MS = 30 * 1000;            // 或距上次落盘满 30 秒（慢网速下按时间兜底，
-                                                // 否则 4MB 在 15KB/s 下要等好几分钟才落盘一次）
+    // 时间兜底：距上次落盘满这么久才考虑落盘。
+    // 定得比「希望的中断损失」大，是因为落盘本身有成本：close 要 fsync、重开要
+    // getFileHandle + createWritable，保存目录若是网络盘（SMB/CIFS）每次都是网络往返。
+    // 慢速网络下按体积要等好几分钟，但按时间频繁落盘反而把带宽耗在落盘上。
+    const DL_SEGMENT_MS = 180 * 1000;
+    // 时间到了也至少攒够这么多才落盘，避免「只写了几十 KB 就 close 一次」
+    const DL_SEGMENT_MIN_BYTES = 1 * 1024 * 1024;
+    // 单次落盘超过这个耗时就打日志：网络盘上 fsync 走网络往返，
+    // 出现过就说明慢在落盘而不是带宽
+    const DL_FLUSH_WARN_MS = 300;
 
     /** 打开可续写的 writable：offset>0 时保留已有内容并定位到末尾 */
     async function dlOpenWritable(dirHandle, fileName, offset) {
@@ -2473,10 +2481,11 @@
      */
     function shouldFlushSegment(sinceClose, lastCloseAt, now) {
         if (sinceClose >= DL_SEGMENT_BYTES) return true;
+        if (sinceClose < DL_SEGMENT_MIN_BYTES) return false;
         return (now - lastCloseAt) >= DL_SEGMENT_MS;
     }
 
-    async function writeSegmentedToDir(dirHandle, fileName, response, offset, total, resumeKey, onProgress) {
+    async function writeSegmentedToDir(dirHandle, fileName, response, offset, total, resumeKey, onProgress, say) {
         let written = offset;
         let sinceClose = 0;
         let lastCloseAt = Date.now();
@@ -2533,9 +2542,16 @@
                     //     只靠体积会让「中断一次丢几分钟进度」，用时间兜底把损失压到半分钟。
                     const now = Date.now();
                     if (shouldFlushSegment(sinceClose, lastCloseAt, now)) {
+                        // 记录一次落盘耗时：网络盘上这一步可能吃掉大量带宽，
+                        // 超过 300ms 就打进日志，便于判断慢是落盘还是网络造成的
+                        const flushStartedAt = Date.now();
                         await writable.close();
                         if (resumeKey) dlResumeSave(resumeKey, { fileName: fileName, offset: written, total: total });
                         writable = await dlOpenWritable(dirHandle, fileName, written);
+                        const flushCost = Date.now() - flushStartedAt;
+                        if (flushCost > DL_FLUSH_WARN_MS && typeof say === 'function') {
+                            say('落盘耗时 ' + flushCost + 'ms（本次写入 ' + fmtSize(sinceClose) + '）', 'warn');
+                        }
                         sinceClose = 0;
                         lastCloseAt = now;
                     }
@@ -2583,7 +2599,7 @@
 
         // 3) 分段写入，每段落盘一次
         const written = await writeSegmentedToDir(
-            dirHandle, fileName, response, offset, total, resumeKey, onProgress
+            dirHandle, fileName, response, offset, total, resumeKey, onProgress, say
         );
 
         if (!written) {
