@@ -1845,10 +1845,33 @@
     }
 
     // ==================== aria2 远程下载 ====================
-    // 下面这段与 lib/aria2-sender.js 内容一致：组件独立维护（可对外复用），
-    // 构建前由一致性测试 test/test-aria2-component-sync.mjs 守护两者不漂移。
-    // 改成构建流程后，这里应改为构建注入，不再手工内联。
-
+    // 组件实体由构建注入：源文件 lib/aria2-sender.js，构建时整份替换到下面这行标记处。
+    // 改组件请改 lib 里的文件再跑 `node scripts/build.mjs`，不要直接改产物。
+/**
+ * <aria2-sender> —— 把下载链接交给 aria2 的通用 Web Component
+ *
+ * 设计边界（保持通用性的关键）：
+ *   · 只认 URL，不认识任何具体网站、不读 cookie、不处理登录态
+ *   · 不做下载、不写文件，只把任务投给 aria2 的 JSON-RPC 并回报结果
+ *   · 网络层可注入：油猴里传 GM_xmlhttpRequest 绕开 CORS，普通网页用默认 fetch
+ *
+ * 用法：
+ *   const sender = document.createElement('aria2-sender');
+ *   sender.rpcUrl = 'http://<aria2 设备地址>:<RPC 端口>/jsonrpc';
+ *   sender.token = '<可选，与 aria2 --rpc-secret 一致>';
+ *   sender.split = 8;                       // 每任务并发连接数
+ *   sender.setTransport(fn);                // 可选：自定义 HTTP 传输
+ *   document.body.appendChild(sender);
+ *
+ *   const gids = await sender.send([
+ *       { url: 'https://example.com/a.zip', filename: 'a.zip' }
+ *   ]);
+ *   const info = await sender.status(gids[0]);   // 查进度
+ *
+ * 事件：
+ *   'task-added'   detail: { gid, item }
+ *   'rpc-error'    detail: { method, message, code }
+ */
 (function () {
     'use strict';
 

@@ -1,0 +1,29 @@
+// ==UserScript==
+// @name         Nexus Mods 增强（下载增强版）
+// @name:en      Nexus Mods Enhancer (Download Enhanced)
+// @namespace    nexusmods-enhancer-e8
+// @version      1.8.0
+// @description  下载增强：按 mod 归档到「游戏名/Mod名」目录，断点续传、总进度条与单文件进度、已下载标记、图片单独下载、合集批量下载、脚本设置面板。另含原作的列表增强（80 条/页、9 种排序、中文筛选）、界面中文化与 AI 翻译分析。
+// @description:en  Download enhancements: per-mod folders under game/mod name, resumable downloads, total and per-file progress, downloaded markers, separate image download, collection batch download, settings panel. Also includes the original list enhancements (80 per page, 9 sort modes, Chinese filters), localized UI, and AI translation/analysis.
+// @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
+// @author       SmallRob, EIGHTfs
+// @match        https://www.nexusmods.com/*
+// @grant        GM_addStyle
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        GM_xmlhttpRequest
+// @grant        GM_deleteValue
+// @grant        GM_download
+// @grant        unsafeWindow
+// @connect      staticdelivery.nexusmods.com
+// @connect      api.nexusmods.com
+// @connect      store.steampowered.com
+// @connect      api.deepseek.com
+// @connect      api.openai.com
+// @connect      *
+// @run-at       document-start
+// @license      MIT
+// @tag          NexusMods
+// ==/UserScript==
