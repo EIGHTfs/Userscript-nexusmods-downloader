@@ -1815,31 +1815,6 @@
     // 构建前由一致性测试 test/test-aria2-component-sync.mjs 守护两者不漂移。
     // 改成构建流程后，这里应改为构建注入，不再手工内联。
 
-/**
- * <aria2-sender> —— 把下载链接交给 aria2 的通用 Web Component
- *
- * 设计边界（保持通用性的关键）：
- *   · 只认 URL，不认识任何具体网站、不读 cookie、不处理登录态
- *   · 不做下载、不写文件，只把任务投给 aria2 的 JSON-RPC 并回报结果
- *   · 网络层可注入：油猴里传 GM_xmlhttpRequest 绕开 CORS，普通网页用默认 fetch
- *
- * 用法：
- *   const sender = document.createElement('aria2-sender');
- *   sender.rpcUrl = 'http://<aria2 设备地址>:<RPC 端口>/jsonrpc';
- *   sender.token = '<可选，与 aria2 --rpc-secret 一致>';
- *   sender.split = 8;                       // 每任务并发连接数
- *   sender.setTransport(fn);                // 可选：自定义 HTTP 传输
- *   document.body.appendChild(sender);
- *
- *   const gids = await sender.send([
- *       { url: 'https://example.com/a.zip', filename: 'a.zip' }
- *   ]);
- *   const info = await sender.status(gids[0]);   // 查进度
- *
- * 事件：
- *   'task-added'   detail: { gid, item }
- *   'rpc-error'    detail: { method, message, code }
- */
 (function () {
     'use strict';
 
@@ -2020,6 +1995,64 @@
                 connections: Number(info.connections) || 0,
                 errorMessage: info.errorMessage || ''
             };
+        }
+
+        /**
+         * 订阅任务进度：定期拉 tellStatus，把结构化进度喂给回调。
+         * 返回停止函数；任务进入终态（complete / error / removed）后自动停。
+         *
+         * 为什么是轮询而不是 WebSocket：aria2 的 ws 事件需要额外开端口权限，
+         * 且浏览器要跨主机连 ws 更容易被环境拦住；1 秒一次的 tellStatus 足够，
+         * 也便于随时停。协议层字段与状态映射沿用已验证的作法。
+         */
+        watch(gid, onUpdate, options) {
+            const opts = options || {};
+            const intervalMs = Number(opts.intervalMs) > 0 ? Number(opts.intervalMs) : 1000;
+            const self = this;
+            let stopped = false;
+            let timer = null;
+
+            function stop() {
+                if (stopped) return;
+                stopped = true;
+                if (timer) clearInterval(timer);
+                timer = null;
+                // 从实例的订阅表里摘掉，避免组件移除时重复清理
+                const list = self._watchers || [];
+                const at = list.indexOf(stop);
+                if (at >= 0) list.splice(at, 1);
+            }
+
+            async function tick() {
+                if (stopped) return;
+                try {
+                    const info = await self.status(gid);
+                    if (stopped) return;
+                    // gid 消失（任务被移除或已清理）视为终态，不再空转
+                    if (!info) { stop(); return; }
+                    if (typeof onUpdate === 'function') onUpdate(info);
+                    const terminal = info.status === 'complete' || info.status === 'error' || info.status === 'removed';
+                    if (terminal) stop();
+                } catch (error) {
+                    // 单次查询失败不当作终态：可能只是瞬时网络问题，
+                    // 下一轮继续；真的没了会在 info 为空时停
+                }
+            }
+
+            // 登记以便组件被移除时统一停掉，防止定时器在离场后继续跑
+            if (!this._watchers) this._watchers = [];
+            this._watchers.push(stop);
+
+            timer = setInterval(tick, intervalMs);
+            tick();   // 立刻来一次，别让调用方等满一个间隔
+            return stop;
+        }
+
+        /** 组件从文档移除时，停掉所有仍在轮询的订阅 */
+        disconnectedCallback() {
+            const list = this._watchers || [];
+            list.slice().forEach(function (stop) { stop(); });
+            this._watchers = [];
         }
 
         /** 停止单个任务（aria2 会保留已下载部分，便于之后续传） */
@@ -2318,8 +2351,35 @@
             }
             const sender = dlAria2SenderGet();
             const gids = await sender.send([task]);
-            const shownName = finalName;
-            dlStatus('已交给 aria2：' + shownName + '（gid ' + gids[0] + '）', 'ok');
+            const gid = gids[0];
+            dlStatus('已交给 aria2：' + finalName + '（gid ' + gid + '）', 'ok');
+
+            // 进度回显：复用行内进度条组件，把 aria2 侧的状态喂进去。
+            // 说明：这是服务端进度，与浏览器直写那条通道互不干扰。
+            const row = btn.closest ? btn.closest('.nme-dl-row') : null;
+            const rowUi = row ? rowProgressUi(row) : null;
+            if (rowUi) rowUi.start();
+            sender.watch(gid, function (info) {
+                if (info.status === 'complete') {
+                    if (rowUi) {
+                        rowUi.update({ loaded: info.total || info.completed, total: info.total });
+                        rowUi.finish();
+                    }
+                    markDl(file.fileId);
+                    dlStatus('aria2 已完成：' + finalName, 'ok');
+                    return;
+                }
+                if (info.status === 'error' || info.status === 'removed') {
+                    if (rowUi) rowUi.finish();
+                    dlStatus('aria2 中断：' + (info.errorMessage || info.status), 'err');
+                    return;
+                }
+                if (rowUi) rowUi.update({ loaded: info.completed, total: info.total });
+                const speedText = fmtSpeed(info.speed);
+                dlStatus('aria2 下载中 ' + info.percent + '% · ' + fmtSize(info.completed) +
+                    (info.total ? ' / ' + fmtSize(info.total) : '') +
+                    (speedText ? ' · ' + speedText : ''), 'busy');
+            });
         } catch (e) {
             dlStatus((e && e.message) || String(e), 'err');
         } finally {

@@ -201,6 +201,76 @@ if (rpcUrl) {
     console.log('\n（跳过真实 RPC 联调：设置 ARIA2_RPC 环境变量可测）');
 }
 
+
+/* ---------- 11. 进度订阅：轮询、终态自停、可手动停 ---------- */
+{
+    const s = new Sender();
+    s.rpcUrl = 'http://fake/jsonrpc';
+    let calls = 0;
+    // 前两次 active，第三次 complete
+    s.setTransport(async () => {
+        calls++;
+        const done = calls >= 3;
+        return JSON.stringify({
+            result: {
+                status: done ? 'complete' : 'active',
+                completedLength: String(done ? 100 : 40 * calls),
+                totalLength: '100',
+                downloadSpeed: '2048',
+                connections: '8'
+            }
+        });
+    });
+
+    const seen = [];
+    const stop = s.watch('g1', (info) => seen.push(info.percent), { intervalMs: 20 });
+    await new Promise((r) => setTimeout(r, 200));
+
+    check('订阅会立刻先拉一次', seen.length >= 1, true);
+    check('订阅能拿到递增进度', seen[0] < 100, true);
+    check('到 complete 会收到 100', seen.indexOf(100) >= 0, true);
+    // 终态断言要真的等一下再比，不能把 Promise 直接丢给同步断言
+    const atTerminal = calls;
+    await new Promise((r) => setTimeout(r, 120));
+    check('终态后自动停止轮询', calls, atTerminal);
+    stop();
+}
+
+/* ---------- 12. 手动停止后不再轮询 ---------- */
+{
+    const s = new Sender();
+    s.rpcUrl = 'http://fake/jsonrpc';
+    let calls = 0;
+    s.setTransport(async () => {
+        calls++;
+        return JSON.stringify({ result: { status: 'active', completedLength: '1', totalLength: '100' } });
+    });
+    const stop = s.watch('g2', () => {}, { intervalMs: 20 });
+    await new Promise((r) => setTimeout(r, 60));
+    stop();
+    const afterStop = calls;
+    await new Promise((r) => setTimeout(r, 100));
+    check('手动 stop 后不再发请求', calls, afterStop);
+}
+
+/* ---------- 13. 组件移除时停掉所有订阅 ---------- */
+{
+    const s = new Sender();
+    s.rpcUrl = 'http://fake/jsonrpc';
+    let calls = 0;
+    s.setTransport(async () => {
+        calls++;
+        return JSON.stringify({ result: { status: 'active', completedLength: '1', totalLength: '100' } });
+    });
+    s.watch('g3', () => {}, { intervalMs: 20 });
+    s.watch('g4', () => {}, { intervalMs: 20 });
+    await new Promise((r) => setTimeout(r, 60));
+    s.disconnectedCallback();
+    const afterRemove = calls;
+    await new Promise((r) => setTimeout(r, 100));
+    check('组件移除后定时器全部停掉', calls, afterRemove);
+}
+
 const failed = results.filter((r) => !r.ok);
 console.log('\n结果：' + (results.length - failed.length) + '/' + results.length + ' 通过');
 process.exit(failed.length ? 1 : 0);
