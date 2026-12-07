@@ -180,6 +180,7 @@ node test/test-visibility-guard.mjs     # 切后台暂停与恢复
 node test/test-toplevel-load.mjs        # 顶层执行（抓 TDZ 与顶层异常）
 node test/test-aria2-sender.mjs         # aria2 发送组件（设 ARIA2_RPC 可联调真实实例）
 node test/test-aria2-component-sync.mjs # 主脚本内联组件与 lib 源一致性
+node test/test-settings-persist.mjs     # 设置保存顺序（赋值必须在 saveCfg 之前）
 ```
 
 ## 文档索引
