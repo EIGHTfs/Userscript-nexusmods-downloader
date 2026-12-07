@@ -75,7 +75,10 @@
         // 地址与 token 由使用者在设置面板里填，代码里不写任何默认主机，换设备只需改配置。
         aria2Url: '',      // RPC 地址，形如 http://<设备地址>:<端口>/jsonrpc
         aria2Token: '',    // 与 aria2 的 --rpc-secret 一致；留空表示该实例没开鉴权
-        aria2Split: DEFAULT_ARIA2_SPLIT   // 每个任务的并发连接数（同时作用于 split 与 max-connection-per-server）
+        aria2Split: DEFAULT_ARIA2_SPLIT,  // 每个任务的并发连接数（同时作用于 split 与 max-connection-per-server）
+        // aria2 那台机器上的归档根目录（绝对路径）。填了就按 <游戏名>/<Mod名>/ 归档，
+        // 留空则用 aria2 自己的 --dir，不建子目录。
+        aria2BaseDir: ''
     };
 
     let CFG = Object.assign({}, DEFAULTS);
@@ -1557,6 +1560,7 @@
             '    <summary class="nme-cfg-section">aria2 远程下载</summary>',
             '    <label class="nme-ai-field"><span>RPC 地址</span><input id="nme-cfg-aria2url" type="text" spellcheck="false" placeholder="http://设备地址:端口/jsonrpc"></label>',
             '    <label class="nme-ai-field"><span>Token</span><input id="nme-cfg-aria2token" type="password" spellcheck="false" placeholder="留空表示该实例无鉴权"></label>',
+            '    <label class="nme-ai-field"><span>归档根目录</span><input id="nme-cfg-aria2base" type="text" spellcheck="false" placeholder="aria2 那台机器上的绝对路径，留空则不建子目录"></label>',
             '    <div class="nme-cfg-row">',
             '      <span class="nme-cfg-label">并发连接数</span>',
             '      <input id="nme-cfg-aria2split" class="nme-cfg-num" type="number" min="1" max="16" step="1">',
@@ -1619,6 +1623,7 @@
             aria2Url: pick('#nme-cfg-aria2url'),
             aria2Token: pick('#nme-cfg-aria2token'),
             aria2Split: pick('#nme-cfg-aria2split'),
+            aria2Base: pick('#nme-cfg-aria2base'),
             aria2Test: pick('#nme-cfg-aria2test')
         };
     }
@@ -1641,6 +1646,7 @@
         refs.aria2Url.value = CFG.aria2Url || '';
         refs.aria2Token.value = CFG.aria2Token || '';
         refs.aria2Split.value = String(CFG.aria2Split == null ? 8 : CFG.aria2Split);
+        refs.aria2Base.value = CFG.aria2BaseDir || '';
         refs.url.value = aiCfg.url || AI_DEFAULT_URL;
         refs.key.value = aiCfg.key || '';
         refs.model.value = aiCfg.model || AI_DEFAULT_MODEL;
@@ -1672,6 +1678,7 @@
         CFG.aria2Url = refs.aria2Url.value.trim();
         CFG.aria2Token = refs.aria2Token.value.trim();
         CFG.aria2Split = clampNumber(refs.aria2Split.value, ARIA2_SPLIT_MIN, ARIA2_SPLIT_MAX, DEFAULT_ARIA2_SPLIT);
+        CFG.aria2BaseDir = refs.aria2Base.value.trim();
         saveCfg();
 
         aiCfg.url = refs.url.value.trim() || AI_DEFAULT_URL;
@@ -2286,16 +2293,32 @@
             if (!resolved || !resolved.url) throw new DlError('EMPTY', '没拿到可用的下载地址');
             btn.textContent = '发送中…';
 
+            // 文件名与归档路径全部复用归档下载那套现成逻辑，不另写一份：
+            //   pickGameNameFromDom / pickModTitleFromDom 取上下文
+            //   archiveFolderPath 生成 <游戏名>/<Mod名>
+            //   pickDownloadFileName 做「接口名 → 标题 → URL 末段 → mod+版本」兜底并补扩展名
+            //   sanitizeFileName 清洗非法字符与超长
+            const gameName = pickGameNameFromDom();
+            const modTitle = pickModTitleFromDom();
+            const folderPath = archiveFolderPath(gameName, modTitle || ('mod-' + ctx.modId));
+            const finalName = sanitizeFileName(pickDownloadFileName(
+                { name: file.name, version: file.version },
+                resolved.url,
+                modTitle,
+                resolved.filename,
+                file.fileId
+            ));
+
+            const task = { url: resolved.url, filename: finalName };
+            if (CFG.aria2BaseDir) {
+                // aria2 的 dir 会覆盖它自己的 --dir，必须是绝对路径；
+                // 传相对路径会落到 aria2 进程的 cwd，而不是它配置的下载目录
+                const base = CFG.aria2BaseDir.replace(/\/+$/, '');
+                task.dir = base + '/' + folderPath;
+            }
             const sender = dlAria2SenderGet();
-            // 文件名：只有接口给出的名字带扩展名时才显式指定 out。
-            // 文件列表里的 name 是展示名（如 "Illustration Anti Censorship"），
-            // 拿它当磁盘文件名会得到一个没有扩展名、双击打不开的文件；
-            // 交给 aria2 从 URL 末段取名反而一定带扩展名。
-            const candidateName = resolved.filename || '';
-            const hasExtension = /\.[A-Za-z0-9]{1,8}$/.test(candidateName);
-            const task = hasExtension ? { url: resolved.url, filename: candidateName } : { url: resolved.url };
             const gids = await sender.send([task]);
-            const shownName = hasExtension ? candidateName : (file.name || '文件');
+            const shownName = finalName;
             dlStatus('已交给 aria2：' + shownName + '（gid ' + gids[0] + '）', 'ok');
         } catch (e) {
             dlStatus((e && e.message) || String(e), 'err');
