@@ -2575,7 +2575,7 @@
         }
 
         // 同一个 mod 的多个文件只需要查一次文件列表：键是 gameId/modId，
-        // 值是文件列表；查询失败时存下 Error，后续同 mod 的文件直接复用这条失败记录
+        // 值是 { files } 或 { error }——失败也缓存，免得同 mod 的后续文件反复重试同一个坏请求
         const fileCache = {};
         // 回填是补历史，可能被反复点。计数必须按「本次新增」算：
         // 写标记本身是覆盖（markDl 对同一 fileId 幂等），但同类重复写会让第二次点
@@ -2632,7 +2632,8 @@
             marked.push(fileId);
         }
 
-        // 反馈要给三个数：新增 / 跳过 / 失败。已存在单列，避免第二次点被读成「又补了一批」
+        // 反馈给出四个数：本次新增 / 已存在 / 跳过 / 失败。
+        // 已存在单列，避免第二次点被读成「又补了一批」
         const summary = ['新增 ' + marked.length + '、已存在 ' + already.length +
             '、跳过 ' + skipped.length + '、失败 ' + failed.length];
         if (skipped.length) summary.push('跳过原因：' + summarizeSkipReasons(skipped));
