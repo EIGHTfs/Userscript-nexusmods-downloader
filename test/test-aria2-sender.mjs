@@ -6,7 +6,7 @@
  *
  * 用法：
  *   node test/test-aria2-sender.mjs                 # 只测离线逻辑（默认）
- *   ARIA2_RPC=http://127.0.0.1:16800/jsonrpc ARIA2_TOKEN=testtoken node test/test-aria2-sender.mjs
+ *   ARIA2_RPC=<你的 aria2 RPC 地址> ARIA2_TOKEN=<可选> node test/test-aria2-sender.mjs
  *                                                    # 额外跑真实 RPC 联调
  */
 import fs from 'node:fs';

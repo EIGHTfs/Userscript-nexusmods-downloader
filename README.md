@@ -20,6 +20,7 @@
 | 合集批量下载 | 每个 mod 各自一个文件夹，可暂停 | 合集页面板 |
 | 下载历史提醒 | 标出有新版本的已下载模组 | 下载面板 |
 | 跳过等待页 | 自动跳过下载倒计时 | 自动 |
+| **发送到 aria2** | 把链接交给 aria2 多线程下载，不占浏览器带宽 | 文件行「→ aria2」 |
 
 ### 界面
 
@@ -177,6 +178,8 @@ node test/test-route-key.mjs            # 站内路由键判定
 node test/test-speed-meter.mjs          # 速度估算与停滞判据
 node test/test-visibility-guard.mjs     # 切后台暂停与恢复
 node test/test-toplevel-load.mjs        # 顶层执行（抓 TDZ 与顶层异常）
+node test/test-aria2-sender.mjs         # aria2 发送组件（设 ARIA2_RPC 可联调真实实例）
+node test/test-aria2-component-sync.mjs # 主脚本内联组件与 lib 源一致性
 ```
 
 ## 文档索引

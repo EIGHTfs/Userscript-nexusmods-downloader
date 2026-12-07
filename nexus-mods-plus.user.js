@@ -2,7 +2,7 @@
 // @name         Nexus Mods 增强（下载增强版）
 // @name:en      Nexus Mods Enhancer (Download Enhanced)
 // @namespace    nexusmods-enhancer-e8
-// @version      1.7.9
+// @version      1.8.0
 // @description  下载增强：按 mod 归档到「游戏名/Mod名」目录，断点续传、总进度条与单文件进度、已下载标记、图片单独下载、合集批量下载、脚本设置面板。另含原作的列表增强（80 条/页、9 种排序、中文筛选）、界面中文化与 AI 翻译分析。
 // @description:en  Download enhancements: per-mod folders under game/mod name, resumable downloads, total and per-file progress, downloaded markers, separate image download, collection batch download, settings panel. Also includes the original list enhancements (80 per page, 9 sort modes, Chinese filters), localized UI, and AI translation/analysis.
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
@@ -37,7 +37,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.7.9';
+    const VERSION = '1.8.0';
     const API = 'https://api.nexusmods.com/v2/graphql';
     const LOG_PREFIX = '[N网增强]';
     const AI_DEFAULT_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -46,6 +46,11 @@
     const AI_TIMEOUT = 120000;
 
     // ==================== 配置 ====================
+
+    // aria2 并发连接数的默认值与取值范围；具体地址由使用者在设置面板填
+    const DEFAULT_ARIA2_SPLIT = 8;
+    const ARIA2_SPLIT_MIN = 1;
+    const ARIA2_SPLIT_MAX = 16;
 
     const DEFAULTS = {
         pageSize: 80,      // 每页条数：20 / 40 / 60 / 80（服务端硬上限 80）
@@ -65,7 +70,12 @@
         // 图片不跟着压缩包一起下：图库动辄十几张，顺带请求既费流量也拖慢队列。
         // 已改为面板上独立的「下载图片」按钮；此字段仅保留以兼容旧配置，代码不再读取。
         dlImagesWithMod: false,
-        dlImgLimit: 12     // 单个 mod 最多下载几张图片（0 = 不限）
+        dlImgLimit: 12,    // 单个 mod 最多下载几张图片（0 = 不限）
+        // aria2 远程下载：地址留空表示不启用，文件行不出现「发送到 aria2」按钮。
+        // 地址与 token 由使用者在设置面板里填，代码里不写任何默认主机，换设备只需改配置。
+        aria2Url: '',      // RPC 地址，形如 http://<设备地址>:<端口>/jsonrpc
+        aria2Token: '',    // 与 aria2 的 --rpc-secret 一致；留空表示该实例没开鉴权
+        aria2Split: DEFAULT_ARIA2_SPLIT   // 每个任务的并发连接数（同时作用于 split 与 max-connection-per-server）
     };
 
     let CFG = Object.assign({}, DEFAULTS);
@@ -1542,6 +1552,21 @@
             '    </div>',
             '  </details>',
 
+            // aria2 分组：地址与 token 都由使用者填，代码里不含任何默认主机
+            '  <details class="nme-cfg-group" data-sec="aria2">',
+            '    <summary class="nme-cfg-section">aria2 远程下载</summary>',
+            '    <label class="nme-ai-field"><span>RPC 地址</span><input id="nme-cfg-aria2url" type="text" spellcheck="false" placeholder="http://设备地址:端口/jsonrpc"></label>',
+            '    <label class="nme-ai-field"><span>Token</span><input id="nme-cfg-aria2token" type="password" spellcheck="false" placeholder="留空表示该实例无鉴权"></label>',
+            '    <div class="nme-cfg-row">',
+            '      <span class="nme-cfg-label">并发连接数</span>',
+            '      <input id="nme-cfg-aria2split" class="nme-cfg-num" type="number" min="1" max="16" step="1">',
+            '    </div>',
+            '    <div class="nme-ai-modal-help">填了地址后，文件行才会出现「发送到 aria2」。aria2 侧需开启 RPC 并允许本机访问；地址与 token 只保存在本机脚本存储里。</div>',
+            '    <div class="nme-cfg-row nme-cfg-row-end">',
+            '      <button id="nme-cfg-aria2test" class="nme-ai-btn" type="button">测试连接</button>',
+            '    </div>',
+            '  </details>',
+
             // 调试分组：放一些只影响显示、不影响实际功能的小工具
             '  <details class="nme-cfg-group" data-sec="debug">',
             '    <summary class="nme-cfg-section">调试</summary>',
@@ -1590,7 +1615,11 @@
             url: pick('#nme-cfg-url'),
             key: pick('#nme-cfg-key'),
             model: pick('#nme-cfg-model'),
-            status: pick('#nme-cfg-status')
+            status: pick('#nme-cfg-status'),
+            aria2Url: pick('#nme-cfg-aria2url'),
+            aria2Token: pick('#nme-cfg-aria2token'),
+            aria2Split: pick('#nme-cfg-aria2split'),
+            aria2Test: pick('#nme-cfg-aria2test')
         };
     }
 
@@ -1609,6 +1638,9 @@
         });
         refs.zhUI.checked = !!CFG.zhUI;
         refs.badges.checked = !!CFG.badges;
+        refs.aria2Url.value = CFG.aria2Url || '';
+        refs.aria2Token.value = CFG.aria2Token || '';
+        refs.aria2Split.value = String(CFG.aria2Split == null ? 8 : CFG.aria2Split);
         refs.url.value = aiCfg.url || AI_DEFAULT_URL;
         refs.key.value = aiCfg.key || '';
         refs.model.value = aiCfg.model || AI_DEFAULT_MODEL;
@@ -1636,6 +1668,10 @@
         CFG.zhUI = refs.zhUI.checked;
         CFG.badges = refs.badges.checked;
         saveCfg();
+
+        CFG.aria2Url = refs.aria2Url.value.trim();
+        CFG.aria2Token = refs.aria2Token.value.trim();
+        CFG.aria2Split = clampNumber(refs.aria2Split.value, ARIA2_SPLIT_MIN, ARIA2_SPLIT_MAX, DEFAULT_ARIA2_SPLIT);
 
         aiCfg.url = refs.url.value.trim() || AI_DEFAULT_URL;
         aiCfg.key = refs.key.value.trim();
@@ -1717,6 +1753,35 @@
             }
         });
 
+        // aria2 测试连接：用面板里当前填的值探活，不依赖是否已保存
+        if (refs.aria2Test) {
+            refs.aria2Test.addEventListener('click', async function () {
+                const url = refs.aria2Url.value.trim();
+                if (!url) { setStatus('先填 RPC 地址', 'err'); return; }
+                refs.aria2Test.disabled = true;
+                const originalText = refs.aria2Test.textContent;
+                refs.aria2Test.textContent = '连接中…';
+                // 用面板里的当前值临时探活，测完还原成已保存的配置，
+                // 避免「点一下测试顺手改了设置」
+                const previous = { url: CFG.aria2Url, token: CFG.aria2Token };
+                try {
+                    const sender = dlAria2SenderGet();
+                    sender.rpcUrl = url;
+                    sender.token = refs.aria2Token.value.trim();
+                    const version = await sender.ping();
+                    setStatus('连接成功：aria2 ' + version, 'ok');
+                } catch (e) {
+                    setStatus((e && e.message) || String(e), 'err');
+                } finally {
+                    refs.aria2Test.disabled = false;
+                    refs.aria2Test.textContent = originalText;
+                    const sender = dlAria2SenderGet();
+                    sender.rpcUrl = previous.url;
+                    sender.token = previous.token;
+                }
+            });
+        }
+
         // 调试：角色徽章预览（只改配色，不持久化，刷新即恢复真实身份）
         const rolePreviewEl = pick('#nme-cfg-rolepreview');
         if (rolePreviewEl) {
@@ -1736,6 +1801,238 @@
             }
         }
     }
+
+    // ==================== aria2 远程下载 ====================
+    // 下面这段与 lib/aria2-sender.js 内容一致：组件独立维护（可对外复用），
+    // 构建前由一致性测试 test/test-aria2-component-sync.mjs 守护两者不漂移。
+    // 改成构建流程后，这里应改为构建注入，不再手工内联。
+
+/**
+ * <aria2-sender> —— 把下载链接交给 aria2 的通用 Web Component
+ *
+ * 设计边界（保持通用性的关键）：
+ *   · 只认 URL，不认识任何具体网站、不读 cookie、不处理登录态
+ *   · 不做下载、不写文件，只把任务投给 aria2 的 JSON-RPC 并回报结果
+ *   · 网络层可注入：油猴里传 GM_xmlhttpRequest 绕开 CORS，普通网页用默认 fetch
+ *
+ * 用法：
+ *   const sender = document.createElement('aria2-sender');
+ *   sender.rpcUrl = 'http://<aria2 设备地址>:<RPC 端口>/jsonrpc';
+ *   sender.token = '<可选，与 aria2 --rpc-secret 一致>';
+ *   sender.split = 8;                       // 每任务并发连接数
+ *   sender.setTransport(fn);                // 可选：自定义 HTTP 传输
+ *   document.body.appendChild(sender);
+ *
+ *   const gids = await sender.send([
+ *       { url: 'https://example.com/a.zip', filename: 'a.zip' }
+ *   ]);
+ *   const info = await sender.status(gids[0]);   // 查进度
+ *
+ * 事件：
+ *   'task-added'   detail: { gid, item }
+ *   'rpc-error'    detail: { method, message, code }
+ */
+(function () {
+    'use strict';
+
+    // aria2 默认值：8 连接在多数场景够用，又不容易触发站点限流
+    const DEFAULT_SPLIT = 8;
+    // RPC 调用的超时（毫秒）：aria2 通常很快，超时说明设备不可达
+    const RPC_TIMEOUT_MS = 15000;
+
+    class Aria2Sender extends HTMLElement {
+        constructor() {
+            super();
+            // 网络层留空表示用内置 fetch；油猴环境由宿主注入 GM_xmlhttpRequest
+            this._transport = null;
+            // 递增的 RPC 请求 id，便于人工排查日志
+            this._requestId = 0;
+            this._rpcUrl = '';
+            this._token = '';
+            this._split = DEFAULT_SPLIT;
+        }
+
+        // ---------- 配置项（用属性也能配，便于 HTML 里直接写） ----------
+
+        get rpcUrl() { return this._rpcUrl || this.getAttribute('rpc-url') || ''; }
+        set rpcUrl(value) { this._rpcUrl = String(value || ''); }
+
+        get token() { return this._token || this.getAttribute('token') || ''; }
+        set token(value) { this._token = String(value || ''); }
+
+        get split() {
+            const raw = this._split != null ? this._split : this.getAttribute('split');
+            const parsed = parseInt(raw, 10);
+            return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_SPLIT;
+        }
+        set split(value) { this._split = value; }
+
+        /** 注入自定义 HTTP 传输：签名 (url, body) => Promise<string> */
+        setTransport(transport) {
+            this._transport = typeof transport === 'function' ? transport : null;
+        }
+
+        // ---------- RPC ----------
+
+        /**
+         * 发一次 JSON-RPC 调用。
+         * aria2 的鉴权方式是「token:密钥」作为 params 的第一项，不是 HTTP 头。
+         */
+        async rpc(method, params) {
+            const url = this.rpcUrl;
+            if (!url) {
+                const error = new Error('未配置 aria2 RPC 地址');
+                this._emitError(method, error);
+                throw error;
+            }
+
+            const finalParams = this.token ? ['token:' + this.token, ...params] : params;
+            const body = JSON.stringify({
+                jsonrpc: '2.0',
+                id: String(++this._requestId),
+                method: method,
+                params: finalParams
+            });
+
+            let raw;
+            try {
+                raw = await this._request(url, body);
+            } catch (networkError) {
+                // 网络层失败（设备不可达、CORS 被拦）与 aria2 返回业务错误要分开报，
+                // 否则用户看到「解析失败」会误以为是参数问题
+                const error = new Error(
+                    '无法连接 aria2（' + url + '）：' + (networkError && networkError.message ? networkError.message : networkError)
+                );
+                this._emitError(method, error);
+                throw error;
+            }
+
+            let payload;
+            try {
+                payload = JSON.parse(raw);
+            } catch (parseError) {
+                const error = new Error('aria2 返回的不是合法 JSON：' + String(raw).slice(0, 120));
+                this._emitError(method, error);
+                throw error;
+            }
+
+            if (payload && payload.error) {
+                const detail = payload.error;
+                const error = new Error(
+                    'aria2 拒绝请求：' + (detail.message || '未知错误') +
+                    (detail.code != null ? '（code ' + detail.code + '）' : '')
+                );
+                error.code = detail.code;
+                this._emitError(method, error);
+                throw error;
+            }
+
+            return payload ? payload.result : undefined;
+        }
+
+        /** 内置传输：用 fetch POST，读写都按文本处理 */
+        _request(url, body) {
+            if (this._transport) return this._transport(url, body);
+
+            const controller = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = controller ? setTimeout(function () { controller.abort(); }, RPC_TIMEOUT_MS) : null;
+
+            return fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: body,
+                signal: controller ? controller.signal : undefined
+            })
+                .then(function (response) { return response.text(); })
+                .finally(function () { if (timer) clearTimeout(timer); });
+        }
+
+        // ---------- 对外方法 ----------
+
+        /** 探活：拿到版本号说明地址与 token 都对 */
+        async ping() {
+            const info = await this.rpc('aria2.getVersion', []);
+            return info && info.version ? String(info.version) : '';
+        }
+
+        /**
+         * 投递下载任务。
+         * items 可以是单项或数组，每项 { url, filename?, dir?, headers? }
+         * 返回 gid 数组（与入参一一对应）。
+         */
+        async send(items) {
+            const list = Array.isArray(items) ? items : [items];
+            const gids = [];
+
+            for (let i = 0; i < list.length; i++) {
+                const item = list[i] || {};
+                if (!item.url) {
+                    const error = new Error('第 ' + (i + 1) + ' 项缺少 url');
+                    this._emitError('aria2.addUri', error);
+                    throw error;
+                }
+
+                const options = {
+                    // 多连接是这个组件相对浏览器直写的核心价值：
+                    // 单流被限速时，多连接往往能把总带宽吃回来
+                    split: String(this.split),
+                    'max-connection-per-server': String(this.split)
+                };
+                if (item.filename) options.out = String(item.filename);
+                if (item.dir) options.dir = String(item.dir);
+                // aria2 的 header 是数组形式，每项 "Key: Value"
+                if (Array.isArray(item.headers) && item.headers.length) options.header = item.headers;
+
+                const gid = await this.rpc('aria2.addUri', [[item.url], options]);
+                gids.push(gid);
+                this.dispatchEvent(new CustomEvent('task-added', {
+                    detail: { gid: gid, item: item },
+                    bubbles: true,
+                    composed: true
+                }));
+            }
+
+            return gids;
+        }
+
+        /** 查询单个任务状态，只取常用字段，避免把整份任务详情塞进事件 */
+        async status(gid) {
+            const keys = ['status', 'completedLength', 'totalLength', 'downloadSpeed', 'connections', 'errorMessage'];
+            const info = await this.rpc('aria2.tellStatus', [gid, keys]);
+            if (!info) return null;
+
+            const total = Number(info.totalLength) || 0;
+            const completed = Number(info.completedLength) || 0;
+            return {
+                status: info.status,
+                completed: completed,
+                total: total,
+                percent: total ? Math.round((completed / total) * 100) : 0,
+                speed: Number(info.downloadSpeed) || 0,
+                connections: Number(info.connections) || 0,
+                errorMessage: info.errorMessage || ''
+            };
+        }
+
+        /** 停止单个任务（aria2 会保留已下载部分，便于之后续传） */
+        async pause(gid) {
+            await this.rpc('aria2.pause', [gid]);
+        }
+
+        _emitError(method, error) {
+            this.dispatchEvent(new CustomEvent('rpc-error', {
+                detail: { method: method, message: error && error.message, code: error && error.code },
+                bubbles: true,
+                composed: true
+            }));
+        }
+    }
+
+    // 重复注册会抛错，外部脚本重复引入本文件时靠这行兜住
+    if (!customElements.get('aria2-sender')) {
+        customElements.define('aria2-sender', Aria2Sender);
+    }
+})();
 
     // ==================== 下载增强 ====================
     // 参考 Greasy Fork 三个脚本的机制（见 reference/）：
@@ -1923,6 +2220,80 @@
                 return await resolveDownloadUrl(domain, modId, fileId, gameId);
             }
             throw e;
+        }
+    }
+
+    // ---------- aria2 发送 ----------
+
+    // 全局唯一的发送器实例；配置每次调用时同步，改设置后无需重建
+    let dlAria2Sender = null;
+
+    /**
+     * 组件的网络层：走 GM_xmlhttpRequest 绕开跨域限制。
+     * 普通网页里 fetch 受 CORS 限制（aria2 默认不放行），油猴这层可以直连。
+     */
+    function dlAria2Transport(url, body) {
+        return new Promise(function (resolve, reject) {
+            if (typeof GM_xmlhttpRequest !== 'function') {
+                reject(new Error('当前脚本管理器不支持跨域请求，无法连接 aria2'));
+                return;
+            }
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: url,
+                headers: { 'Content-Type': 'application/json' },
+                data: body,
+                timeout: 15000,
+                onload: function (res) { resolve(res.responseText || ''); },
+                onerror: function () { reject(new Error('连不上 aria2，检查地址与网络')); },
+                ontimeout: function () { reject(new Error('连接 aria2 超时')); }
+            });
+        });
+    }
+
+    /** 取（或创建）发送器，并把当前配置同步进去 */
+    function dlAria2SenderGet() {
+        if (!dlAria2Sender) {
+            dlAria2Sender = document.createElement('aria2-sender');
+            dlAria2Sender.setTransport(dlAria2Transport);
+            // 组件不渲染 UI，仅作为发送器存在；挂进 body 只是给它一个归属节点
+            dlAria2Sender.hidden = true;
+            document.body.appendChild(dlAria2Sender);
+        }
+        dlAria2Sender.rpcUrl = CFG.aria2Url || '';
+        dlAria2Sender.token = CFG.aria2Token || '';
+        dlAria2Sender.split = CFG.aria2Split;
+        return dlAria2Sender;
+    }
+
+    /**
+     * 把单个文件交给 aria2。
+     * 与浏览器下载的区别：aria2 自己多线程从 CDN 拉，不占页面带宽，关掉页面也能继续。
+     */
+    async function dlSendToAria2(ctx, file, btn) {
+        if (!CFG.aria2Url) {
+            dlStatus('先在设置里填 aria2 RPC 地址', 'err');
+            return;
+        }
+        const originalText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = '解析地址…';
+        try {
+            const resolved = await resolveWithRetry(ctx.domain, ctx.modId, file.fileId, ctx.gameId);
+            if (!resolved || !resolved.url) throw new DlError('EMPTY', '没拿到可用的下载地址');
+            btn.textContent = '发送中…';
+
+            const sender = dlAria2SenderGet();
+            const gids = await sender.send([
+                { url: resolved.url, filename: resolved.filename || file.name || '' }
+            ]);
+            const shownName = resolved.filename || file.name || '文件';
+            dlStatus('已交给 aria2：' + shownName + '（gid ' + gids[0] + '）', 'ok');
+        } catch (e) {
+            dlStatus((e && e.message) || String(e), 'err');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = originalText;
         }
     }
 
@@ -3457,11 +3828,16 @@
         const list = bar.querySelector('#nme-dl-list');
         if (list) {
             list.addEventListener('click', function (e) {
-                const btn = e.target.closest('.nme-dl-go');
+                // 两个入口共用同一份文件数据，只是通道不同
+                const goBtn = e.target.closest('.nme-dl-go');
+                const ariaBtn = e.target.closest('.nme-dl-aria2');
+                const btn = goBtn || ariaBtn;
                 if (!btn) return;
                 const idx = parseInt(btn.getAttribute('data-idx'), 10);
                 const f = state.dlFiles[idx];
-                if (f) runSingleDownload(ctx, f, btn);
+                if (!f) return;
+                if (ariaBtn) dlSendToAria2(ctx, f, ariaBtn);
+                else runSingleDownload(ctx, f, btn);
             });
         }
         bindArchiveToggles(bar, ctx);
@@ -3807,7 +4183,7 @@
      * 生成单个文件行的 HTML（纯函数，无 DOM 依赖，可单测）。
      * 详情页与合集页的文件行结构一致，抽出来便于复用与测试。
      */
-    function buildFileRowHtml(file, index, downloaded) {
+    function buildFileRowHtml(file, index, downloaded, opts) {
         const tag = file.category
             ? '<span class="nme-dl-tag">' + escapeHtml(file.category) + '</span>'
             : '';
@@ -3824,7 +4200,13 @@
             '<div class="nme-dl-name">' + escapeHtml(file.name || ('文件 #' + file.fileId)) + tag + doneTag + '</div>' +
             '<div class="nme-dl-meta">' + escapeHtml(meta) + '</div>' +
             '</div>' +
+            '<div class="nme-dl-row-btns">' +
             '<button class="nme-dl-btn nme-dl-go" type="button" data-idx="' + index + '">一键下载</button>' +
+            // 只有配了 aria2 地址才出现这个按钮：没配的人看不到多余入口
+            (opts && opts.showAria2
+                ? '<button class="nme-dl-btn nme-dl-aria2" type="button" data-idx="' + index + '" title="交给 aria2 下载，不占浏览器带宽">→ aria2</button>'
+                : '') +
+            '</div>' +
             '</div>';
     }
 
@@ -3850,7 +4232,7 @@
             ? '<div class="nme-dl-meta">你下载过这个 mod（具体是哪个文件，接口查不到）</div>'
             : '';
         list.innerHTML = modLevelHint + files.map(function (f, i) {
-            return buildFileRowHtml(f, i, downloaded);
+            return buildFileRowHtml(f, i, downloaded, { showAria2: !!CFG.aria2Url });
         }).join('');
     }
 
@@ -5281,6 +5663,9 @@
             '#nme-dl-bar{color:#e9e9ec;margin:1rem 0;padding:.8rem .95rem;border:1px solid rgba(255,255,255,.16);',
             '  border-radius:.6rem;background:rgba(255,255,255,.04);}',
             // 标题区的两块徽章：mod 名 + 当前登录用户名
+            // 文件行右侧的两个入口：一键下载 + 发送到 aria2
+            '#nme-dl-bar .nme-dl-row-btns{display:flex;gap:.35rem;flex-shrink:0;align-items:center;}',
+            '#nme-dl-bar .nme-dl-aria2{white-space:nowrap;}',
             '.nme-dl-badge{display:inline-block;max-width:60%;overflow:hidden;text-overflow:ellipsis;',
             '  white-space:nowrap;font-size:.75rem;padding:.15rem .45rem;border-radius:.3rem;',
             '  border:1px solid rgba(255,255,255,.18);vertical-align:middle;}',

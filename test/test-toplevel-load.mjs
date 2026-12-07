@@ -74,6 +74,10 @@ function makeSandbox() {
         clearInterval: noop,
         requestAnimationFrame: () => 0,
         MutationObserver: function () { this.observe = noop; this.disconnect = noop; this.takeRecords = () => []; },
+        // Web Component 需要的三样：组件类继承 HTMLElement，注册走 customElements，事件用 CustomEvent
+        HTMLElement: class { constructor() { this._attrs = {}; } getAttribute(n) { return this._attrs[n] ?? null; } setAttribute(n, v) { this._attrs[n] = String(v); } dispatchEvent() { return true; } },
+        customElements: { get: () => undefined, define: noop },
+        CustomEvent: class { constructor(type, init) { this.type = type; this.detail = init && init.detail; } },
         AbortController: function () { this.abort = noop; this.signal = {}; },
         URL: URL,
         URLSearchParams: URLSearchParams,
