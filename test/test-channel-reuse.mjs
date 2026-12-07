@@ -62,11 +62,18 @@ check('aria2 通道复用了归档与命名逻辑', () => {
 
 check('aria2 通道不再自己拼文件名', () => {
     const body = functionBody('dlSendToAria2');
-    // 典型的重复造轮子痕迹：自己判扩展名、自己拿 file.name 当磁盘名
-    const smells = ['hasExtension', '/\\.[A-Za-z0-9]', 'file.name ||'];
+    // 典型的重复造轮子痕迹：自己判扩展名、自己给文件名补后缀
+    const smells = ['hasExtension', '/\\.[A-Za-z0-9]'];
     const found = smells.filter((s) => body.indexOf(s) >= 0);
     if (found.length) throw new Error('仍有自造痕迹：' + found.join('、'));
-    return '无自造痕迹';
+    // file.name 出现本身不算问题——状态行提示里带上文件标题很正常；
+    // 要防的是「把 file.name / file.version 直接当磁盘文件名」。磁盘名必须走
+    // pickDownloadFileName 的兜底链（接口名 → 标题 → URL 末段 → mod+版本）
+    if (/filename\s*[:=][^\n;]*(file\.name|file\.version)/.test(body)) {
+        throw new Error('磁盘文件名直接取自 file.name / file.version，绕过了 pickDownloadFileName');
+    }
+    if (body.indexOf('pickDownloadFileName(') < 0) throw new Error('没走共享的文件名兜底');
+    return '无自造痕迹，磁盘名走 pickDownloadFileName';
 });
 
 check('archiveFolderPath 生成的目录带游戏名层', () => {

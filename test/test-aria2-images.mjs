@@ -113,6 +113,8 @@ function makeImageRun(options) {
         dlStatus: function (text, kind) { statuses.push({ text: text, kind: kind }); },
         resolveArchiveMeta: async function () { return { gameName: '游戏名', modTitle: 'Mod 标题', pictureUrl: 'https://staticdelivery.nexusmods.com/pic/cover.png' }; },
         collectArchiveImages: function () { return options.images || []; },
+        // 已经交给 aria2 的图片地址表：投递前查重、发送成功后登记
+        dlAria2ImageUrls: new Set(options.alreadySentImages || []),
         archiveFolderPath: function (gameName, mod) { return gameName + '/' + mod; },
         // 清洗逻辑另有测试覆盖，这里只关心「拿到的名字有没有被用上」
         sanitizeFileName: function (raw, fallback) { return String(raw || fallback || ''); },

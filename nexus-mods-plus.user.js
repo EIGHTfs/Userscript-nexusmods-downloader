@@ -2373,6 +2373,22 @@
             dlStatus('先在设置里填 aria2 RPC 地址', 'err');
             return;
         }
+
+        // 已经下过的直接拦下：aria2 对已完整的文件会立刻判为完成（实测不重下、不留副本），
+        // 发出这一趟只会白刷一遍状态行。要重下的走「清除已下载记录」再点。
+        if (dlLocalDoneLoad()[String(file.fileId)]) {
+            dlStatus('已下载过：' + (file.name || file.fileId) + '，未重复发送', 'warn');
+            return;
+        }
+
+        // 同一个文件已经在 aria2 跑着：再发会多一个 gid、多一个定时器往同一行进度条写，
+        // 顶部总进度还会被先完成的那条提前摘掉（总进度按 fileId 登记，两条共用一个键）。
+        const runningGid = dlAria2FileGids.get(String(file.fileId));
+        if (runningGid) {
+            dlStatus('已在 aria2 下载中（gid ' + runningGid + '），未重复发送', 'warn');
+            return;
+        }
+
         const originalText = btn.textContent;
         btn.disabled = true;
         btn.textContent = '解析地址…';
@@ -2432,6 +2448,18 @@
     // 就是两个定时器同时轮询同一个任务，刷新几次叠几层。
     const dlAria2Watched = new Map();
 
+    // 反查表：文件 → 正在跑的 gid。
+    //
+    // dlAria2Watched 以 gid 为键，认不出「这个文件是不是已经在跑」。而防重复要按文件判断：
+    // 同一个文件点两次就拿到两个 gid、两套定时器抢同一行进度条，并发时还会把带宽占双份
+    // （实测两任务写同一路径，最终文件正确，但两份数据流真的在跑）。
+    // 刷新后认领会把订阅恢复回来，所以这张表也认得出来「刷新前就在下了」。
+    const dlAria2FileGids = new Map();
+
+    // 已经交给 aria2 的图片地址。图片直链不带签名，同一个 URL 就是同一张图，
+    // 重复投递只会让 aria2 再认出一次「已完整」并刷一遍状态行。
+    const dlAria2ImageUrls = new Set();
+
     /**
      * 订阅一个 aria2 任务的进度，喂进面板的三个地方：行内进度条、顶部总进度、状态行。
      *
@@ -2444,8 +2472,12 @@
      */
     function dlWatchAria2Task(sender, gid, file, row, displayName) {
         const key = String(gid);
+        const fileKey = String(file.fileId);
         const previous = dlAria2Watched.get(key);
         if (previous) previous();          // 同一个 gid 先摘掉旧订阅，定时器不叠加
+        // 登记「这个文件正在跑」：发送前的重复判断靠它。
+        // 刷新后认领回来的任务也走这个函数，所以刷新过照样认得出来。
+        dlAria2FileGids.set(fileKey, key);
 
         const rowUi = rowProgressUi(row);
         if (rowUi) rowUi.start();
@@ -2460,6 +2492,8 @@
                 }
                 untrackDownloadProgress(file.fileId);
                 dlAria2Watched.delete(key);
+                // 只摘掉自己这条登记：同一文件若因历史遗留有两个任务，别把别人的一起抹掉
+                if (dlAria2FileGids.get(fileKey) === key) dlAria2FileGids.delete(fileKey);
                 markDl(file.fileId);
                 // markDl 只落存储；不补当前行徽章就要等下次刷新才看得见
                 markPanelRowDownloaded(row);
@@ -2470,6 +2504,8 @@
                 if (rowUi) rowUi.finish();
                 untrackDownloadProgress(file.fileId);
                 dlAria2Watched.delete(key);
+                // 只摘掉自己这条登记：同一文件若因历史遗留有两个任务，别把别人的一起抹掉
+                if (dlAria2FileGids.get(fileKey) === key) dlAria2FileGids.delete(fileKey);
                 dlStatus('aria2 中断：' + (info.errorMessage || info.status), 'err');
                 return;
             }
@@ -4182,9 +4218,17 @@
         try {
             const meta = await resolveArchiveMeta(ctx);
             const folderPath = archiveFolderPath(meta.gameName, meta.modTitle || ('mod-' + ctx.modId));
-            const images = collectArchiveImages({ ctxMode: 'detail', pictureUrl: meta.pictureUrl });
-            if (!images.length) {
+            const allImages = collectArchiveImages({ ctxMode: 'detail', pictureUrl: meta.pictureUrl });
+            if (!allImages.length) {
                 dlStatus('该 mod 没有可下载的图片', 'warn');
+                return;
+            }
+            // 已经交给过 aria2 的图片跳过：图片直链不带签名，同一个 URL 就是同一张图，
+            // 再投一遍只会让 aria2 又认一次「已完整」，白刷一遍状态行
+            const images = allImages.filter(function (imageUrl) { return !dlAria2ImageUrls.has(imageUrl); });
+            const repeatedImageCount = allImages.length - images.length;
+            if (!images.length) {
+                dlStatus('这 ' + allImages.length + ' 张图片已经交给过 aria2，未重复发送', 'warn');
                 return;
             }
 
@@ -4208,10 +4252,13 @@
                 btn.textContent = '发送 ' + (sent + batch.length) + '/' + images.length + '…';
                 const gids = await sender.send(batch);
                 sent += gids.length;
+                // 发送成功才登记：失败的那批并没真正投出去，下次还得能重投
+                batch.forEach(function (task) { dlAria2ImageUrls.add(task.url); });
                 dlStatus('已交给 aria2 ' + sent + '/' + images.length + ' 张图片（' + folderPath + '/）', 'ok');
             }
 
-            dlStatus('图片已全部交给 aria2：' + sent + ' 张 → ' + (base ? base + '/' + folderPath : 'aria2 默认目录') + '/', 'ok');
+            const skippedImageNote = repeatedImageCount ? '，跳过已投递 ' + repeatedImageCount + ' 张' : '';
+            dlStatus('图片已全部交给 aria2：' + sent + ' 张' + skippedImageNote + ' → ' + (base ? base + '/' + folderPath : 'aria2 默认目录') + '/', 'ok');
         } catch (e) {
             dlStatus((e && e.message) || String(e), 'err');
         } finally {
@@ -5155,7 +5202,7 @@
     }
 
     /**
-     * 合集批量下载的准备阶段：校验、用户确认、目录授权、读取历史。
+     * 合集批量下载的准备阶段：校验、向使用者确认、目录授权、读取历史。
      * 返回 null 表示条件不满足或用户取消，调用方直接结束。
      * 抽出来是为了让 startCollectionDownload 只保留「循环 + 状态推进」这条主线。
      */
@@ -6092,7 +6139,7 @@
      * - 收起态：一个胶囊按钮，显示当前视图状态（绿点=增强，琥珀点=原生）
      * - 展开态：一个快捷操作面板，根据当前页面类型提供不同入口
      *   列表/搜索页：视图切换、每页条数、快捷筛选、排序、AI 解读本页
-     *   模组详情页：视图切换、AI 翻译、AI 分析
+     *   模组详情页：视图切换、AI 翻译、分析面板
      *   合集页：视图切换、批量下载
      *   其它页：视图切换、AI 配置
      * 始终挂在 body 上，不依赖增强视图面板是否存在。

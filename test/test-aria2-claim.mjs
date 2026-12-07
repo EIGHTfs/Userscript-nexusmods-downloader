@@ -78,6 +78,8 @@ function check(name, actual, expected) {
 
 const PARSE_NAMES = ['fileNameFromUrl', 'normalizeFileName', 'parseNexusCdnUrl', 'parseNexusFileNameVersion', 'pickFileIdByUrl'];
 const WATCHED_DECL = extractDeclaration('^    const dlAria2Watched = new Map\\(\\);$', ' aria2 订阅表声明');
+// 反查表：文件 → 正在跑的 gid。订阅函数往里登记，发送前的重复判断读它
+const FILE_GIDS_DECL = extractDeclaration('^    const dlAria2FileGids = new Map\\(\\);$', ' 文件→gid 反查表声明');
 
 const URL_REAL = {
     characterV1: 'https://files.nexus-cdn.com/5577/997/Character%20Anti%20Censorship%2099%20P-997-1-1778285942.zip?md5=x&expires=1&user_id=1',
@@ -119,7 +121,7 @@ function makeWatchRun() {
         fmtSize: function (n) { return String(n) + 'B'; }
     };
     const ctx = vm.createContext(sandbox);
-    vm.runInContext(WATCHED_DECL + '\n' + extractFunction('dlWatchAria2Task'), ctx, { filename: 'watch.js' });
+    vm.runInContext(FILE_GIDS_DECL + '\n' + WATCHED_DECL + '\n' + extractFunction('dlWatchAria2Task'), ctx, { filename: 'watch.js' });
     const sender = {
         watch: function (gid, onUpdate) {
             const stop = function () { stops.push(gid); };
