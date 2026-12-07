@@ -2416,22 +2416,31 @@
             const row = btn.closest ? btn.closest('.nme-dl-row') : null;
             const rowUi = row ? rowProgressUi(row) : null;
             if (rowUi) rowUi.start();
+            // 登记成「正在下载」的一员，多任务时顶部才会汇总出总进度条；
+            // 浏览器下载那条路径也是这么进的，不登记就只有状态行、没有总进度
+            trackDownloadProgress(file.fileId, 0, 0);
             sender.watch(gid, function (info) {
                 if (info.status === 'complete') {
                     if (rowUi) {
                         rowUi.update({ loaded: info.total || info.completed, total: info.total });
                         rowUi.finish();
                     }
+                    untrackDownloadProgress(file.fileId);
                     markDl(file.fileId);
+                    // 写完存储还要把当前行补上徽章：markDl 只落记录，
+                    // 不重渲染的话要等下次刷新面板才看得见（浏览器下载那条路径也这么做）
+                    markPanelRowDownloaded(btn);
                     dlStatus('aria2 已完成：' + finalName, 'ok');
                     return;
                 }
                 if (info.status === 'error' || info.status === 'removed') {
                     if (rowUi) rowUi.finish();
+                    untrackDownloadProgress(file.fileId);
                     dlStatus('aria2 中断：' + (info.errorMessage || info.status), 'err');
                     return;
                 }
                 if (rowUi) rowUi.update({ loaded: info.completed, total: info.total });
+                trackDownloadProgress(file.fileId, info.completed, info.total);
                 const speedText = fmtSpeed(info.speed);
                 dlStatus('aria2 下载中 ' + info.percent + '% · ' + fmtSize(info.completed) +
                     (info.total ? ' / ' + fmtSize(info.total) : '') +

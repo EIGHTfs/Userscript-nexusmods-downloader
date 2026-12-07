@@ -91,6 +91,53 @@ check('两个通道用的是同一份文件名兜底', () => {
     return '都走 pickDownloadFileName';
 });
 
+
+check('所有下载通道完成时都更新「已下载」徽章', () => {
+    // 这条守的是一个具体缺陷：markDl 只写存储，徽章要等重新渲染才出现；
+    // 某条通道只调 markDl 不调 markPanelRowDownloaded，用户就会看到
+    // 「下载完成了但徽章没亮」，以为没记上。
+    // 判据：每个出现 markDl( 完成标记的地方，同一函数体里都必须跟着 markPanelRowDownloaded。
+    const fnNames = ['runSingleDownload', 'dlSendToAria2'];
+    const problems = [];
+    fnNames.forEach((name) => {
+        const body = functionBody(name);
+        const markCalls = (body.match(/markDl\(/g) || []).length;
+        const badgeCalls = (body.match(/markPanelRowDownloaded\(/g) || []).length;
+        if (markCalls > 0 && badgeCalls === 0) {
+            problems.push(name + ' 调了 markDl 却没调 markPanelRowDownloaded');
+        }
+    });
+    if (problems.length) throw new Error(problems.join('；'));
+    return fnNames.length + ' 条通道都会补徽章';
+});
+
+check('markPanelRowDownloaded 是幂等的（已有徽章不再加）', () => {
+    const body = functionBody('markPanelRowDownloaded');
+    if (body.indexOf("querySelector('.nme-dl-done')") < 0) {
+        throw new Error('没有「已存在就跳过」的判断，重复调用会叠出多个徽章');
+    }
+    return '有存在性判断';
+});
+
+
+check('所有下载通道都登记到「总进度」汇总里', () => {
+    // 守的缺陷：某条通道只更新自己那行的进度条，没进 dlActiveDownloads，
+    // 顶部就不会出「总进度 X 个文件」，用户看不到整体还剩多少。
+    // 判据：调用了 trackDownloadProgress 的函数里，也要调 untrackDownloadProgress，
+    // 否则完工后那条记录会一直挂在汇总里，总进度永远不消失。
+    const fnNames = ['runSingleDownload', 'dlSendToAria2'];
+    const problems = [];
+    fnNames.forEach((name) => {
+        const body = functionBody(name);
+        const hasTrack = body.indexOf('trackDownloadProgress(') >= 0;
+        const hasUntrack = body.indexOf('untrackDownloadProgress(') >= 0;
+        if (!hasTrack) problems.push(name + ' 没调 trackDownloadProgress');
+        if (hasTrack && !hasUntrack) problems.push(name + ' 调了 track 却没 untrack（总进度不会消失）');
+    });
+    if (problems.length) throw new Error(problems.join('；'));
+    return fnNames.length + ' 条通道都登记且会摘除';
+});
+
 const failed = results.filter((r) => !r.ok);
 console.log('\n结果：' + (results.length - failed.length) + '/' + results.length + ' 通过');
 process.exit(failed.length ? 1 : 0);
