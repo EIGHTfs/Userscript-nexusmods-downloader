@@ -52,6 +52,11 @@
     const ARIA2_SPLIT_MIN = 1;
     const ARIA2_SPLIT_MAX = 16;
 
+    // 回填「已下载」时一次翻多少条 aria2 历史记录。
+    // aria2 默认只保留最近 1000 条结果（--max-download-result），这里取满即可；
+    // 设上限是为了万一实例被调大了保留量，也别把整份历史一口气拉进内存。
+    const DL_ARIA2_BACKFILL_LIMIT = 1000;
+
     const DEFAULTS = {
         pageSize: 80,      // 每页条数：20 / 40 / 60 / 80（服务端硬上限 80）
         view: 'enhanced',  // enhanced | native
@@ -1568,6 +1573,7 @@
             '    <div class="nme-ai-modal-help">填了地址后，文件行才会出现「发送到 aria2」。aria2 侧需开启 RPC 并允许本机访问；地址与 token 只保存在本机脚本存储里。</div>',
             '    <div class="nme-cfg-row nme-cfg-row-end">',
             '      <button id="nme-cfg-aria2test" class="nme-ai-btn" type="button">测试连接</button>',
+            '      <button id="nme-cfg-aria2backfill" class="nme-ai-btn" type="button" title="把 aria2 里已完成的任务补记成本机「已下载」">从 aria2 回填已下载</button>',
             '    </div>',
             '  </details>',
 
@@ -1624,7 +1630,8 @@
             aria2Token: pick('#nme-cfg-aria2token'),
             aria2Split: pick('#nme-cfg-aria2split'),
             aria2Base: pick('#nme-cfg-aria2base'),
-            aria2Test: pick('#nme-cfg-aria2test')
+            aria2Test: pick('#nme-cfg-aria2test'),
+            aria2Backfill: pick('#nme-cfg-aria2backfill')
         };
     }
 
@@ -1783,6 +1790,33 @@
                 } finally {
                     refs.aria2Test.disabled = false;
                     refs.aria2Test.textContent = originalText;
+                    const sender = dlAria2SenderGet();
+                    sender.rpcUrl = previous.url;
+                    sender.token = previous.token;
+                }
+            });
+        }
+
+        // aria2 回填已下载：把早先在 aria2 那台机器下完的文件补记成本机记录。
+        // 与「测试连接」一样用面板当前值临时连、用完还原，避免顺手改了已保存的配置。
+        if (refs.aria2Backfill) {
+            refs.aria2Backfill.addEventListener('click', async function () {
+                const url = refs.aria2Url.value.trim();
+                if (!url) { setStatus('先填 RPC 地址', 'err'); return; }
+                refs.aria2Backfill.disabled = true;
+                const originalText = refs.aria2Backfill.textContent;
+                refs.aria2Backfill.textContent = '回填中…';
+                const previous = { url: CFG.aria2Url, token: CFG.aria2Token };
+                try {
+                    const sender = dlAria2SenderGet();
+                    sender.rpcUrl = url;
+                    sender.token = refs.aria2Token.value.trim();
+                    await dlBackfillFromAria2(setStatus);
+                } catch (e) {
+                    setStatus((e && e.message) || String(e), 'err');
+                } finally {
+                    refs.aria2Backfill.disabled = false;
+                    refs.aria2Backfill.textContent = originalText;
                     const sender = dlAria2SenderGet();
                     sender.rpcUrl = previous.url;
                     sender.token = previous.token;
@@ -2386,6 +2420,183 @@
             btn.disabled = false;
             btn.textContent = originalText;
         }
+    }
+
+    // ---------- 从 aria2 已完成记录回填「已下载」----------
+    //
+    // 场景：同一批 mod 里往往有一部分文件是早先在 aria2 那台机器上下完的。那些下载
+    // 不经过本脚本，本机「已下载」记录里就没有它们，文件行看着像没下过。
+    // 回填就是把 aria2 的已完成记录翻出来，逐个对回 fileId 补记一笔。
+
+    /**
+     * 从 N 网 CDN 直链里取出 gameId / modId 与文件名。
+     * 直链形如 https://files.nexus-cdn.com/<gameId>/<modId>/<文件名>?md5=…&expires=…&user_id=…
+     *
+     * 末段文件名直接复用 fileNameFromUrl：它已经处理了「去掉查询串 + 百分号解码」。
+     * 文件名在 URL 里是编码的（空格 → %20），不先解码就永远匹配不上接口返回的 uri。
+     */
+    function parseNexusCdnUrl(url) {
+        const raw = String(url || '');
+        const matched = /nexus-cdn\.com\/(\d+)\/(\d+)\//i.exec(raw);
+        if (!matched) return null;
+        return {
+            gameId: matched[1],
+            modId: matched[2],
+            fileName: fileNameFromUrl(raw)
+        };
+    }
+
+    /**
+     * 从 CDN 文件名里拆出「名字」与「版本」。
+     *
+     * Nexus 的文件命名是 `<名字>-<modId>-<版本>-<时间戳>.<扩展名>`。版本本身还能再带一段
+     * （`-1-0` 就是 1.0 版本），而名字里也可能带数字与连字符，光靠这条规则切不开——
+     * 所以把已知的 modId 当锚点（modId 从直链路径里取得到、可靠），版本只认后面紧跟的那段。
+     * 切不出来返回 null，交给调用方计入跳过：宁可少标一个，也不要错标一个。
+     */
+    function parseNexusFileNameVersion(fileName, modId) {
+        const withoutExt = String(fileName || '').replace(/\.[a-z0-9]{1,8}$/i, '');
+        const digitsModId = String(modId == null ? '' : modId).replace(/\D/g, '');
+        // 没有 modId 可用时退回「任意数字段当锚点」，仍按最短名字切，避免把名字里的数字吃进去
+        const anchor = digitsModId ? '-(' + digitsModId + ')-' : '-(\\d+)-';
+        const matched = new RegExp('^(.*?)' + anchor + '(\\d+(?:-\\d+)*)-(\\d{9,})$').exec(withoutExt);
+        if (!matched) return null;
+        return { name: matched[1], version: matched[3].split('-').join('.') };
+    }
+
+    /**
+     * 在模组的文件列表里按直链文件名找出 fileId。
+     *
+     * 为什么不能从文件名里的数字硬解析 fileId：
+     * 现代命名带 `-<modId>-<版本>-<时间戳>`，但老文件的命名是 `<名字> 99 P-<modId>-…`，
+     * 里面只有 modId、不含任何 fileId 线索。实测 modId 997 的 Character Anti Censorship
+     * 真实 fileId 是 2092，而文件名里只有 997（那是 modId）。所以一律以接口数据为准。
+     *
+     * 三级匹配，逐级放宽：
+     *   ① uri 完全相同 —— 接口的 uri 就是 CDN 直链末段，最可靠，实测 5/5 都能中
+     *   ② 名字 + 版本都相同 —— uri 字段被改过或缺失时兜底
+     *   ③ 名字前缀 + 版本相同 —— 老文件在名字后面塞了 `99 P` 这类尾巴
+     * 三级都不中就返回空串，由调用方计入「跳过」。
+     */
+    function pickFileIdByUrl(files, fileName, modId) {
+        const list = Array.isArray(files) ? files : [];
+        const target = normalizeFileName(fileName);
+        if (!list.length || !target) return '';
+
+        const sameAsUri = list.filter(function (f) { return normalizeFileName(f.uri) === target; });
+        if (sameAsUri.length) return sameAsUri[0].fileId;
+
+        const parsed = parseNexusFileNameVersion(fileName, modId);
+        if (!parsed) return '';
+
+        const baseName = normalizeFileName(parsed.name);
+        const sameNameVersion = list.filter(function (f) {
+            return normalizeFileName(f.name) === baseName && String(f.version) === parsed.version;
+        });
+        if (sameNameVersion.length) return sameNameVersion[0].fileId;
+
+        const prefixVersion = list.filter(function (f) {
+            const apiName = normalizeFileName(f.name);
+            return !!apiName && baseName.indexOf(apiName) === 0 && String(f.version) === parsed.version;
+        });
+        if (prefixVersion.length === 1) return prefixVersion[0].fileId;
+        return '';
+    }
+
+    /** 把跳过原因归类计数：几十条明细直接铺在状态行里没人看得完 */
+    function summarizeSkipReasons(skipped) {
+        const counts = {};
+        (Array.isArray(skipped) ? skipped : []).forEach(function (item) {
+            const reason = (item && item.reason) || '未知原因';
+            counts[reason] = (counts[reason] || 0) + 1;
+        });
+        return Object.keys(counts).map(function (reason) {
+            return reason + ' ' + counts[reason];
+        }).join('、');
+    }
+
+    /**
+     * 把 aria2 已完成的任务回填成本机「已下载」标记。
+     *
+     * report(text, kind) 沿用 archiveDownload 的 log 约定：把每一步写进调用处的状态行。
+     * 单条记录失败只记跳过、不中断整轮——回填是批处理，一条坏数据不该让其余全部作废。
+     * 返回 { marked, skipped } 便于调用处与测试断言。
+     */
+    async function dlBackfillFromAria2(report) {
+        const say = typeof report === 'function' ? report : function () {};
+        const sender = dlAria2SenderGet();
+        say('正在读取 aria2 已完成记录…', 'busy');
+
+        const stopped = await sender.rpc('aria2.tellStopped', [0, DL_ARIA2_BACKFILL_LIMIT, ['status', 'files']]);
+        const tasks = (Array.isArray(stopped) ? stopped : []).filter(function (task) {
+            return task && task.status === 'complete';
+        });
+
+        // 一条任务可能含多个文件；同一 URL 在 uris 里会重复很多份（aria2 为每个连接记一条），按 URL 去重
+        const urls = [];
+        tasks.forEach(function (task) {
+            const files = Array.isArray(task.files) ? task.files : [];
+            files.forEach(function (file) {
+                const uris = file && Array.isArray(file.uris) ? file.uris : [];
+                const uri = uris.length && uris[0] ? uris[0].uri : '';
+                if (uri && urls.indexOf(uri) < 0) urls.push(uri);
+            });
+        });
+
+        if (!urls.length) {
+            say('aria2 里没有已完成任务', 'warn');
+            return { marked: [], skipped: [] };
+        }
+
+        // 同一个 mod 的多个文件只需要查一次文件列表：键是 gameId/modId，
+        // 值是模块列表；查询失败时存下 Error，后续同 mod 的文件直接复用这条失败原因
+        const fileCache = {};
+        const marked = [];
+        const skipped = [];
+
+        for (let i = 0; i < urls.length; i++) {
+            const url = urls[i];
+            say('回填 ' + (i + 1) + '/' + urls.length + '…', 'busy');
+
+            const parsed = parseNexusCdnUrl(url);
+            if (!parsed) {
+                skipped.push({ url: url, reason: '不是 N 网 CDN 直链' });
+                continue;
+            }
+
+            const cacheKey = parsed.gameId + '/' + parsed.modId;
+            if (!fileCache[cacheKey]) {
+                try {
+                    const data = await gqlRequest(Q_MOD_FILES, { modId: parsed.modId, gameId: parsed.gameId }, 'ModFiles');
+                    fileCache[cacheKey] = (data && data.modFiles) || [];
+                } catch (error) {
+                    fileCache[cacheKey] = error;
+                }
+            }
+
+            const files = fileCache[cacheKey];
+            if (files instanceof Error) {
+                skipped.push({ url: url, reason: '文件列表接口失败' });
+                continue;
+            }
+
+            const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+            if (!fileId) {
+                skipped.push({ url: url, reason: '匹配不到 fileId' });
+                continue;
+            }
+            // 同一文件被多个任务下过（续传、重下会各留一条记录），只标一次
+            if (marked.indexOf(fileId) >= 0) continue;
+
+            markDl(fileId);
+            marked.push(fileId);
+        }
+
+        const summary = ['已回填 ' + marked.length + ' 个文件'];
+        if (skipped.length) summary.push('跳过 ' + skipped.length + ' 个（' + summarizeSkipReasons(skipped) + '）');
+        if (marked.length) summary.push('重新打开文件列表即可看到徽章');
+        say(summary.join('，'), marked.length ? 'ok' : 'warn');
+        return { marked: marked, skipped: skipped };
     }
 
     /** 触发下载：a[download] 点击，不离开当前页；nxm:// 交给 Vortex */
