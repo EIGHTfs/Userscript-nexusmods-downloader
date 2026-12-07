@@ -2287,10 +2287,15 @@
             btn.textContent = '发送中…';
 
             const sender = dlAria2SenderGet();
-            const gids = await sender.send([
-                { url: resolved.url, filename: resolved.filename || file.name || '' }
-            ]);
-            const shownName = resolved.filename || file.name || '文件';
+            // 文件名：只有接口给出的名字带扩展名时才显式指定 out。
+            // 文件列表里的 name 是展示名（如 "Illustration Anti Censorship"），
+            // 拿它当磁盘文件名会得到一个没有扩展名、双击打不开的文件；
+            // 交给 aria2 从 URL 末段取名反而一定带扩展名。
+            const candidateName = resolved.filename || '';
+            const hasExtension = /\.[A-Za-z0-9]{1,8}$/.test(candidateName);
+            const task = hasExtension ? { url: resolved.url, filename: candidateName } : { url: resolved.url };
+            const gids = await sender.send([task]);
+            const shownName = hasExtension ? candidateName : (file.name || '文件');
             dlStatus('已交给 aria2：' + shownName + '（gid ' + gids[0] + '）', 'ok');
         } catch (e) {
             dlStatus((e && e.message) || String(e), 'err');
