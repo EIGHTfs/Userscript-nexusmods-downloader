@@ -2,9 +2,9 @@
 // @name         Nexus Mods 增强（下载增强版）
 // @name:en      Nexus Mods Enhancer (Download Enhanced)
 // @namespace    nexusmods-enhancer-e8
-// @version      1.8.0
-// @description  下载增强：按 mod 归档到「游戏名/Mod名」目录，断点续传、总进度条与单文件进度、已下载标记、图片单独下载、合集批量下载、脚本设置面板。另含原作的列表增强（80 条/页、9 种排序、中文筛选）、界面中文化与 AI 翻译分析。
-// @description:en  Download enhancements: per-mod folders under game/mod name, resumable downloads, total and per-file progress, downloaded markers, separate image download, collection batch download, settings panel. Also includes the original list enhancements (80 per page, 9 sort modes, Chinese filters), localized UI, and AI translation/analysis.
+// @version      1.8.1
+// @description  下载增强：按 mod 归档到「游戏名/Mod名」，断点续传、进度条、已下载标记、图片与合集下载，可交给 aria2 下载（刷新后自动接回进度）。另含列表增强、界面中文化与 AI 翻译分析、设置面板。
+// @description:en  Download enhancements: per-mod folders, resumable downloads, progress bars, downloaded markers, image/collection download, and handing tasks to aria2 (progress restored after reload). Plus the original list enhancements, localized UI, AI translation and a settings panel.
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
 // @author       SmallRob, EIGHTfs
 // @match        https://www.nexusmods.com/*
@@ -37,7 +37,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.8.0';
+    const VERSION = '1.8.1';
     const API = 'https://api.nexusmods.com/v2/graphql';
     const LOG_PREFIX = '[N网增强]';
     const AI_DEFAULT_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -2411,47 +2411,158 @@
             const gid = gids[0];
             dlStatus('已交给 aria2：' + finalName + '（gid ' + gid + '）', 'ok');
 
-            // 进度回显：复用行内进度条组件，把 aria2 侧的状态喂进去。
-            // 说明：这是服务端进度，与浏览器直写那条通道互不干扰。
-            const row = btn.closest ? btn.closest('.nme-dl-row') : null;
-            const rowUi = row ? rowProgressUi(row) : null;
-            if (rowUi) rowUi.start();
-            // 登记成「正在下载」的一员，多任务时顶部才会汇总出总进度条；
-            // 浏览器下载那条路径也是这么进的，不登记就只有状态行、没有总进度
-            trackDownloadProgress(file.fileId, 0, 0);
-            sender.watch(gid, function (info) {
-                if (info.status === 'complete') {
-                    if (rowUi) {
-                        rowUi.update({ loaded: info.total || info.completed, total: info.total });
-                        rowUi.finish();
-                    }
-                    untrackDownloadProgress(file.fileId);
-                    markDl(file.fileId);
-                    // 写完存储还要把当前行补上徽章：markDl 只落记录，
-                    // 不重渲染的话要等下次刷新面板才看得见（浏览器下载那条路径也这么做）
-                    markPanelRowDownloaded(btn);
-                    dlStatus('aria2 已完成：' + finalName, 'ok');
-                    return;
-                }
-                if (info.status === 'error' || info.status === 'removed') {
-                    if (rowUi) rowUi.finish();
-                    untrackDownloadProgress(file.fileId);
-                    dlStatus('aria2 中断：' + (info.errorMessage || info.status), 'err');
-                    return;
-                }
-                if (rowUi) rowUi.update({ loaded: info.completed, total: info.total });
-                trackDownloadProgress(file.fileId, info.completed, info.total);
-                const speedText = fmtSpeed(info.speed);
-                dlStatus('aria2 下载中 ' + info.percent + '% · ' + fmtSize(info.completed) +
-                    (info.total ? ' / ' + fmtSize(info.total) : '') +
-                    (speedText ? ' · ' + speedText : ''), 'busy');
-            });
+            // 订阅进度、行内进度条、总进度登记、完工补徽章，全部交给同一个函数。
+            // 刷新页面后的「认领」走的也是它——两个入口各写一遍，就必然像上一版那样
+            // 漏掉某条收尾动作（漏过 markPanelRowDownloaded、漏过 trackDownloadProgress）
+            dlWatchAria2Task(sender, gid, file, btn.closest ? btn.closest('.nme-dl-row') : null, finalName);
         } catch (e) {
             dlStatus((e && e.message) || String(e), 'err');
         } finally {
             btn.disabled = false;
             btn.textContent = originalText;
         }
+    }
+
+    // ---------- aria2 进度订阅（发送与认领共用）----------
+
+    // aria2 订阅表：gid → 停止函数。
+    //
+    // 为什么需要一张表：刷新（或重开）面板会重新认领同一个 gid。组件里的 watch()
+    // 每次调用都新起一个定时器、返回各自的 stop，自己不按 gid 去重——直接再调一次，
+    // 就是两个定时器同时轮询同一个任务，刷新几次叠几层。
+    const dlAria2Watched = new Map();
+
+    /**
+     * 订阅一个 aria2 任务的进度，喂进面板的三个地方：行内进度条、顶部总进度、状态行。
+     *
+     * 必须只有这一处实现：刚发出任务的 dlSendToAria2 与刷新后认领的
+     * dlClaimAria2ActiveTasks 都走它。上一版这段回调只写在发送函数里，
+     * 等认领需求出现时就必然要再抄一遍，而抄的时候极容易漏掉收尾动作
+     * （markPanelRowDownloaded 与 trackDownloadProgress 就是这么漏掉的）。
+     *
+     * row 可为 null（认领时行可能还没渲染出来），那样只更新总进度与状态行。
+     */
+    function dlWatchAria2Task(sender, gid, file, row, displayName) {
+        const key = String(gid);
+        const previous = dlAria2Watched.get(key);
+        if (previous) previous();          // 同一个 gid 先摘掉旧订阅，定时器不叠加
+
+        const rowUi = rowProgressUi(row);
+        if (rowUi) rowUi.start();
+        // 登记成「正在下载」的一员：不登记就只有行内进度条，顶部不汇总（浏览器通道也是这么进）
+        trackDownloadProgress(file.fileId, 0, 0, 'aria2');
+
+        const stop = sender.watch(gid, function (info) {
+            if (info.status === 'complete') {
+                if (rowUi) {
+                    rowUi.update({ loaded: info.total || info.completed, total: info.total });
+                    rowUi.finish();
+                }
+                untrackDownloadProgress(file.fileId);
+                dlAria2Watched.delete(key);
+                markDl(file.fileId);
+                // markDl 只落存储；不补当前行徽章就要等下次刷新才看得见
+                markPanelRowDownloaded(row);
+                dlStatus('aria2 已完成：' + displayName, 'ok');
+                return;
+            }
+            if (info.status === 'error' || info.status === 'removed') {
+                if (rowUi) rowUi.finish();
+                untrackDownloadProgress(file.fileId);
+                dlAria2Watched.delete(key);
+                dlStatus('aria2 中断：' + (info.errorMessage || info.status), 'err');
+                return;
+            }
+            // 下载中不刷状态行：行内进度条与顶部总进度已经在报进度，
+            // 状态行反复刷百分比既冗余又抢眼，只在开始/完成/中断三个节点留话
+            if (rowUi) rowUi.update({ loaded: info.completed, total: info.total });
+            trackDownloadProgress(file.fileId, info.completed, info.total, 'aria2');
+        });
+        dlAria2Watched.set(key, typeof stop === 'function' ? stop : function () {});
+    }
+
+    // aria2.tellActive 只取用得上的字段：少取字段能让响应小一截
+    const DL_ARIA2_ACTIVE_KEYS = ['gid', 'status', 'files', 'completedLength', 'totalLength', 'downloadSpeed', 'errorMessage'];
+
+    /** 按文件行序号取面板里的行元素（认领时要往那一行挂进度条） */
+    function dlPanelRowByIndex(index) {
+        const btn = $('#nme-dl-list .nme-dl-go[data-idx="' + index + '"]');
+        return btn && typeof btn.closest === 'function' ? btn.closest('.nme-dl-row') : null;
+    }
+
+    /**
+     * 把 aria2 上还在跑（或刚下完还没记账）的任务认领回当前面板。
+     *
+     * 为什么需要：任务列表在 aria2 服务端（能活几十分钟），而进度订阅是页面内存里的
+     * 定时器——页面一刷新订阅就没了，服务端那边的下载却还在继续。不认领的话，刷新后
+     * 面板上什么都看不到，进度条永远不动，直到下次手动回填才发现早就下完了。
+     *
+     * 复用：解析直链走 parseNexusCdnUrl，认 fileId 走 pickFileIdByUrl，
+     * 订阅走 dlWatchAria2Task（它内部统一处理行内进度条 / 总进度 / 徽章 / 状态行）。
+     *
+     * 边界：
+     *   - 不属于当前 mod 的任务跳过（不是错，只是不归这个面板管）
+     *   - aria2 连不上就静默返回：认领是锦上添花，不能因为连不上就让面板打不开
+     *   - 只认领当前文件列表里对得上的行，对不上的一律计入跳过
+     */
+    async function dlClaimAria2ActiveTasks(ctx, files) {
+        if (!CFG.aria2Url || !ctx || ctx.mode !== 'detail') return { claimed: [], skipped: [] };
+        const list = Array.isArray(files) ? files : [];
+        if (!list.length) return { claimed: [], skipped: [] };
+
+        const sender = dlAria2SenderGet();
+        let tasks = [];
+        try {
+            tasks = await sender.rpc('aria2.tellActive', [DL_ARIA2_ACTIVE_KEYS]);
+        } catch (e) {
+            return { claimed: [], skipped: [] };
+        }
+
+        const indexByFileId = {};
+        list.forEach(function (file, index) {
+            if (file && file.fileId != null) indexByFileId[String(file.fileId)] = index;
+        });
+
+        const claimed = [];
+        const skipped = [];
+        (Array.isArray(tasks) ? tasks : []).forEach(function (task) {
+            const uris = task && task.files && task.files[0] ? task.files[0].uris : null;
+            const url = (Array.isArray(uris) && uris[0]) ? uris[0].uri : '';
+            const parsed = parseNexusCdnUrl(url);
+            if (!parsed) {
+                skipped.push({ gid: task && task.gid, reason: '不是 N 网 CDN 直链' });
+                return;
+            }
+            if (String(parsed.modId) !== String(ctx.modId)) {
+                skipped.push({ gid: task.gid, reason: '不属于当前 mod' });
+                return;
+            }
+            const fileId = pickFileIdByUrl(list, parsed.fileName, parsed.modId);
+            if (!fileId) {
+                skipped.push({ gid: task.gid, reason: '匹配不到 fileId' });
+                return;
+            }
+            const index = indexByFileId[String(fileId)];
+            if (index == null) {
+                skipped.push({ gid: task.gid, reason: '不在当前文件列表' });
+                return;
+            }
+
+            const file = list[index];
+            const row = dlPanelRowByIndex(index);
+            if (task.status === 'complete') {
+                // 已完成但页面还不知道：补记录 + 补徽章，与手动下载完工同一套收尾
+                markDl(fileId);
+                markPanelRowDownloaded(row);
+                claimed.push({ gid: task.gid, fileId: fileId, status: 'complete' });
+                return;
+            }
+            dlWatchAria2Task(sender, task.gid, file, row, parsed.fileName || file.name);
+            claimed.push({ gid: task.gid, fileId: fileId, status: task.status });
+        });
+
+        if (claimed.length) dlStatus('已恢复 ' + claimed.length + ' 个 aria2 任务的进度', 'ok');
+        return { claimed: claimed, skipped: skipped };
     }
 
     // ---------- 从 aria2 已完成记录回填「已下载」----------
@@ -4300,6 +4411,10 @@
             state.dlFiles = files;
             state.dlGameId = gameId;
             renderDetailFiles(files);
+            // 行刚画好：把 aria2 上还在跑的任务认领回来接着显示进度。
+            // 刷新页面后订阅（定时器）已随页面消失，但服务端的下载还在继续。
+            // 不 await：认领失败/连不上都不该挡住文件列表显示（函数内部自己吞掉异常）
+            dlClaimAria2ActiveTasks(ctx, files);
         } catch (e) {
             list.innerHTML = '<div class="nme-dl-empty nme-dl-err">' + escapeHtml((e && e.message) || String(e)) + '</div>';
         }
@@ -4353,10 +4468,16 @@
         let loaded = 0;
         let total = 0;
         let active = 0;
+        // 按来源分开计数：同一屏里可能浏览器在下一个、aria2 在下一批，
+        // 只说「2 个文件」看不出谁是谁，慢的时候没法判断该盯哪边
+        let browserCount = 0;
+        let aria2Count = 0;
         dlActiveDownloads.forEach(function (item) {
             active++;
             loaded += Number(item.loaded) || 0;
             total += Number(item.total) || 0;
+            if (item.source === 'aria2') aria2Count++;
+            else browserCount++;
         });
         // 只要有下载在进行就显示总进度；不再按「并发数 ≥2」隐藏
         if (!active) {
@@ -4380,16 +4501,30 @@
         const text = document.getElementById('nme-dl-total-text');
         if (text) {
             const speedText = fmtSpeed(totalSpeed);
-            text.textContent = '总进度 ' + active + ' 个文件 · ' +
+            // 来源标注：两种都有才拆开写，只有一种就只写那一个，理论上的「都没有」不写括号
+            let sourceText = '';
+            if (browserCount && aria2Count) sourceText = browserCount + ' 浏览器 · ' + aria2Count + ' aria2';
+            else if (aria2Count) sourceText = 'aria2';
+            else if (browserCount) sourceText = '浏览器';
+            text.textContent = '总进度 ' + active + ' 个文件' + (sourceText ? '（' + sourceText + '）' : '') + ' · ' +
                 (total ? percent + '% · ' + fmtSize(loaded) + ' / ' + fmtSize(total) : fmtSize(loaded)) +
                 (speedText ? ' · ' + speedText : '');
         }
     }
 
-    /** 登记/更新某个下载的进度，并刷新总进度条 */
-    function trackDownloadProgress(fileId, loaded, total) {
+    /**
+     * 登记/更新某个下载的进度，并刷新总进度条。
+     *
+     * source 可空：'browser' | 'aria2'，默认按浏览器算，这样已有的调用点不改也能跑。
+     * 来源只用于顶部那行摘要的「几个浏览器 · 几个 aria2」，不参与进度计算。
+     */
+    function trackDownloadProgress(fileId, loaded, total, source) {
         if (fileId == null) return;
-        dlActiveDownloads.set(String(fileId), { loaded: loaded, total: total });
+        dlActiveDownloads.set(String(fileId), {
+            loaded: loaded,
+            total: total,
+            source: source === 'aria2' ? 'aria2' : 'browser'
+        });
         refreshTotalProgress();
     }
 
