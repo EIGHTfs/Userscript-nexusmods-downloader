@@ -1573,7 +1573,7 @@
             '    <div class="nme-ai-modal-help">填了地址后，文件行才会出现「发送到 aria2」。aria2 侧需开启 RPC 并允许本机访问；地址与 token 只保存在本机脚本存储里。</div>',
             '    <div class="nme-cfg-row nme-cfg-row-end">',
             '      <button id="nme-cfg-aria2test" class="nme-ai-btn" type="button">测试连接</button>',
-            '      <button id="nme-cfg-aria2backfill" class="nme-ai-btn" type="button" title="把 aria2 里已完成的任务补记成本机「已下载」">从 aria2 回填已下载</button>',
+            '      <button id="nme-cfg-aria2backfill" class="nme-ai-btn" type="button" title="把功能上线前用 aria2 下完的文件补记成本机「已下载」（补历史，重复点不会重复写）">从 aria2 回填已下载</button>',
             '    </div>',
             '  </details>',
 
@@ -2424,9 +2424,12 @@
 
     // ---------- 从 aria2 已完成记录回填「已下载」----------
     //
-    // 场景：同一批 mod 里往往有一部分文件是早先在 aria2 那台机器上下完的。那些下载
-    // 不经过本脚本，本机「已下载」记录里就没有它们，文件行看着像没下过。
-    // 回填就是把 aria2 的已完成记录翻出来，逐个对回 fileId 补记一笔。
+    // 定位：一次性历史补救，不是常规机制。
+    // 常规链路是「下载完成 → markDl(fileId) → 落 GM 存储 → 徽章」——浏览器下载与
+    // aria2 下载（dlSendToAria2 在 complete 时标）都走这条，不需要回填。
+    // 需要回填的只有一种情况：本功能上线前就用 aria2 下完的文件，当时没有记过账，
+    // 所以给一个手动扫一遍 aria2 历史、补写标记的入口。它不是日常操作，放在设置面板
+    // aria2 分组里与「测试连接」并排，点一次即可。
 
     /**
      * 从 N 网 CDN 直链里取出 gameId / modId 与文件名。
@@ -2545,14 +2548,20 @@
 
         if (!urls.length) {
             say('aria2 里没有已完成任务', 'warn');
-            return { marked: [], skipped: [] };
+            return { marked: [], already: [], skipped: [], failed: [] };
         }
 
         // 同一个 mod 的多个文件只需要查一次文件列表：键是 gameId/modId，
-        // 值是模块列表；查询失败时存下 Error，后续同 mod 的文件直接复用这条失败原因
+        // 值是文件列表；查询失败时存下 Error，后续同 mod 的文件直接复用这条失败记录
         const fileCache = {};
-        const marked = [];
-        const skipped = [];
+        // 回填是补历史，可能被反复点。计数必须按「本次新增」算：
+        // 写标记本身是覆盖（markDl 对同一 fileId 幂等），但同类重复写会让第二次点
+        // 报一串「标记成功」，看着像又补了一批、其实是原地踏步。
+        const existing = dlLocalDoneLoad();
+        const marked = [];    // 本次真正新增的
+        const already = [];   // 之前就标过的
+        const skipped = [];   // 认得出是文件但匹配不到 fileId（含非 N 网直链）
+        const failed = [];    // 接口报错，没能判断
 
         for (let i = 0; i < urls.length; i++) {
             const url = urls[i];
@@ -2568,35 +2577,47 @@
             if (!fileCache[cacheKey]) {
                 try {
                     const data = await gqlRequest(Q_MOD_FILES, { modId: parsed.modId, gameId: parsed.gameId }, 'ModFiles');
-                    fileCache[cacheKey] = (data && data.modFiles) || [];
+                    fileCache[cacheKey] = { files: (data && data.modFiles) || [] };
                 } catch (error) {
-                    fileCache[cacheKey] = error;
+                    // 失败也进缓存（否则同一个 mod 的后续文件会反复重试同一个失败请求），
+                    // 并且用 { error } 显式标记，不靠 instanceof 判断——跨 realm（沙箱、
+                    // 不同全局环境）时 instanceof 会不成立，接口失败会被误当成「匹配不到 fileId」
+                    fileCache[cacheKey] = { error: error, files: [] };
                 }
             }
 
-            const files = fileCache[cacheKey];
-            if (files instanceof Error) {
-                skipped.push({ url: url, reason: '文件列表接口失败' });
+            const cached = fileCache[cacheKey];
+            if (cached.error) {
+                failed.push({ url: url, reason: '文件列表接口失败' });
                 continue;
             }
 
-            const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+            const fileId = pickFileIdByUrl(cached.files, parsed.fileName, parsed.modId);
             if (!fileId) {
                 skipped.push({ url: url, reason: '匹配不到 fileId' });
                 continue;
             }
-            // 同一文件被多个任务下过（续传、重下会各留一条记录），只标一次
-            if (marked.indexOf(fileId) >= 0) continue;
+            // 同一文件被多个任务下过（续传、重下会各留一条记录），也只算一次
+            if (marked.indexOf(fileId) >= 0 || already.indexOf(fileId) >= 0) continue;
+
+            if (Object.prototype.hasOwnProperty.call(existing, String(fileId))) {
+                already.push(fileId);
+                continue;
+            }
 
             markDl(fileId);
             marked.push(fileId);
         }
 
-        const summary = ['已回填 ' + marked.length + ' 个文件'];
-        if (skipped.length) summary.push('跳过 ' + skipped.length + ' 个（' + summarizeSkipReasons(skipped) + '）');
+        // 反馈要给三个数：新增 / 跳过 / 失败。已存在单列，避免第二次点被读成「又补了一批」
+        const summary = ['新增 ' + marked.length + '、已存在 ' + already.length +
+            '、跳过 ' + skipped.length + '、失败 ' + failed.length];
+        if (skipped.length) summary.push('跳过原因：' + summarizeSkipReasons(skipped));
         if (marked.length) summary.push('重新打开文件列表即可看到徽章');
-        say(summary.join('，'), marked.length ? 'ok' : 'warn');
-        return { marked: marked, skipped: skipped };
+        if (!marked.length && already.length) summary.push('没有需要补记的文件');
+        const kind = (failed.length && !marked.length) ? 'err' : (marked.length ? 'ok' : 'warn');
+        say(summary.join('，'), kind);
+        return { marked: marked, already: already, skipped: skipped, failed: failed };
     }
 
     /** 触发下载：a[download] 点击，不离开当前页；nxm:// 交给 Vortex */
@@ -2638,6 +2659,9 @@
     const DL_FOLDER_MAX = 80;                         // 目录名长度上限，避开各系统路径长度限制
     const DL_FILE_NAME_MAX = 120;                     // 文件名长度上限（保留扩展名）
     const DL_IMG_GAP_MS = 400;                        // 相邻图片下载间隔，避免一次弹太多下载被浏览器拦
+    // 把图片交给 aria2 时每批多少个任务：一次投几十上百个会把 aria2 的待下载队列
+    // 和回显状态行一起压垮，分批投递还能在批次之间更新「已发 M/N」的进度
+    const DL_ARIA2_IMAGE_BATCH = 20;
     const DL_FILE_EXT = /\.(zip|7z|rar|tar|gz|tgz|xz|bz2|zst|fomod|omod|exe|bin|pak|jar|pdf|txt)$/i;
     const DL_IMG_EXT = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
 
@@ -3870,6 +3894,77 @@
     }
 
     /**
+     * 按批切分任务列表。
+     * 分批是「别一次把 aria2 队列压垮、并在批次之间能报进度」的手段，
+     * 切成什么形状纯算术决定，抽出来单独可测。
+     */
+    function splitIntoBatches(list, size) {
+        const items = Array.isArray(list) ? list : [];
+        const perBatch = Number(size) > 0 ? Math.floor(Number(size)) : items.length || 1;
+        const batches = [];
+        for (let i = 0; i < items.length; i += perBatch) batches.push(items.slice(i, i + perBatch));
+        return batches;
+    }
+
+    /**
+     * 把当前 mod 的图片整批交给 aria2。
+     *
+     * 为什么单独开这条通道：图片张数多、又不需要浏览器带宽，交给 aria2 比逐个
+     * 走浏览器下载通道省事，也不会像「下载图片」那样在画廊里弹一串下载确认。
+     *
+     * 图源与归档目录完全复用现成的两处：collectArchiveImages 负责认图库、过滤缩略图与
+     * 非图片地址；resolveArchiveMeta + archiveFolderPath 给出与压缩包一致的
+     * <游戏名>/<Mod名> 目录。这条函数只换「谁来下」，不重写「下什么、放哪」。
+     */
+    async function dlSendImagesToAria2(ctx, btn) {
+        if (!CFG.aria2Url) {
+            dlStatus('先在设置里填 aria2 RPC 地址', 'err');
+            return;
+        }
+        const old = btn.textContent;
+        btn.disabled = true;
+        try {
+            const meta = await resolveArchiveMeta(ctx);
+            const folderPath = archiveFolderPath(meta.gameName, meta.modTitle || ('mod-' + ctx.modId));
+            const images = collectArchiveImages({ ctxMode: 'detail', pictureUrl: meta.pictureUrl });
+            if (!images.length) {
+                dlStatus('该 mod 没有可下载的图片', 'warn');
+                return;
+            }
+
+            const sender = dlAria2SenderGet();
+            // aria2 的 dir 必须是绝对路径；归档根目录留空就交给 aria2 自己的 --dir
+            const base = CFG.aria2BaseDir ? CFG.aria2BaseDir.replace(/\/+$/, '') : '';
+            const batches = splitIntoBatches(images, DL_ARIA2_IMAGE_BATCH);
+            let sent = 0;
+
+            for (let b = 0; b < batches.length; b++) {
+                const batchIndexOffset = b * DL_ARIA2_IMAGE_BATCH;
+                const batch = batches[b].map(function (imageUrl, indexInBatch) {
+                    const fileName = sanitizeFileName(
+                        fileNameFromUrl(imageUrl) || ('image-' + (batchIndexOffset + indexInBatch + 1) + '.png'),
+                        'image.png'
+                    );
+                    const task = { url: imageUrl, filename: fileName };
+                    if (base) task.dir = base + '/' + folderPath;
+                    return task;
+                });
+                btn.textContent = '发送 ' + (sent + batch.length) + '/' + images.length + '…';
+                const gids = await sender.send(batch);
+                sent += gids.length;
+                dlStatus('已交给 aria2 ' + sent + '/' + images.length + ' 张图片（' + folderPath + '/）', 'ok');
+            }
+
+            dlStatus('图片已全部交给 aria2：' + sent + ' 张 → ' + (base ? base + '/' + folderPath : 'aria2 默认目录') + '/', 'ok');
+        } catch (e) {
+            dlStatus((e && e.message) || String(e), 'err');
+        } finally {
+            btn.disabled = false;
+            btn.textContent = old;
+        }
+    }
+
+    /**
      * 归档开关（详情页与合集页共用）。
      * 复选框直接读写 CFG；管理器没有 GM_download 时禁用并给出原因，
      * 避免用户以为「勾了就会建文件夹」结果什么都没发生。
@@ -3900,6 +3995,16 @@
             } else {
                 imageBtn.disabled = !supported;
                 imageBtn.addEventListener('click', function () { downloadModImages(ctx, imageBtn); });
+            }
+        }
+        // 图片走 aria2：与「下载图片」并列的第二个通道。
+        // 没配 RPC 地址就不显示，与文件行「→ aria2」同一条规矩，免得页面上多出点了没反应的入口
+        const imageAria2Btn = root.querySelector('#nme-dl-images-aria2-btn');
+        if (imageAria2Btn) {
+            if (!ctx || !CFG.aria2Url) {
+                imageAria2Btn.style.display = 'none';
+            } else {
+                imageAria2Btn.addEventListener('click', function () { dlSendImagesToAria2(ctx, imageAria2Btn); });
             }
         }
         // 保存目录按钮：只有浏览器支持 File System Access 时才出现
@@ -4115,6 +4220,8 @@
                 '<button id="nme-dl-refresh" class="nme-dl-btn" type="button">刷新文件列表</button>',
                 DL_FOLDER_TOGGLE_HTML,
                 '<button id="nme-dl-images-btn" class="nme-dl-btn" type="button">下载图片</button>',
+                // 与「下载图片」并列：默认隐藏，bindArchiveToggles 只在配好 aria2 后放出来
+                '<button id="nme-dl-images-aria2-btn" class="nme-dl-btn" type="button" title="把当前 mod 的图片整批交给 aria2 下载">图片 → aria2</button>',
                 DL_ROOT_BUTTON_HTML
             ],
             withTotal: true,

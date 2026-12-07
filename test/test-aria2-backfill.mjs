@@ -19,8 +19,12 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const source = fs.readFileSync(path.join(here, '..', 'nexus-mods-plus.user.js'), 'utf8');
 
 function extractFunction(name) {
-    const marker = 'function ' + name + '(';
-    const start = source.indexOf(marker);
+    // 回填本体是 async，取源码时必须把 async 一起带上，否则切出来是语法错误
+    const asyncMarker = 'async function ' + name + '(';
+    const plainMarker = 'function ' + name + '(';
+    const asyncAt = source.indexOf(asyncMarker);
+    const marker = asyncAt >= 0 ? asyncMarker : plainMarker;
+    const start = asyncAt >= 0 ? asyncAt : source.indexOf(plainMarker);
     if (start < 0) throw new Error('源码里找不到函数：' + name);
     const bodyStart = source.indexOf('{', start);
     let depth = 0;
@@ -45,24 +49,35 @@ const {
 } = context;
 
 const results = [];
+function record(name, ok, detail) {
+    results.push({ name, ok });
+    console.log((ok ? '✅ ' : '❌ ') + name + (detail ? ' — ' + detail : ''));
+}
+
 function check(name, actual, expected) {
     const ok = JSON.stringify(actual) === JSON.stringify(expected);
-    results.push({ name, ok });
-    console.log((ok ? '✅ ' : '❌ ') + name);
+    record(name, ok);
     if (!ok) console.log('   实际: ' + JSON.stringify(actual) + '\n   期望: ' + JSON.stringify(expected));
 }
 
+// 整轮回填的用例是异步的：同步用例直接断言，返回 Promise 的挂到 pending 里最后统一收尾
+const pending = [];
 function checkTrue(name, fn) {
-    let detail = '';
-    let ok = true;
+    let value;
     try {
-        detail = fn() || '';
+        value = fn();
     } catch (e) {
-        ok = false;
-        detail = e.message;
+        record(name, false, e.message);
+        return;
     }
-    results.push({ name, ok });
-    console.log((ok ? '✅ ' : '❌ ') + name + (detail ? ' — ' + detail : ''));
+    if (value && typeof value.then === 'function') {
+        pending.push(Promise.resolve(value).then(
+            (detail) => record(name, true, detail || ''),
+            (e) => record(name, false, (e && e.message) || String(e))
+        ));
+        return;
+    }
+    record(name, true, value || '');
 }
 
 /* ---------- 真实数据：本机 aria2 已完成记录的 URL 与对应模组文件列表 ---------- */
@@ -233,6 +248,137 @@ checkTrue('回填自己不解码 URL（解码交给 fileNameFromUrl）', () => {
     if (body.indexOf('decodeURIComponent') >= 0) throw new Error('自己又写了一份解码，会和 fileNameFromUrl 分叉');
     return '走 fileNameFromUrl';
 });
+
+/* ---------- 回填整轮：取数、幂等、三数反馈 ---------- */
+
+const pureSource = pureNames.map(extractFunction).join('\n\n');
+const backfillSource = extractFunction('dlBackfillFromAria2');
+
+/**
+ * 造一个只跑「回填」这一轮的执行环境：
+ * 纯函数用源码里真实的实现，网络与存储换成可观察的桩，这样能断言
+ * 「标了哪些、跳了哪些、第二次点有没有重复写」。
+ */
+function makeBackfillRun(options) {
+    const store = options.store || {};              // 模拟 GM 存储里的已下载表
+    const calls = { mark: [], gql: [], stored: [] };
+    const messages = [];
+    const sandbox = {
+        DL_ARIA2_BACKFILL_LIMIT: 1000,
+        Q_MOD_FILES: 'Q_MOD_FILES',
+        markDl: function (fileId) { calls.mark.push(fileId); store[String(fileId)] = 1; },
+        dlLocalDoneLoad: function () { return Object.assign({}, store); },
+        dlAria2SenderGet: function () {
+            return { rpc: async function (method) { calls.rpc = method; return options.tasks || []; } };
+        },
+        gqlRequest: async function (query, variables) {
+            calls.gql.push(variables.modId);
+            if ((options.failModIds || []).indexOf(variables.modId) >= 0) throw new Error('接口挂了');
+            return { modFiles: (options.filesByMod || {})[variables.modId] || [] };
+        }
+    };
+    const ctx = vm.createContext(Object.assign({ URL: URL }, sandbox));
+    vm.runInContext(pureSource + '\n\n' + backfillSource, ctx, { filename: 'backfill.js' });
+    ctx.__say = function (text) { messages.push(text); };
+    return {
+        run: () => ctx.dlBackfillFromAria2(function (text) { messages.push(text); }),
+        messages, calls, store
+    };
+}
+
+// 只取 908 / 997 / 909 三个真实 mod 的文件列表，按 modId 分组成查表用的桩数据
+const FILES_BY_MOD = { '997': MOD_997_FILES, '908': MOD_908_FILES, '909': MOD_909_FILES };
+
+// 模拟 aria2.tellStopped 的真实返回：两条 complete（其中一条同 URL 重复多份、一条是图片），
+// 外加一条 error 任务——按 status 过滤后 error 那条不该被碰
+const FAKE_TASKS = [
+    { status: 'complete', files: [{ uris: [{ uri: REAL_URLS.characterV1 }, { uri: REAL_URLS.characterV1 }, { uri: REAL_URLS.characterV1 }] }] },
+    { status: 'complete', files: [{ uris: [{ uri: REAL_URLS.image }] }] },
+    { status: 'error', files: [{ uris: [{ uri: REAL_URLS.haru }] }] }
+];
+
+checkTrue('整轮：aria2 里没有已完成任务时给提示、不报错', () => {
+    const run = makeBackfillRun({ tasks: [] });
+    return run.run().then((result) => {
+        if (result.marked.length || result.skipped.length) throw new Error('空记录却动了标记');
+        if (run.messages.indexOf('aria2 里没有已完成任务') < 0) throw new Error('没给提示：' + run.messages.join(' / '));
+    });
+});
+
+checkTrue('整轮：只认 complete、同一 URL 重复多份只标一次、图片算跳过', () => {
+    const run = makeBackfillRun({ tasks: FAKE_TASKS, filesByMod: FILES_BY_MOD });
+    return run.run().then((result) => {
+        if (JSON.stringify(result.marked) !== JSON.stringify([2092])) throw new Error('marked=' + JSON.stringify(result.marked));
+        if (result.skipped.length !== 1 || result.skipped[0].reason !== '不是 N 网 CDN 直链') {
+            throw new Error('skipped=' + JSON.stringify(result.skipped));
+        }
+        if (run.calls.mark.length !== 1) throw new Error('markDl 被调 ' + run.calls.mark.length + ' 次');
+        // error 状态那条不该触发文件列表查询（haru 属于 908）
+        if (run.calls.gql.indexOf('908') >= 0) throw new Error('error 任务也被处理了');
+        return 'marked 2092，跳过 图片 1';
+    });
+});
+
+checkTrue('整轮：同一 mod 只查一次文件列表（缓存生效）', () => {
+    const tasks = [
+        { status: 'complete', files: [{ uris: [{ uri: REAL_URLS.characterV1 }] }] },
+        { status: 'complete', files: [{ uris: [{ uri: REAL_URLS.illustrationV1 }] }] },
+        { status: 'complete', files: [{ uris: [{ uri: REAL_URLS.illustrationV2 }] }] }
+    ];
+    const run = makeBackfillRun({ tasks: tasks, filesByMod: FILES_BY_MOD });
+    return run.run().then(() => {
+        if (run.calls.gql.length !== 1) throw new Error('查了 ' + run.calls.gql.length + ' 次 modFiles，应只 1 次');
+        return '1 次查询';
+    });
+});
+
+checkTrue('整轮：幂等 —— 第二次点不重复写、计数报「已存在」', () => {
+    const store = {};
+    const first = makeBackfillRun({ store: store, tasks: FAKE_TASKS, filesByMod: FILES_BY_MOD });
+    return first.run().then((result) => {
+        if (result.marked.length !== 1 || result.already.length !== 0) {
+            throw new Error('首次 marked=' + JSON.stringify(result.marked) + ' already=' + JSON.stringify(result.already));
+        }
+        const second = makeBackfillRun({ store: store, tasks: FAKE_TASKS, filesByMod: FILES_BY_MOD });
+        return second.run().then((again) => {
+            if (again.marked.length !== 0) throw new Error('第二次又写了 ' + JSON.stringify(again.marked));
+            if (JSON.stringify(again.already) !== JSON.stringify([2092])) throw new Error('already=' + JSON.stringify(again.already));
+            if (second.calls.mark.length !== 0) throw new Error('第二次仍调用了 markDl');
+            const summary = second.messages[second.messages.length - 1];
+            if (summary.indexOf('新增 0') < 0 || summary.indexOf('已存在 1') < 0) throw new Error('汇总数字不对：' + summary);
+            return '第二次：' + summary;
+        });
+    });
+});
+
+checkTrue('整轮：接口报错计入「失败」而不是「跳过」，且不影响其它文件', () => {
+    const tasks = [
+        { status: 'complete', files: [{ uris: [{ uri: REAL_URLS.nita }] }] },
+        { status: 'complete', files: [{ uris: [{ uri: REAL_URLS.characterV1 }] }] }
+    ];
+    const run = makeBackfillRun({ tasks: tasks, filesByMod: FILES_BY_MOD, failModIds: ['909'] });
+    return run.run().then((result) => {
+        if (result.failed.length !== 1) throw new Error('failed=' + JSON.stringify(result.failed));
+        if (result.skipped.length !== 0) throw new Error('报错被算成跳过了：' + JSON.stringify(result.skipped));
+        if (JSON.stringify(result.marked) !== JSON.stringify([2092])) throw new Error('另一条没继续处理');
+        const summary = run.messages[run.messages.length - 1];
+        if (summary.indexOf('失败 1') < 0) throw new Error('汇总没报失败数：' + summary);
+        return summary;
+    });
+});
+
+checkTrue('整轮：反馈里同时给出新增/已存在/跳过/失败四个数', () => {
+    const run = makeBackfillRun({ tasks: FAKE_TASKS, filesByMod: FILES_BY_MOD });
+    return run.run().then(() => {
+        const summary = run.messages[run.messages.length - 1];
+        const required = ['新增 1', '已存在 0', '跳过 1', '失败 0'];
+        const missing = required.filter((key) => summary.indexOf(key) < 0);
+        if (missing.length) throw new Error('缺 ' + missing.join('、') + '：' + summary);
+        return summary;
+    });
+});
+
+await Promise.all(pending);
 
 const failed = results.filter((r) => !r.ok);
 console.log('\n结果：' + (results.length - failed.length) + '/' + results.length + ' 通过');
