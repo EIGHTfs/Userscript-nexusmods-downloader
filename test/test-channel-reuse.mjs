@@ -92,25 +92,36 @@ check('两个通道用的是同一份文件名兜底', () => {
 });
 
 
-check('所有下载通道完成时都更新「已下载」徽章', () => {
-    // 这条守的是一个具体缺陷：markDl 只写存储，徽章要等重新渲染才出现；
-    // 某条通道只调 markDl 不调 markPanelRowDownloaded，用户就会看到
+check('所有下载通道完成时都更新「已下载」的可见状态', () => {
+    // 这条守的是一个具体缺陷：markDl 只写存储，界面要等重新渲染才变；
+    // 某条通道只调 markDl 不做任何界面动作，用户就会看到
     // 「下载完成了但徽章没亮」，以为没记上。
-    // 判据：每个出现 markDl( 完成标记的地方，同一函数体里都必须跟着 markPanelRowDownloaded。
-    // v1.8.1 起 aria2 的完工收尾移进了共用订阅函数 dlWatchAria2Task，所以它也要一起查——
-    // 只查通道本身会漏掉「通道委托出去之后共用函数忘了补徽章」这种新形态。
-    const fnNames = ['runSingleDownload', 'dlSendToAria2', 'dlWatchAria2Task'];
+    //
+    // 判据曾经是三个函数名的白名单，结果合集批量下载这条通道从头到尾没被查过，
+    // 「合集下完了界面什么都不说」就一直没被发现。改成扫源码里所有函数：
+    // 凡是调 markDl 的，必须同时具备下面两种可见动作之一——
+    //   markPanelRowDownloaded：详情页有逐文件的行，直接往那行挂徽章
+    //   refreshCollectionSubText：合集页不逐文件列行，靠副标题的「已下载 N 个」体现
+    // 新增通道时若两种都没有，这条会立刻红，逼着补上而不是等用户来报。
+    const names = [];
+    const declRe = /(?:^|\n)    (?:async )?function (\w+)\(/g;
+    let matched;
+    while ((matched = declRe.exec(source)) !== null) names.push(matched[1]);
+    if (!names.length) throw new Error('一个函数都没扫到（源码结构变了？同步更新扫描方式）');
+
+    const visibleActions = ['markPanelRowDownloaded(', 'refreshCollectionSubText('];
     const problems = [];
-    fnNames.forEach((name) => {
+    let channels = 0;
+    names.forEach((name) => {
+        if (name === 'markDl') return;
         const body = functionBody(name);
-        const markCalls = (body.match(/markDl\(/g) || []).length;
-        const badgeCalls = (body.match(/markPanelRowDownloaded\(/g) || []).length;
-        if (markCalls > 0 && badgeCalls === 0) {
-            problems.push(name + ' 调了 markDl 却没调 markPanelRowDownloaded');
-        }
+        if (body.indexOf('markDl(') < 0) return;
+        channels++;
+        const hasAction = visibleActions.some((key) => body.indexOf(key) >= 0);
+        if (!hasAction) problems.push(name + ' 调了 markDl 却没有任何让用户看到已下载的动作');
     });
     if (problems.length) throw new Error(problems.join('；'));
-    return fnNames.length + ' 条通道都会补徽章';
+    return channels + ' 个函数标记已下载，界面都同步';
 });
 
 check('markPanelRowDownloaded 是幂等的（已有徽章不再加）', () => {
@@ -171,6 +182,18 @@ check('发送与认领共用同一份订阅实现（不许把回调抄回去）'
     }
     if (send.indexOf('dlWatchAria2Task(') < 0) throw new Error('dlSendToAria2 没走共用订阅');
     return '共用 dlWatchAria2Task';
+});
+
+check('合集面板的「已下载 N 个」会在加载时与每完成一个后刷新', () => {
+    // 合集页不逐文件列行，用户判断「这个合集我还差几个」全靠副标题那一行；
+    // 只在加载时算一次是不够的——批量下到第 5 个时界面还写着 0，
+    // 等于整个下载过程都在骗人。
+    const loadBody = functionBody('loadCollection');
+    if (loadBody.indexOf('refreshCollectionSubText(') < 0) throw new Error('加载合集后没刷新已下载统计');
+    const loopBody = functionBody('startCollectionDownload');
+    if (loopBody.indexOf('markDl(') < 0) throw new Error('合集下载没写已下载记录');
+    if (loopBody.indexOf('refreshCollectionSubText(') < 0) throw new Error('合集每完成一个没刷新统计（下到第几个界面都不变）');
+    return '加载时 + 每完成一个都刷新';
 });
 
 const failed = results.filter((r) => !r.ok);

@@ -261,15 +261,27 @@ const backfillSource = extractFunction('dlBackfillFromAria2');
  */
 function makeBackfillRun(options) {
     const store = options.store || {};              // 模拟 GM 存储里的已下载表
-    const calls = { mark: [], gql: [], stored: [] };
+    const calls = { mark: [], gql: [], stored: [], badges: [] };
     const messages = [];
     const sandbox = {
         DL_ARIA2_BACKFILL_LIMIT: 1000,
         Q_MOD_FILES: 'Q_MOD_FILES',
+        // 回填现在会顺手点亮「当前详情页列表里正好命中的那几行」徽章，
+        // 所以要给它一份当前面板的文件列表与徽章开关；默认空列表＝当前不在详情页
+        state: { dlFiles: options.panelFiles || [] },
+        markPanelRowDownloaded: function (row) { calls.badges.push(row); },
+        dlPanelRowByIndex: function (index) { return { rowIndex: index }; },
         markDl: function (fileId) { calls.mark.push(fileId); store[String(fileId)] = 1; },
         dlLocalDoneLoad: function () { return Object.assign({}, store); },
         dlAria2SenderGet: function () {
-            return { rpc: async function (method) { calls.rpc = method; return options.tasks || []; } };
+            return {
+                rpc: async function (method) {
+                    calls.rpc = method;
+                    // 回填会先问一次历史总条数，用来确定「最近那批」的起点
+                    if (method === 'aria2.getGlobalStat') return { numStopped: (options.tasks || []).length };
+                    return options.tasks || [];
+                }
+            };
         },
         gqlRequest: async function (query, variables) {
             calls.gql.push(variables.modId);
@@ -375,6 +387,34 @@ checkTrue('整轮：反馈里同时给出新增/已存在/跳过/失败四个数
         const missing = required.filter((key) => summary.indexOf(key) < 0);
         if (missing.length) throw new Error('缺 ' + missing.join('、') + '：' + summary);
         return summary;
+    });
+});
+
+checkTrue('整轮：补到的文件正好在当前列表里时，当场点亮徽章', () => {
+    const run = makeBackfillRun({
+        tasks: [{ status: 'complete', files: [{ uris: [{ uri: REAL_URLS.characterV1 }] }] }],
+        filesByMod: FILES_BY_MOD,
+        panelFiles: MOD_997_FILES   // 当前详情页正好开在 mod 997
+    });
+    return run.run().then((result) => {
+        if (result.marked.length !== 1) throw new Error('没补记：' + JSON.stringify(result.marked));
+        if (run.calls.badges.length !== 1) throw new Error('补到了却没点亮徽章：' + JSON.stringify(run.calls.badges));
+        if (run.messages.join(' ').indexOf('已点亮徽章') < 0) throw new Error('提示没说已点亮：' + run.messages.join(' / '));
+        return '1 个徽章当场点亮';
+    });
+});
+
+checkTrue('整轮：补到的文件不在当前列表时不硬点（面板开在别的 mod）', () => {
+    const run = makeBackfillRun({
+        tasks: [{ status: 'complete', files: [{ uris: [{ uri: REAL_URLS.characterV1 }] }] }],
+        filesByMod: FILES_BY_MOD,
+        panelFiles: MOD_908_FILES   // 当前面板是另一个 mod
+    });
+    return run.run().then((result) => {
+        if (result.marked.length !== 1) throw new Error('没补记');
+        if (run.calls.badges.length) throw new Error('当前列表里没有这个文件，却去点徽章了');
+        if (run.messages.join(' ').indexOf('重新打开文件列表') < 0) throw new Error('提示不对：' + run.messages.join(' / '));
+        return '补记但不点徽章';
     });
 });
 

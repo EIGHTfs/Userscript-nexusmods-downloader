@@ -2,7 +2,7 @@
 // @name         Nexus Mods 增强（下载增强版）
 // @name:en      Nexus Mods Enhancer (Download Enhanced)
 // @namespace    nexusmods-enhancer-e8
-// @version      1.8.1
+// @version      1.8.2
 // @description  ⚠ 不能与原版「Nexus Mods 增强」共存，装前请先卸载原版。下载增强：按 mod 归档到「游戏名/Mod名」，断点续传、进度条、已下载标记、图片与合集下载，可交给 aria2 下载（刷新后自动接回进度）。原版功能仍在。
 // @description:en  ⚠ Does NOT coexist with the original "Nexus Mods 增强" — uninstall it first. Download enhancements: per-mod folders, resumable downloads, progress bars, downloaded markers, image/collection download, and handing tasks to aria2 (progress restored after reload). Original features kept.
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
@@ -37,7 +37,7 @@
 (function () {
     'use strict';
 
-    const VERSION = '1.8.1';
+    const VERSION = '1.8.2';
     const API = 'https://api.nexusmods.com/v2/graphql';
     const LOG_PREFIX = '[N网增强]';
     const AI_DEFAULT_URL = 'https://api.deepseek.com/v1/chat/completions';
@@ -2484,6 +2484,15 @@
     // aria2.tellActive 只取用得上的字段：少取字段能让响应小一截
     const DL_ARIA2_ACTIVE_KEYS = ['gid', 'status', 'files', 'completedLength', 'totalLength', 'downloadSpeed', 'errorMessage'];
 
+    // 已结束任务只要状态和文件：补记已下载用不到字节数与速度
+    const DL_ARIA2_STOPPED_KEYS = ['gid', 'status', 'files'];
+
+    // 刷新时向前回看多少条已结束任务。
+    // 取值理由：实测每条约 1.7 KB，100 条约 170 KB / 3 ms，局域网里没有把握感；
+    // 数量取得太小会漏掉「关页面很久、期间连着下了好几批」的情况，
+    // 取得太大则每次开面板都拖回上千条历史（1000 条约 155 KB / 4 ms 也能接受，但没必要）。
+    const DL_ARIA2_FINISHED_LOOKBACK = 100;
+
     /** 按文件行序号取面板里的行元素（认领时要往那一行挂进度条） */
     function dlPanelRowByIndex(index) {
         const btn = $('#nme-dl-list .nme-dl-go[data-idx="' + index + '"]');
@@ -2563,6 +2572,85 @@
 
         if (claimed.length) dlStatus('已恢复 ' + claimed.length + ' 个 aria2 任务的进度', 'ok');
         return { claimed: claimed, skipped: skipped };
+    }
+
+    // ---------- 补记「刷新前没下完、刷新后已经下完」的任务 ----------
+    //
+    // 与 dlClaimAria2ActiveTasks 的分工：那条只问 aria2「现在还在跑什么」，
+    // 任务一结束就会从活动列表里消失，于是「关页面期间下完了」的文件永远补不到账，
+    // 表现为徽章不亮、进度条也不出现。
+    //
+    // 这里不问状态、而是回看最近结束的一批任务，把状态为 complete 的按文件对上号。
+    // 之所以不复用持久化 gid 去逐个确认：aria2 没有开 --save-session，进程一重启
+    // 任务与历史会一起消失，那时旧 gid 全部失效——最需要它兜底的时候恰好不管用。
+    // 而按文件匹配只需要一次 rpc，实测 100 条约 170 KB / 3 ms，没有感知成本。
+
+    /**
+     * 把已经下完的 aria2 任务补记成「已下载」。
+     * 只认 complete，中断与删除的不标（文件可能只写了一半）。
+     * @returns {Promise<{marked: number[], already: number[], skipped: Array}>}
+     */
+    async function dlClaimAria2FinishedTasks(ctx, files) {
+        const result = { marked: [], already: [], skipped: [] };
+        if (!CFG.aria2Url) return result;
+        if (!ctx || ctx.mode !== 'detail') return result;
+        const list = Array.isArray(files) ? files : [];
+        if (!list.length) return result;
+
+        const indexByFileId = {};
+        list.forEach(function (file, index) {
+            if (file && file.fileId != null) indexByFileId[String(file.fileId)] = index;
+        });
+
+        const sender = dlAria2SenderGet();
+        let stopped = [];
+        try {
+            // offset 传负数表示「从末尾倒数」，0 是从最早那条开始数的：
+            // 要的是最近跑完的那批，所以必须用负 offset，写 0 会拿到最老的记录
+            stopped = await sender.rpc('aria2.tellStopped', [-DL_ARIA2_FINISHED_LOOKBACK, DL_ARIA2_FINISHED_LOOKBACK, DL_ARIA2_STOPPED_KEYS]);
+        } catch (e) {
+            return result;
+        }
+
+        const done = dlLocalDoneLoad();
+        const seenFileIds = {};
+
+        (Array.isArray(stopped) ? stopped : []).forEach(function (task) {
+            if (!task || task.status !== 'complete') return;
+            const taskFiles = Array.isArray(task.files) ? task.files : [];
+            taskFiles.forEach(function (taskFile) {
+                const uris = taskFile && Array.isArray(taskFile.uris) ? taskFile.uris : [];
+                if (!uris.length || !uris[0]) return;
+                const parsed = parseNexusCdnUrl(uris[0].uri);
+                if (!parsed) {
+                    result.skipped.push({ gid: task.gid, reason: '不是 N 网 CDN 直链' });
+                    return;
+                }
+                if (String(parsed.modId) !== String(ctx.modId)) {
+                    result.skipped.push({ gid: task.gid, reason: '不属于当前 mod' });
+                    return;
+                }
+                const fileId = pickFileIdByUrl(list, parsed.fileName, parsed.modId);
+                if (!fileId) {
+                    result.skipped.push({ gid: task.gid, reason: '文件列表里没有这个文件' });
+                    return;
+                }
+                if (seenFileIds[String(fileId)]) return;
+                seenFileIds[String(fileId)] = true;
+                if (done[String(fileId)]) {
+                    result.already.push(fileId);
+                    return;
+                }
+                markDl(fileId);
+                markPanelRowDownloaded(dlPanelRowByIndex(indexByFileId[String(fileId)]));
+                result.marked.push(fileId);
+            });
+        });
+
+        if (result.marked.length) {
+            dlStatus('已补记 ' + result.marked.length + ' 个 aria2 完成的文件', 'ok');
+        }
+        return result;
     }
 
     // ---------- 从 aria2 已完成记录回填「已下载」----------
@@ -2673,7 +2761,19 @@
         const sender = dlAria2SenderGet();
         say('正在读取 aria2 已完成记录…', 'busy');
 
-        const stopped = await sender.rpc('aria2.tellStopped', [0, DL_ARIA2_BACKFILL_LIMIT, ['status', 'files']]);
+        // offset 是从最早那条结束任务开始数的（实测 tellStopped(0,20) 拿到的是最老的 20 条），
+        // 所以直接从 0 取上限条，历史一旦超过上限，被丢掉的恰恰是最新那批——正是用户最想补的。
+        // 先问一次总条数，从「总数 - 上限」开始取，保证拿到的是最近结束的那些。
+        let backfillStart = 0;
+        try {
+            const globalStat = await sender.rpc('aria2.getGlobalStat', []);
+            const stoppedTotal = Number(globalStat && globalStat.numStopped) || 0;
+            backfillStart = Math.max(0, stoppedTotal - DL_ARIA2_BACKFILL_LIMIT);
+        } catch (e) {
+            // 拿不到总数就退回从头取：最多漏掉最新的那批，不比原来的行为更差
+        }
+
+        const stopped = await sender.rpc('aria2.tellStopped', [backfillStart, DL_ARIA2_BACKFILL_LIMIT, ['status', 'files']]);
         const tasks = (Array.isArray(stopped) ? stopped : []).filter(function (task) {
             return task && task.status === 'complete';
         });
@@ -2705,6 +2805,7 @@
         const already = [];   // 之前就标过的
         const skipped = [];   // 认得出是文件但匹配不到 fileId（含非 N 网直链）
         const failed = [];    // 接口报错，没能判断
+        let panelMarkedCount = 0;   // 其中有多少正好落在当前详情页的文件列表里（能当场点徽章）
 
         for (let i = 0; i < urls.length; i++) {
             const url = urls[i];
@@ -2750,6 +2851,17 @@
 
             markDl(fileId);
             marked.push(fileId);
+            // 回填补的是历史，很可能补的是别的 mod 的文件；只有它正好也在当前详情页的
+            // 文件列表里时，才顺手把那一行的徽章点亮。少了这一步，用户点完回填看到
+            // 界面毫无变化，会以为没生效——原来那句「重新打开文件列表即可看到徽章」
+            // 其实是在替这个缺失背书。
+            const panelIndex = (Array.isArray(state.dlFiles) ? state.dlFiles : []).findIndex(function (entry) {
+                return String(entry && entry.fileId) === String(fileId);
+            });
+            if (panelIndex >= 0) {
+                markPanelRowDownloaded(dlPanelRowByIndex(panelIndex));
+                panelMarkedCount++;
+            }
         }
 
         // 反馈给出四个数：本次新增 / 已存在 / 跳过 / 失败。
@@ -2757,7 +2869,7 @@
         const summary = ['新增 ' + marked.length + '、已存在 ' + already.length +
             '、跳过 ' + skipped.length + '、失败 ' + failed.length];
         if (skipped.length) summary.push('跳过原因：' + summarizeSkipReasons(skipped));
-        if (marked.length) summary.push('重新打开文件列表即可看到徽章');
+        if (marked.length) summary.push(panelMarkedCount ? '当前列表里 ' + panelMarkedCount + ' 个已点亮徽章' : '重新打开文件列表即可看到徽章');
         if (!marked.length && already.length) summary.push('没有需要补记的文件');
         const kind = (failed.length && !marked.length) ? 'err' : (marked.length ? 'ok' : 'warn');
         say(summary.join('，'), kind);
@@ -4415,6 +4527,9 @@
             // 刷新页面后订阅（定时器）已随页面消失，但服务端的下载还在继续。
             // 不 await：认领失败/连不上都不该挡住文件列表显示（函数内部自己吞掉异常）
             dlClaimAria2ActiveTasks(ctx, files);
+            // 再说一遍已经下完的：如果关页面的这段时间里正好下完，任务已经离开活动列表，
+            // 上面那条认领不到，这里按最近一批已结束任务补记成已下载（同样不 await）
+            dlClaimAria2FinishedTasks(ctx, files);
         } catch (e) {
             list.innerHTML = '<div class="nme-dl-empty nme-dl-err">' + escapeHtml((e && e.message) || String(e)) + '</div>';
         }
@@ -4966,6 +5081,25 @@
         loadCollection(ctx);
     }
 
+    /**
+     * 合集面板的副标题：文件总数、必装/可选，以及已经下过几个。
+     *
+     * 为什么单独抽出来：详情页每个文件有自己的行和徽章，合集页不逐文件列行，
+     * 「哪些下过」只能靠这行统计体现；每成功下载一个都得刷新一次，不抽函数就会
+     * 散落在加载与下载两处、各写一份口径。
+     */
+    function refreshCollectionSubText() {
+        const sub = $('#nme-dl-sub');
+        const queue = Array.isArray(state.dlQueue) ? state.dlQueue : [];
+        if (!sub || !queue.length) return;
+        const doneMap = dlLocalDoneLoad();
+        const mandatoryCount = queue.filter(function (entry) { return !entry.optional; }).length;
+        const doneCount = queue.filter(function (entry) { return doneMap[String(entry.fileId)]; }).length;
+        let text = queue.length + ' 个文件（必装 ' + mandatoryCount + ' / 可选 ' + (queue.length - mandatoryCount) + '）';
+        if (doneCount) text += '，已下载 ' + doneCount + ' 个';
+        sub.textContent = text;
+    }
+
     async function loadCollection(ctx) {
         const sub = $('#nme-dl-sub');
         try {
@@ -4996,8 +5130,7 @@
 
             state.dlQueue = mods;
             state.dlTotal = mods.length;
-            const mandatory = mods.filter(function (m) { return !m.optional; }).length;
-            if (sub) sub.textContent = mods.length + ' 个文件（必装 ' + mandatory + ' / 可选 ' + (mods.length - mandatory) + '）';
+            refreshCollectionSubText();
             const start = $('#nme-dl-start');
             if (start) start.disabled = mods.length === 0;
             dlLog('已读取合集：' + mods.length + ' 个文件');
@@ -5164,6 +5297,9 @@
                 state.dlCount++;
                 state.dlDone++;
                 fails = 0;
+                // 每成功一个就刷新统计：合集面板没有逐文件的行可挂徽章，
+                // 「已下载几个」全靠这行副标题表达，不刷新用户就看不到进展
+                refreshCollectionSubText();
                 dlLog('[' + (i + 1) + '/' + queue.length + '] ' + result.logText, 'ok');
             } else {
                 fails++;

@@ -2,7 +2,7 @@
 // @name         Nexus Mods 增强（下载增强版）
 // @name:en      Nexus Mods Enhancer (Download Enhanced)
 // @namespace    nexusmods-enhancer-e8
-// @version      1.8.1
+// @version      1.8.2
 // @description  ⚠ 不能与原版「Nexus Mods 增强」共存，装前请先卸载原版。下载增强：按 mod 归档到「游戏名/Mod名」，断点续传、进度条、已下载标记、图片与合集下载，可交给 aria2 下载（刷新后自动接回进度）。原版功能仍在。
 // @description:en  ⚠ Does NOT coexist with the original "Nexus Mods 增强" — uninstall it first. Download enhancements: per-mod folders, resumable downloads, progress bars, downloaded markers, image/collection download, and handing tasks to aria2 (progress restored after reload). Original features kept.
 // @icon         data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 128 128'><rect x='3' y='3' width='122' height='122' rx='26' fill='%2316161B' stroke='%23302F38' stroke-width='2'/><rect x='26' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><rect x='73' y='32' width='15' height='64' rx='2' fill='%23F5F3EE'/><path d='M40 32h15L73 96H58z' fill='%23DA8E35'/><path d='M102 12l3 9 9 3-9 3-3 9-3-9-9-3 9-3z' fill='%23D34A4A'/></svg>
