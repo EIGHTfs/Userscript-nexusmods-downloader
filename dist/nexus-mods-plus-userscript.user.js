@@ -448,6 +448,9 @@
 		if (!Number.isFinite(parsed)) return fallback;
 		return Math.min(max, Math.max(min, Math.trunc(parsed)));
 	}
+	function imageBatchLimit() {
+		return normalizeInteger(loadSettings().imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50);
+	}
 	var SETTINGS_TEMPLATE = document.createElement("template");
 	SETTINGS_TEMPLATE.innerHTML = `
   <style>
@@ -737,6 +740,15 @@
 				ontimeout: () => reject(new Error("aria2 请求超时"))
 			});
 		});
+	}
+	function fileNameFromUrl(url) {
+		try {
+			const segments = new URL(url).pathname.split("/").filter(Boolean);
+			const last = segments[segments.length - 1] ?? "";
+			return decodeURIComponent(last);
+		} catch {
+			return "";
+		}
 	}
 	async function ping(post, config) {
 		const result = await callRpc(post, config, "aria2.getVersion");
@@ -1112,32 +1124,104 @@
       color: ${ref("text")};
     }
     :host([hidden]) { display: none; }
-    /* 同上：给了 display 的元素不补这条，hidden 属性会失效 */
     [hidden] { display: none !important; }
 
     .head {
       display: flex;
-      align-items: baseline;
-      justify-content: space-between;
+      align-items: center;
       gap: ${ref("gap")};
-      padding: ${ref("pad")};
-      border-bottom: 1px solid ${ref("border")};
+      padding: 10px ${ref("pad")} 6px;
       background: linear-gradient(180deg, ${ref("bg-raised")}, ${ref("bg-panel")});
     }
     .summary {
+      flex: 1;
+      min-width: 0;
       font-size: ${ref("font-size-sm")};
-      color: ${ref("text")};
       font-variant-numeric: tabular-nums;
-    }
-    /* 状态行：下载进度、错误提示都写这里，一行就够，不再另开日志区 */
-    .status {
-      font-size: ${ref("font-size-xs")};
-      color: ${ref("text-muted")};
-      text-align: right;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
     }
+    /* 账号胶囊：只是个状态显示，不做成按钮，避免被当成可点 */
+    .account {
+      flex: none;
+      max-width: 140px;
+      padding: 1px 8px;
+      border-radius: 999px;
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+      border: 1px solid ${ref("border")};
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .account[data-login="yes"] { color: ${ref("success")}; border-color: ${ref("success")}; }
+
+    .gear {
+      flex: none;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: ${ref("radius-sm")};
+      border: 1px solid transparent;
+      background: transparent;
+      color: ${ref("text-muted")};
+      cursor: pointer;
+    }
+    .gear:hover { color: ${ref("accent-hover")}; border-color: ${ref("border-strong")}; }
+    .gear:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: ${ref("gap-sm")};
+      padding: 0 ${ref("pad")} 8px;
+      border-bottom: 1px solid ${ref("border")};
+      background: ${ref("bg-panel")};
+    }
+    .toolbar button {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: ${ref("radius-sm")};
+      border: 1px solid ${ref("border-strong")};
+      background: ${ref("bg-raised")};
+      color: ${ref("text")};
+      font: inherit;
+      font-size: ${ref("font-size-xs")};
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .toolbar button:hover:not(:disabled) { background: ${ref("bg-hover")}; border-color: ${ref("accent")}; }
+    .toolbar button:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
+    .toolbar button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .toolbar svg { width: 13px; height: 13px; flex: none; }
+
+    /* 目录授权状态：和动作分开摆，右侧收尾 */
+    .auth {
+      margin-left: auto;
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-dim")};
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .auth[data-ok="yes"] { color: ${ref("success")}; }
+
+    .status {
+      padding: 4px ${ref("pad")};
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+      border-bottom: 1px solid ${ref("border")};
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .status:empty { display: none; }
     .status[data-tone="error"] { color: ${ref("danger")}; }
     .status[data-tone="ok"] { color: ${ref("success")}; }
 
@@ -1147,7 +1231,6 @@
       overflow: auto;
       overscroll-behavior: contain;
     }
-    /* shadow 内的滚动条自己管，否则深色面板上会出现一条扎眼的白条 */
     .list::-webkit-scrollbar { width: 8px; }
     .list::-webkit-scrollbar-thumb { background: ${ref("border-strong")}; border-radius: 999px; }
     .list::-webkit-scrollbar-track { background: transparent; }
@@ -1161,10 +1244,47 @@
     }
     .empty[hidden] { display: none; }
   </style>
+
   <div class="head" part="head">
     <span class="summary"></span>
-    <span class="status" part="status"></span>
+    <span class="account" part="account">未登录</span>
+    <button class="gear" type="button" title="设置">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6 1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.14.5.55.86 1.06 1H21a2 2 0 1 1 0 4h-.09c-.51.14-.92.5-1.06 1Z" />
+      </svg>
+    </button>
   </div>
+
+  <div class="toolbar" part="toolbar">
+    <button type="button" data-tool="refresh" title="刷新文件列表">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+      </svg>
+      刷新
+    </button>
+    <button type="button" data-tool="images" title="下载图片到 mod 目录">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
+      </svg>
+      图片
+    </button>
+    <button type="button" data-tool="images-aria2" title="图片整批交给 aria2" disabled>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" />
+      </svg>
+      图片→aria2
+    </button>
+    <button type="button" data-tool="pair" title="选择或重新授权归档目录">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+      </svg>
+      选目录
+    </button>
+    <span class="auth" part="auth">未授权目录</span>
+  </div>
+
+  <div class="status" part="status"></div>
   <div class="list" part="list"></div>
   <p class="empty" hidden>这个 mod 没有可下载的文件</p>
 `;
@@ -1174,6 +1294,9 @@
 		#empty = null;
 		#summary = null;
 		#status = null;
+		#account = null;
+		#auth = null;
+		#imagesAria2Button = null;
 		#rows = new Map();
 		#handleRowDownload = (event) => {
 			const detail = event.detail;
@@ -1194,6 +1317,22 @@
 			if (!detail?.text) return;
 			this.setStatus(detail.text, detail.tone ?? "info");
 		};
+		#handleToolbarClick = (event) => {
+			const tool = (event.target?.closest("button[data-tool]"))?.getAttribute("data-tool");
+			if (!tool) return;
+			this.dispatchEvent(new CustomEvent(eventName("toolbar"), {
+				bubbles: true,
+				composed: true,
+				detail: { tool }
+			}));
+		};
+		#handleGearClick = () => {
+			this.dispatchEvent(new CustomEvent(eventName("toolbar"), {
+				bubbles: true,
+				composed: true,
+				detail: { tool: "settings" }
+			}));
+		};
 		constructor() {
 			super();
 			const root = this.attachShadow({ mode: "open" });
@@ -1202,14 +1341,21 @@
 			this.#empty = root.querySelector(".empty");
 			this.#summary = root.querySelector(".summary");
 			this.#status = root.querySelector(".status");
+			this.#account = root.querySelector(".account");
+			this.#auth = root.querySelector(".auth");
+			this.#imagesAria2Button = root.querySelector("button[data-tool=\"images-aria2\"]");
 		}
 		connectedCallback() {
 			this.addEventListener(eventName("file-download"), this.#handleRowDownload);
 			this.addEventListener(eventName("status"), this.#handleStatus);
+			this.shadowRoot?.querySelector(".toolbar")?.addEventListener("click", this.#handleToolbarClick);
+			this.shadowRoot?.querySelector(".gear")?.addEventListener("click", this.#handleGearClick);
 		}
 		disconnectedCallback() {
 			this.removeEventListener(eventName("file-download"), this.#handleRowDownload);
 			this.removeEventListener(eventName("status"), this.#handleStatus);
+			this.shadowRoot?.querySelector(".toolbar")?.removeEventListener("click", this.#handleToolbarClick);
+			this.shadowRoot?.querySelector(".gear")?.removeEventListener("click", this.#handleGearClick);
 		}
 		setSummary(text) {
 			if (this.#summary) this.#summary.textContent = text;
@@ -1219,6 +1365,26 @@
 			this.#status.textContent = text;
 			if (tone === "info") this.#status.removeAttribute("data-tone");
 			else this.#status.setAttribute("data-tone", tone);
+		}
+		setAccount(name) {
+			if (!this.#account) return;
+			const text = String(name ?? "").trim();
+			this.#account.textContent = text || "未登录";
+			if (text) this.#account.setAttribute("data-login", "yes");
+			else this.#account.removeAttribute("data-login");
+		}
+		setAuthState(state) {
+			if (!this.#auth) return;
+			if (state.authorized) {
+				this.#auth.textContent = state.folder ? `已授权：${state.folder}` : "已授权目录";
+				this.#auth.setAttribute("data-ok", "yes");
+			} else {
+				this.#auth.textContent = "未授权目录";
+				this.#auth.removeAttribute("data-ok");
+			}
+		}
+		setAria2Ready(ready) {
+			if (this.#imagesAria2Button) this.#imagesAria2Button.disabled = !ready;
 		}
 		setFiles(files) {
 			if (!this.#list) return;
@@ -1469,6 +1635,8 @@
 	var MOD_NAME_QUERY = `query ModName($modId: ID!, $gameId: ID!) {
   mod(modId: $modId, gameId: $gameId) {
     name
+    viewerDownloaded
+    pictureUrl
   }
 }`;
 	async function fetchDetailFiles(transport, domain, modId) {
@@ -1486,8 +1654,46 @@
 			gameId,
 			gameName,
 			modName: String(modData?.mod?.name ?? "").trim(),
+			viewerDownloaded: Boolean(modData?.mod?.viewerDownloaded),
+			pictureUrl: String(modData?.mod?.pictureUrl ?? "").trim(),
 			files
 		};
+	}
+	var IMAGE_EXTENSION = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+	function isImageUrl(candidate) {
+		const url = String(candidate ?? "").trim();
+		if (!url || /^data:/i.test(url)) return false;
+		const pathOnly = url.split("?")[0];
+		if (!IMAGE_EXTENSION.test(pathOnly)) return false;
+		if (/\/thumbnails\//i.test(pathOnly)) return false;
+		return true;
+	}
+	function collectImageUrls(options = {}) {
+		const root = options.root ?? document;
+		const seen = new Set();
+		const urls = [];
+		const push = (candidate) => {
+			const url = String(candidate ?? "").trim();
+			if (!isImageUrl(url) || seen.has(url)) return;
+			seen.add(url);
+			urls.push(url);
+		};
+		root.querySelectorAll("ul.thumbgallery li.thumb[data-src], .thumbgallery .thumb[data-src]").forEach((element) => push(element.getAttribute("data-src")));
+		push(options.pictureUrl);
+		const limit = Math.max(0, Math.trunc(options.limit ?? 0));
+		return limit > 0 ? urls.slice(0, limit) : urls;
+	}
+	function imageFileName(url, index) {
+		const leaf = fileNameFromUrl(url);
+		if (leaf && IMAGE_EXTENSION.test(leaf.split("?")[0])) return leaf;
+		return `image-${index + 1}.jpg`;
+	}
+	function pickViewerName(root = document) {
+		const node = root.querySelector(".user-profile-menu-username");
+		if (!node) return "";
+		const title = (node.getAttribute("title") ?? "").trim();
+		const text = (node.textContent ?? "").trim();
+		return title || text;
 	}
 	var cachedDirectory = null;
 	function realWindow() {
@@ -1527,17 +1733,28 @@
 		}));
 		const panel = document.createElement(tag("panel"));
 		container.append(panel);
-		panel.setSummary("正在读取文件列表…");
 		let currentFiles = [];
 		let gameId = "";
 		let folderPrefix = "";
+		let pictureUrl = "";
+		let viewerDownloaded = false;
+		panel.setSummary("正在读取文件列表…");
+		panel.setAccount(pickViewerName());
 		const settings = loadSettings();
 		let aria2State = settings.aria2Url ? "offline" : "hidden";
+		panel.setAria2Ready(false);
 		if (settings.aria2Url) probeAria2(settings.aria2Url, settings.aria2Token).then((reachable) => {
 			aria2State = reachable ? "ready" : "offline";
+			panel.setAria2Ready(reachable);
 			if (currentFiles.length) renderRows(currentFiles);
 			if (!reachable) panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
 		});
+		function syncAuthState() {
+			panel.setAuthState({
+				authorized: Boolean(cachedDirectory),
+				folder: folderPrefix
+			});
+		}
 		function renderRows(files) {
 			const done = loadDownloaded();
 			panel.setFiles(files.map((file) => ({
@@ -1549,7 +1766,10 @@
 				aria2State
 			})));
 			const doneCount = files.filter((file) => done[file.fileId]).length;
-			panel.setSummary(`${files.length} 个文件${doneCount ? `（已下载 ${doneCount} 个）` : ""}`);
+			const parts = [`${files.length} 个文件`];
+			if (doneCount) parts.push(`已下载 ${doneCount} 个`);
+			if (viewerDownloaded) parts.push("你下载过这个 mod");
+			panel.setSummary(parts.join(" · "));
 		}
 		async function reload() {
 			panel.setStatus("正在读取文件列表…");
@@ -1557,23 +1777,39 @@
 				const detail = await fetchDetailFiles(transport, context.domain, context.modId);
 				currentFiles = detail.files;
 				gameId = detail.gameId;
+				pictureUrl = detail.pictureUrl;
+				viewerDownloaded = detail.viewerDownloaded;
 				folderPrefix = archiveFolderPath(detail.gameName, detail.modName || `Mod ${context.modId}`);
 				renderRows(currentFiles);
+				syncAuthState();
 				panel.setStatus("");
 			} catch (error) {
 				panel.setSummary("读取失败");
 				panel.setStatus(describeError(error), "error");
 			}
 		}
+		async function ensureDirectory() {
+			if (cachedDirectory) return true;
+			panel.setStatus("请选择归档目录（只需授权一次，刷新后需重新选择）");
+			try {
+				cachedDirectory = await pickDirectory();
+				syncAuthState();
+				return true;
+			} catch (error) {
+				if (error?.name === "AbortError") {
+					panel.setStatus("已取消目录授权");
+					return false;
+				}
+				panel.setStatus(describeError(error), "error");
+				return false;
+			}
+		}
 		async function startDownload(file, row) {
+			if (!await ensureDirectory()) return;
 			row?.setAttribute("state", "downloading");
 			row?.setProgress(0, "准备中…");
 			panel.setStatus("正在获取下载地址…");
 			try {
-				if (!cachedDirectory) {
-					panel.setStatus("请选择归档目录（只需授权一次，刷新后需重新选择）");
-					cachedDirectory = await pickDirectory();
-				}
 				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
 					domain: context.domain,
 					modId: context.modId,
@@ -1596,13 +1832,54 @@
 				renderRows(currentFiles);
 				panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, "ok");
 			} catch (error) {
-				if (error?.name === "AbortError") {
-					row?.setAttribute("state", "idle");
-					panel.setStatus("已取消");
-					return;
-				}
 				row?.setAttribute("state", "error");
 				panel.setStatus(describeError(error), "error");
+			}
+		}
+		async function downloadImages() {
+			const urls = collectImageUrls({
+				pictureUrl,
+				limit: imageBatchLimit()
+			});
+			if (!urls.length) {
+				panel.setStatus("这个 mod 没找到可下载的图片", "error");
+				return;
+			}
+			if (!await ensureDirectory()) return;
+			const imagesFolder = `${folderPrefix}/images`;
+			let saved = 0;
+			for (let index = 0; index < urls.length; index += 1) {
+				panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
+				try {
+					await downloadFile(cachedDirectory, {
+						url: urls[index],
+						directoryPath: imagesFolder,
+						fileName: imageFileName(urls[index], index)
+					}, {});
+					saved += 1;
+				} catch (error) {
+					panel.setStatus(`第 ${index + 1} 张失败：${describeError(error)}`, "error");
+				}
+			}
+			panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${imagesFolder}` : "图片下载失败", saved ? "ok" : "error");
+		}
+		async function handleTool(tool) {
+			switch (tool) {
+				case "refresh":
+					await reload();
+					return;
+				case "images":
+					await downloadImages();
+					return;
+				case "pair":
+					cachedDirectory = null;
+					syncAuthState();
+					await ensureDirectory();
+					return;
+				case "images-aria2":
+					panel.setStatus("图片→aria2 在 aria2 编排完成后开放", "error");
+					return;
+				default: return;
 			}
 		}
 		panel.addEventListener("download", (event) => {
@@ -1611,12 +1888,17 @@
 			if (!file) return;
 			const row = panel.rowOf(file.fileId);
 			if (detail.channel === "aria2") {
-				panel.setStatus("aria2 通道尚未接好（当前版本请用「一键下载」）", "error");
+				panel.setStatus("aria2 发送尚未接好（当前版本请用「一键下载」）", "error");
 				return;
 			}
 			startDownload(file, row);
 		});
+		panel.addEventListener("toolbar", (event) => {
+			const tool = event.detail?.tool;
+			if (tool) handleTool(tool);
+		});
 		await reload();
+		syncAuthState();
 		return {
 			reload,
 			files: () => currentFiles,
@@ -1707,6 +1989,9 @@
 		document.body.append(dock);
 		persistDockPosition();
 		const openSettings = bindSettingsPanel(dock);
+		dock.addEventListener(eventName("toolbar"), (event) => {
+			if (event.detail?.tool === "settings") openSettings();
+		});
 		document.documentElement.setAttribute(rootAttr("booted"), "1");
 		if (typeof GM_registerMenuCommand === "function") GM_registerMenuCommand("Nexus Mods 下载增强：设置", openSettings);
 		mountDetailPanel(dock).catch(() => void 0);

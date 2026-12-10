@@ -3,7 +3,7 @@ import { tag, scopedId } from '../core/brand';
 import { loadDownloaded, markDownloaded } from '../core/downloaded';
 import { sanitizeFileName } from '../core/filename';
 import { formatBytes, percentOf } from '../core/format';
-import { loadSettings } from '../core/settings';
+import { imageBatchLimit, loadSettings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
 import { ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadToFolder } from '../channel/browser';
@@ -11,13 +11,15 @@ import { type DownloadPlan, type DownloadResult, downloadToFolder } from '../cha
 // 于是 createElement 拿到的是 HTMLUnknownElement，调它的方法直接抛错。
 import '../components/panel';
 import { type Aria2State, type FileRowElement } from '../components/file-row';
-import { type PanelElement } from '../components/panel';
+import { type PanelElement, type ToolAction } from '../components/panel';
 import { isModDetailPage, parsePageContext, type PageContext } from './context';
 import { DownloadUrlError, resolveDownloadUrl } from './download-url';
 import { type GqlTransport, type ModFileEntry, createGqlTransport, fetchDetailFiles } from './gql';
+import { collectImageUrls, imageFileName } from './images';
+import { pickViewerName } from './viewer';
 
 /**
- * 详情页装配：把「文件列表 → 面板 → 下载通道」接起来。
+ * 详情页装配：把「文件列表 / 工具条 → 面板 → 下载通道」接起来。
  *
  * 这一层是唯一知道「业务怎么串」的地方：组件只管显示、通道只管搬运、
  * 接口只管取数，串法与状态机都在这里，便于单独替换其中任何一块。
@@ -29,9 +31,11 @@ export interface DetailDeps {
   /** 选目录：默认弹系统的目录选择器；测试可注入假的句柄 */
   pickDirectory?: () => Promise<FileSystemDirectoryHandle>;
   /** 下载实现：默认走浏览器通道；测试可注入桩 */
-  downloadFile?: (directory: FileSystemDirectoryHandle, plan: DownloadPlan, hooks: {
-    onProgress?: (done: number, total: number) => void;
-  }) => Promise<DownloadResult>;
+  downloadFile?: (
+    directory: FileSystemDirectoryHandle,
+    plan: DownloadPlan,
+    hooks: { onProgress?: (done: number, total: number) => void },
+  ) => Promise<DownloadResult>;
   href?: string;
 }
 
@@ -106,22 +110,35 @@ export async function mountDetailPanel(
 
   const panel = document.createElement(tag('panel')) as PanelElement;
   container.append(panel);
-  panel.setSummary('正在读取文件列表…');
 
   let currentFiles: ModFileEntry[] = [];
   let gameId = '';
   let folderPrefix = '';
+  let pictureUrl = '';
+  let viewerDownloaded = false;
+
+  panel.setSummary('正在读取文件列表…');
+  panel.setAccount(pickViewerName());
 
   const settings = loadSettings();
   // 没配 aria2 → 不显示按钮；配了但还没探测完 → 先置灰，避免用户点了才报错
   let aria2State: Aria2State = settings.aria2Url ? 'offline' : 'hidden';
+  panel.setAria2Ready(false);
 
   if (settings.aria2Url) {
     void probeAria2(settings.aria2Url, settings.aria2Token).then((reachable) => {
       aria2State = reachable ? 'ready' : 'offline';
+      panel.setAria2Ready(reachable);
       // 探测结果回来再刷一遍行状态：首屏可能已经画好了
       if (currentFiles.length) renderRows(currentFiles);
       if (!reachable) panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+    });
+  }
+
+  function syncAuthState(): void {
+    panel.setAuthState({
+      authorized: Boolean(cachedDirectory),
+      folder: folderPrefix,
     });
   }
 
@@ -138,7 +155,11 @@ export async function mountDetailPanel(
       })),
     );
     const doneCount = files.filter((file) => done[file.fileId]).length;
-    panel.setSummary(`${files.length} 个文件${doneCount ? `（已下载 ${doneCount} 个）` : ''}`);
+    const parts = [`${files.length} 个文件`];
+    if (doneCount) parts.push(`已下载 ${doneCount} 个`);
+    // 站点自己算的「我下载过这个 mod」，与本地记录互补：换设备也能看到
+    if (viewerDownloaded) parts.push('你下载过这个 mod');
+    panel.setSummary(parts.join(' · '));
   }
 
   async function reload(): Promise<void> {
@@ -147,12 +168,12 @@ export async function mountDetailPanel(
       const detail = await fetchDetailFiles(transport, context.domain, context.modId);
       currentFiles = detail.files;
       gameId = detail.gameId;
+      pictureUrl = detail.pictureUrl;
+      viewerDownloaded = detail.viewerDownloaded;
       // 归档目录：游戏名/Mod名；接口没给名字时退回 modId，至少不会把文件扔在根目录
-      folderPrefix = archiveFolderPath(
-        detail.gameName,
-        detail.modName || `Mod ${context.modId}`,
-      );
+      folderPrefix = archiveFolderPath(detail.gameName, detail.modName || `Mod ${context.modId}`);
       renderRows(currentFiles);
+      syncAuthState();
       panel.setStatus('');
     } catch (error) {
       panel.setSummary('读取失败');
@@ -160,17 +181,32 @@ export async function mountDetailPanel(
     }
   }
 
+  /** 首次下载或换目录都要走这里；用户主动取消不算失败 */
+  async function ensureDirectory(): Promise<boolean> {
+    if (cachedDirectory) return true;
+    panel.setStatus('请选择归档目录（只需授权一次，刷新后需重新选择）');
+    try {
+      cachedDirectory = await pickDirectory();
+      syncAuthState();
+      return true;
+    } catch (error) {
+      if ((error as Error | null)?.name === 'AbortError') {
+        panel.setStatus('已取消目录授权');
+        return false;
+      }
+      panel.setStatus(describeError(error), 'error');
+      return false;
+    }
+  }
+
   async function startDownload(file: ModFileEntry, row: FileRowElement | undefined): Promise<void> {
+    if (!(await ensureDirectory())) return;
+
     row?.setAttribute('state', 'downloading');
     row?.setProgress(0, '准备中…');
     panel.setStatus('正在获取下载地址…');
 
     try {
-      if (!cachedDirectory) {
-        panel.setStatus('请选择归档目录（只需授权一次，刷新后需重新选择）');
-        cachedDirectory = await pickDirectory();
-      }
-
       const url = await resolveDownloadUrl(
         { fetchImpl: deps.fetchImpl },
         { domain: context.domain, modId: context.modId, fileId: file.fileId, gameId },
@@ -178,32 +214,75 @@ export async function mountDetailPanel(
 
       const fileName = sanitizeFileName(file.name, `file-${file.fileId}.bin`);
       panel.setStatus('正在下载…');
-      const result = await downloadFile(cachedDirectory, {
-        url,
-        directoryPath: folderPrefix,
-        fileName,
-      }, {
-        onProgress: (done, total) => {
-          const percent = percentOf(done, total);
-          row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
-          panel.setStatus(`下载中 ${percent}%（${formatBytes(done)}）`);
+      const result = await downloadFile(
+        cachedDirectory as FileSystemDirectoryHandle,
+        { url, directoryPath: folderPrefix, fileName },
+        {
+          onProgress: (done, total) => {
+            const percent = percentOf(done, total);
+            row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
+            panel.setStatus(`下载中 ${percent}%（${formatBytes(done)}）`);
+          },
         },
-      });
+      );
 
       markDownloaded(file.fileId);
       row?.setAttribute('state', 'done');
       renderRows(currentFiles);
       panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, 'ok');
     } catch (error) {
-      // 用户主动取消目录选择不算失败，别把取消当错误糊在界面上
-      const name = (error as Error | null)?.name;
-      if (name === 'AbortError') {
-        row?.setAttribute('state', 'idle');
-        panel.setStatus('已取消');
-        return;
-      }
       row?.setAttribute('state', 'error');
       panel.setStatus(describeError(error), 'error');
+    }
+  }
+
+  /** 图片批量：逐张下载到 mod 目录下的 images/，一张一张汇报进度 */
+  async function downloadImages(): Promise<void> {
+    const urls = collectImageUrls({ pictureUrl, limit: imageBatchLimit() });
+    if (!urls.length) {
+      panel.setStatus('这个 mod 没找到可下载的图片', 'error');
+      return;
+    }
+    if (!(await ensureDirectory())) return;
+
+    const imagesFolder = `${folderPrefix}/images`;
+    let saved = 0;
+    for (let index = 0; index < urls.length; index += 1) {
+      panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
+      try {
+        await downloadFile(
+          cachedDirectory as FileSystemDirectoryHandle,
+          { url: urls[index], directoryPath: imagesFolder, fileName: imageFileName(urls[index], index) },
+          {},
+        );
+        saved += 1;
+      } catch (error) {
+        panel.setStatus(`第 ${index + 1} 张失败：${describeError(error)}`, 'error');
+      }
+    }
+    panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${imagesFolder}` : '图片下载失败', saved ? 'ok' : 'error');
+  }
+
+  async function handleTool(tool: ToolAction | 'settings'): Promise<void> {
+    switch (tool) {
+      case 'refresh':
+        await reload();
+        return;
+      case 'images':
+        await downloadImages();
+        return;
+      case 'pair':
+        // 主动换目录：清掉旧句柄再选，用于「换盘 / 换机器」
+        cachedDirectory = null;
+        syncAuthState();
+        await ensureDirectory();
+        return;
+      case 'images-aria2':
+        panel.setStatus('图片→aria2 在 aria2 编排完成后开放', 'error');
+        return;
+      default:
+        // settings 交给外层（入口层才知道设置面板放在哪）
+        return;
     }
   }
 
@@ -213,13 +292,19 @@ export async function mountDetailPanel(
     if (!file) return;
     const row = panel.rowOf(file.fileId);
     if (detail.channel === 'aria2') {
-      // aria2 通道的编排在下一批接进来；这一版先明确告知，不假装成功
-      panel.setStatus('aria2 通道尚未接好（当前版本请用「一键下载」）', 'error');
+      // aria2 编排在下一批接进来；这一版先明确告知，不假装成功
+      panel.setStatus('aria2 发送尚未接好（当前版本请用「一键下载」）', 'error');
       return;
     }
     void startDownload(file, row);
   });
 
+  panel.addEventListener('toolbar', (event) => {
+    const tool = (event as CustomEvent<{ tool: ToolAction | 'settings' }>).detail?.tool;
+    if (tool) void handleTool(tool);
+  });
+
   await reload();
+  syncAuthState();
   return { reload, files: () => currentFiles, panel };
 }

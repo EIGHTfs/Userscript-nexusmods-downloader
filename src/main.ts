@@ -110,6 +110,12 @@ function mountDock(): void {
   document.body.append(dock);
   persistDockPosition();
   const openSettings = bindSettingsPanel(dock);
+  // 面板工具条上的设置入口会冒泡到悬浮球这一层，这里统一处理，
+  // 免得面板组件自己要知道设置面板放在哪
+  dock.addEventListener(eventName('toolbar'), (event) => {
+    const tool = (event as CustomEvent<{ tool?: string }>).detail?.tool;
+    if (tool === 'settings') openSettings();
+  });
   document.documentElement.setAttribute(rootAttr('booted'), '1');
 
   if (typeof GM_registerMenuCommand === 'function') {

@@ -137,10 +137,15 @@ export async function fetchModFiles(
   return normalizeModFiles(data?.modFiles);
 }
 
-/** 只要 mod 名字：归档目录要用它，其余字段下载场景用不上，少取少传 */
+/**
+ * mod 名字与「我下载过没」。
+ * viewerDownloaded 是站点按当前账号算好的：不登录时为 false，不用自己比对下载记录。
+ */
 export const MOD_NAME_QUERY = `query ModName($modId: ID!, $gameId: ID!) {
   mod(modId: $modId, gameId: $gameId) {
     name
+    viewerDownloaded
+    pictureUrl
   }
 }`;
 
@@ -148,6 +153,10 @@ export interface DetailFiles {
   gameId: string;
   gameName: string;
   modName: string;
+  /** 当前账号是否下载过这个 mod；未登录或取不到时保持 false */
+  viewerDownloaded: boolean;
+  /** 封面图，图片批量的兜底来源之一 */
+  pictureUrl: string;
   files: ModFileEntry[];
 }
 
@@ -182,5 +191,9 @@ export async function fetchDetailFiles(
   ]);
 
   const modName = String((modData as { mod?: { name?: unknown } } | null)?.mod?.name ?? '').trim();
-  return { gameId, gameName, modName, files };
+  const viewerDownloaded = Boolean(
+    (modData as { mod?: { viewerDownloaded?: unknown } } | null)?.mod?.viewerDownloaded,
+  );
+  const pictureUrl = String((modData as { mod?: { pictureUrl?: unknown } } | null)?.mod?.pictureUrl ?? '').trim();
+  return { gameId, gameName, modName, viewerDownloaded, pictureUrl, files };
 }

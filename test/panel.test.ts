@@ -178,4 +178,57 @@ describe('panel 组件', () => {
     panel.setSummary('2 个文件（已下载 1）');
     expect(shadowQuery(panel, '.summary')?.textContent).toBe('2 个文件（已下载 1）');
   });
+
+  it('账号胶囊：没登录显示「未登录」，有名字时打上已登录标记', () => {
+    const panel = createPanel(SAMPLE);
+    const account = shadowQuery<HTMLElement>(panel, '.account');
+    expect(account?.textContent).toBe('未登录');
+    expect(account?.getAttribute('data-login')).toBeNull();
+
+    panel.setAccount('fluquormyosotis');
+    expect(account?.textContent).toBe('fluquormyosotis');
+    expect(account?.getAttribute('data-login')).toBe('yes');
+  });
+
+  it('目录授权状态：未授权与已授权两种显示', () => {
+    const panel = createPanel(SAMPLE);
+    const auth = shadowQuery<HTMLElement>(panel, '.auth');
+    expect(auth?.textContent).toBe('未授权目录');
+
+    panel.setAuthState({ authorized: true, folder: 'Snowbreak/Mod A' });
+    expect(auth?.textContent).toContain('Snowbreak/Mod A');
+    expect(auth?.getAttribute('data-ok')).toBe('yes');
+  });
+
+  it('aria2 不可用时「图片→aria2」按钮禁用', () => {
+    const panel = createPanel(SAMPLE);
+    const button = shadowQuery<HTMLButtonElement>(panel, 'button[data-tool="images-aria2"]');
+    expect(button?.disabled).toBe(true);
+    panel.setAria2Ready(true);
+    expect(button?.disabled).toBe(false);
+  });
+
+  it('工具条点击只上报动作，不自己执行业务', () => {
+    const panel = createPanel(SAMPLE);
+    const listener = vi.fn();
+    document.addEventListener(eventName('toolbar'), listener);
+
+    shadowQuery<HTMLButtonElement>(panel, 'button[data-tool="refresh"]')?.click();
+    shadowQuery<HTMLButtonElement>(panel, 'button[data-tool="images"]')?.click();
+
+    expect(listener).toHaveBeenCalledTimes(2);
+    const tools = listener.mock.calls.map((call) => (call[0] as CustomEvent<{ tool: string }>).detail.tool);
+    expect(tools).toEqual(['refresh', 'images']);
+  });
+
+  it('齿轮按钮上报 settings，交给外层决定设置面板放哪', () => {
+    const panel = createPanel(SAMPLE);
+    const listener = vi.fn();
+    document.addEventListener(eventName('toolbar'), listener);
+
+    shadowQuery<HTMLButtonElement>(panel, '.gear')?.click();
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect((listener.mock.calls[0][0] as CustomEvent<{ tool: string }>).detail.tool).toBe('settings');
+  });
 });
