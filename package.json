@@ -1,0 +1,14 @@
+{
+  "name": "nexus-mods-plus-userscript",
+  "private": true,
+  "description": "Nexus Mods 增强：源码、构建脚本与测试。交付物只有 nexus-mods-plus.user.js 一个单文件。",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/build.mjs --check"
+  },
+  "devDependencies": {
+    "@types/tampermonkey": "^5.5.0",
+    "typescript": "^5.9.0"
+  },
+  "license": "MIT"
+}

@@ -303,7 +303,6 @@
         'Support authors': '支持作者',
         'Contact us': '联系我们',
         'Manage cookie settings': '管理 Cookie 设置',
-        'News': '新闻',
         'Statistics': '统计',
         'Careers': '加入我们',
         'About us': '关于我们',
@@ -5520,6 +5519,16 @@
     /**
      * 解析当前页面属于哪类列表页，以及 URL 上已有的筛选条件。
      * 只认站点自己已经在用的 URL 参数，不臆造参数名。
+     */
+    /**
+     * 解析当前页面上下文。
+     *
+     * 字段就是下面 return 的那几个，没有别的——想用别的信息请自己取，
+     * 不要假设这里有；往这里加字段时，这份类型与 test/test-context-fields.mjs 的判据要一起更新。
+     *
+     * @returns {{ mode: string, domain: string|null, modId: number, collectionSlug: string|null,
+     *   keyword: string, categoryName: string[], tags: string[], languageName: string[],
+     *   page: number } | null}
      */
     function getContext() {
         const u = new URL(location.href);
