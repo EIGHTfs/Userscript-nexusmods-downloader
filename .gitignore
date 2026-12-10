@@ -1,0 +1,9 @@
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
+node_modules.orig/
+.trash/
+# aria2 下载落盘目录：内容不入库，只保留占位 .gitkeep
+downloads/*
+!downloads/.gitkeep

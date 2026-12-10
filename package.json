@@ -1,0 +1,22 @@
+{
+  "name": "nexus-mods-plus-userscript",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "description": "Nexus Mods 下载增强：按 mod 归档、断点续传、aria2 通道。交付物是单文件 .user.js。",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/tampermonkey": "^5.5.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.2",
+    "vite-plugin-monkey": "^8.1.1",
+    "vitest": "^5.1.2"
+  },
+  "license": "MIT"
+}
