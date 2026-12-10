@@ -918,10 +918,52 @@
 		const digits = size >= 100 ? 0 : 1;
 		return `${size.toFixed(digits)}${BYTE_UNITS[unitIndex]}`;
 	}
+	function formatSpeed(bytesPerSecond) {
+		if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "0B/s";
+		return `${formatBytes(bytesPerSecond)}/s`;
+	}
 	function percentOf(done, total) {
 		if (!Number.isFinite(total) || total <= 0) return 0;
 		const ratio = done / total * 100;
 		return Math.min(100, Math.max(0, Math.floor(ratio)));
+	}
+	var MAX_SAMPLES = 64;
+	var SpeedMeter = class {
+		#samples = [];
+		#lastValue = 0;
+		push(bytes, now = Date.now()) {
+			const value = Math.max(0, Number(bytes) || 0);
+			if (value === this.#lastValue && this.#samples.length) return this.#speed(now);
+			this.#lastValue = value;
+			this.#samples.push({
+				at: now,
+				bytes: value
+			});
+			while (this.#samples.length > 2 && now - this.#samples[1].at > 5e3) this.#samples.shift();
+			if (this.#samples.length > MAX_SAMPLES) this.#samples.splice(0, this.#samples.length - MAX_SAMPLES);
+			return this.#speed(now);
+		}
+		reset() {
+			this.#samples = [];
+			this.#lastValue = 0;
+		}
+		#speed(_now) {
+			if (this.#samples.length < 2) return 0;
+			const first = this.#samples[0];
+			const last = this.#samples[this.#samples.length - 1];
+			const elapsed = (last.at - first.at) / 1e3;
+			const seconds = Math.max(1, elapsed);
+			const delta = last.bytes - first.bytes;
+			return delta > 0 ? delta / seconds : 0;
+		}
+	};
+	function formatSourceLabel(browserCount, aria2Count) {
+		const browser = Math.max(0, browserCount);
+		const aria2 = Math.max(0, aria2Count);
+		if (browser && aria2) return `${browser} 浏览器 · ${aria2} aria2`;
+		if (aria2) return `${aria2} aria2`;
+		if (browser) return `${browser} 浏览器`;
+		return "";
 	}
 	var DEFAULT_SEGMENT_BYTES = 4194304;
 	var MIN_SEGMENT_BYTES = 1048576;
@@ -1776,6 +1818,10 @@
 		#account = null;
 		#auth = null;
 		#imagesAria2Button = null;
+		#total = null;
+		#totalBar = null;
+		#totalLoaded = null;
+		#totalSpeed = null;
 		#rows = new Map();
 		#handleRowDownload = (event) => {
 			const detail = event.detail;
@@ -1823,6 +1869,10 @@
 			this.#account = root.querySelector(".account");
 			this.#auth = root.querySelector(".auth");
 			this.#imagesAria2Button = root.querySelector("button[data-tool=\"images-aria2\"]");
+			this.#total = root.querySelector(".total");
+			this.#totalBar = root.querySelector(".total-bar > i");
+			this.#totalLoaded = root.querySelector(".total-text .loaded");
+			this.#totalSpeed = root.querySelector(".total-text .speed");
 		}
 		connectedCallback() {
 			this.addEventListener(eventName("file-download"), this.#handleRowDownload);
@@ -1880,6 +1930,18 @@
 		}
 		setAria2Ready(ready) {
 			if (this.#imagesAria2Button) this.#imagesAria2Button.disabled = !ready;
+		}
+		setTotal(state) {
+			if (!this.#total) return;
+			this.#total.hidden = !state.active;
+			if (!state.active) return;
+			const percent = state.total > 0 ? Math.min(100, state.loaded / state.total * 100) : 0;
+			if (this.#totalBar) this.#totalBar.style.width = `${percent}%`;
+			if (this.#totalLoaded) {
+				const size = state.total > 0 ? `${formatBytes(state.loaded)} / ${formatBytes(state.total)}` : formatBytes(state.loaded);
+				this.#totalLoaded.textContent = `${state.sourceLabel ? `${state.sourceLabel} · ` : ""}${size}`;
+			}
+			if (this.#totalSpeed) this.#totalSpeed.textContent = state.speedLabel;
 		}
 		setFiles(files) {
 			if (!this.#list) return;
@@ -2275,6 +2337,46 @@
 				folder: folderPrefix
 			});
 		}
+		const activeTasks = new Map();
+		const totalMeter = new SpeedMeter();
+		let lastTotalAt = 0;
+		function refreshTotal(force = false) {
+			const now = Date.now();
+			if (!force && now - lastTotalAt < 500) return;
+			lastTotalAt = now;
+			let loaded = 0;
+			let total = 0;
+			let browserCount = 0;
+			let aria2Count = 0;
+			for (const task of activeTasks.values()) {
+				loaded += task.loaded;
+				total += task.total;
+				if (task.source === "aria2") aria2Count += 1;
+				else browserCount += 1;
+			}
+			const active = activeTasks.size > 0;
+			const speed = active ? totalMeter.push(loaded) : 0;
+			panel.setTotal({
+				active,
+				loaded,
+				total,
+				speedLabel: active ? formatSpeed(speed) : "",
+				sourceLabel: formatSourceLabel(browserCount, aria2Count)
+			});
+		}
+		function trackTask(fileId, loaded, total, source = "browser") {
+			activeTasks.set(fileId, {
+				loaded,
+				total,
+				source
+			});
+			refreshTotal();
+		}
+		function untrackTask(fileId) {
+			if (!activeTasks.delete(fileId)) return;
+			if (!activeTasks.size) totalMeter.reset();
+			refreshTotal(true);
+		}
 		function renderRows(files) {
 			const done = loadDownloaded();
 			panel.setFiles(files.map((file) => ({
@@ -2399,6 +2501,7 @@
 			row?.setAttribute("state", "downloading");
 			row?.setProgress(0, "准备中…");
 			panel.setStatus("正在获取下载地址…");
+			trackTask(file.fileId, 0, file.sizeInBytes || 0, "browser");
 			try {
 				const target = await resolveChannel();
 				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
@@ -2418,10 +2521,11 @@
 					}, { onProgress: (done, total) => {
 						const percent = percentOf(done, total);
 						row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
-						panel.setStatus(`下载中 ${percent}%（${formatBytes(done)}）`);
+						trackTask(file.fileId, done, total, "browser");
 					} });
 					markDownloaded(file.fileId);
 					row?.setAttribute("state", "done");
+					untrackTask(file.fileId);
 					renderRows(currentFiles);
 					panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, "ok");
 					return;
@@ -2431,6 +2535,7 @@
 					await downloadViaGm(url, `${folderPrefix}/${probedName}`);
 					markDownloaded(file.fileId);
 					row?.setAttribute("state", "done");
+					untrackTask(file.fileId);
 					renderRows(currentFiles);
 					panel.setStatus(`已交给浏览器下载：${folderPrefix}/${probedName}`, "ok");
 					return;
@@ -2439,9 +2544,11 @@
 				if (!fallbackResult.ok) throw new Error(fallbackResult.message);
 				markDownloaded(file.fileId);
 				row?.setAttribute("state", "done");
+				untrackTask(file.fileId);
 				renderRows(currentFiles);
 				panel.setStatus(fallbackResult.message, "ok");
 			} catch (error) {
+				untrackTask(file.fileId);
 				row?.setAttribute("state", "error");
 				panel.setStatus(describeError(error), "error");
 			}

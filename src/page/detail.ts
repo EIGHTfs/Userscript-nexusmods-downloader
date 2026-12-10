@@ -4,7 +4,8 @@ import { loadDownloaded, markDownloaded } from '../core/downloaded';
 import { EVENTS } from '../core/events';
 import { sanitizeFileName } from '../core/filename';
 import { extensionOf, fileNameFromUrl } from '../core/url';
-import { formatBytes, percentOf } from '../core/format';
+import { formatBytes, formatSpeed, percentOf } from '../core/format';
+import { SpeedMeter, formatSourceLabel } from '../core/speed-meter';
 import { imageBatchLimit, loadSettings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
 import { ping } from '../channel/aria2-tasks';
@@ -174,6 +175,55 @@ export async function mountDetailPanel(
     });
   }
 
+  /** 进行中的任务：fileId → 已下字节 / 总字节 / 来源 */
+  const activeTasks = new Map<string, { loaded: number; total: number; source: 'browser' | 'aria2' }>();
+  const totalMeter = new SpeedMeter();
+  let lastTotalAt = 0;
+
+  /**
+   * 汇总总进度。
+   *
+   * 500ms 节流：进度回调在大文件下每秒几十次，每次都改 DOM 会把页面拖卡。
+   * 速度只在汇总字节真的推进时采样，重复样本会把增量摊薄。
+   */
+  function refreshTotal(force = false): void {
+    const now = Date.now();
+    if (!force && now - lastTotalAt < 500) return;
+    lastTotalAt = now;
+
+    let loaded = 0;
+    let total = 0;
+    let browserCount = 0;
+    let aria2Count = 0;
+    for (const task of activeTasks.values()) {
+      loaded += task.loaded;
+      total += task.total;
+      if (task.source === 'aria2') aria2Count += 1;
+      else browserCount += 1;
+    }
+    const active = activeTasks.size > 0;
+    const speed = active ? totalMeter.push(loaded) : 0;
+    panel.setTotal({
+      active,
+      loaded,
+      total,
+      speedLabel: active ? formatSpeed(speed) : '',
+      sourceLabel: formatSourceLabel(browserCount, aria2Count),
+    });
+  }
+
+  function trackTask(fileId: string, loaded: number, total: number, source: 'browser' | 'aria2' = 'browser'): void {
+    activeTasks.set(fileId, { loaded, total, source });
+    refreshTotal();
+  }
+
+  function untrackTask(fileId: string): void {
+    if (!activeTasks.delete(fileId)) return;
+    // 全部结束时复位速度采样，免得上一轮的速度被带进下一轮
+    if (!activeTasks.size) totalMeter.reset();
+    refreshTotal(true);
+  }
+
   function renderRows(files: ModFileEntry[]): void {
     const done = loadDownloaded();
     panel.setFiles(
@@ -314,6 +364,8 @@ export async function mountDetailPanel(
     row?.setAttribute('state', 'downloading');
     row?.setProgress(0, '准备中…');
     panel.setStatus('正在获取下载地址…');
+    // 先登记进总进度：即使拿地址失败，用户也能看到「有一个任务在准备」
+    trackTask(file.fileId, 0, file.sizeInBytes || 0, 'browser');
 
     try {
       const target = await resolveChannel();
@@ -338,13 +390,14 @@ export async function mountDetailPanel(
             onProgress: (done, total) => {
               const percent = percentOf(done, total);
               row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
-              panel.setStatus(`下载中 ${percent}%（${formatBytes(done)}）`);
+              trackTask(file.fileId, done, total, 'browser');
             },
           },
         );
         // 能走到这里说明通道已确认写满：0 字节与残缺都会在通道内抛错
         markDownloaded(file.fileId);
         row?.setAttribute('state', 'done');
+        untrackTask(file.fileId);
         renderRows(currentFiles);
         panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, 'ok');
         return;
@@ -356,6 +409,7 @@ export async function mountDetailPanel(
         await downloadViaGm(url, `${folderPrefix}/${probedName}`);
         markDownloaded(file.fileId);
         row?.setAttribute('state', 'done');
+        untrackTask(file.fileId);
         renderRows(currentFiles);
         panel.setStatus(`已交给浏览器下载：${folderPrefix}/${probedName}`, 'ok');
         return;
@@ -366,9 +420,11 @@ export async function mountDetailPanel(
       if (!fallbackResult.ok) throw new Error(fallbackResult.message);
       markDownloaded(file.fileId);
       row?.setAttribute('state', 'done');
+      untrackTask(file.fileId);
       renderRows(currentFiles);
       panel.setStatus(fallbackResult.message, 'ok');
     } catch (error) {
+      untrackTask(file.fileId);
       row?.setAttribute('state', 'error');
       panel.setStatus(describeError(error), 'error');
     }

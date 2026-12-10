@@ -1,4 +1,5 @@
 import { eventName, tag } from '../core/brand';
+import { formatBytes } from '../core/format';
 import { ref } from '../ui/tokens';
 import { type FileRowElement, type FileRowInfo } from './file-row';
 import './file-row';
@@ -249,6 +250,10 @@ export class PanelElement extends HTMLElement {
   #account: HTMLElement | null = null;
   #auth: HTMLElement | null = null;
   #imagesAria2Button: HTMLButtonElement | null = null;
+  #total: HTMLElement | null = null;
+  #totalBar: HTMLElement | null = null;
+  #totalLoaded: HTMLElement | null = null;
+  #totalSpeed: HTMLElement | null = null;
   #rows = new Map<string, FileRowElement>();
 
   /** 行事件统一在面板这一层接住：行自己不知道 fileId，面板知道 */
@@ -297,6 +302,10 @@ export class PanelElement extends HTMLElement {
     this.#account = root.querySelector('.account');
     this.#auth = root.querySelector('.auth');
     this.#imagesAria2Button = root.querySelector('button[data-tool="images-aria2"]');
+    this.#total = root.querySelector('.total');
+    this.#totalBar = root.querySelector('.total-bar > i');
+    this.#totalLoaded = root.querySelector('.total-text .loaded');
+    this.#totalSpeed = root.querySelector('.total-text .speed');
   }
 
   connectedCallback(): void {
@@ -380,6 +389,32 @@ export class PanelElement extends HTMLElement {
   /** aria2 可用性决定「图片→aria2」是否可点；文件行上的按钮状态由行自己管 */
   setAria2Ready(ready: boolean): void {
     if (this.#imagesAria2Button) this.#imagesAria2Button.disabled = !ready;
+  }
+
+  /**
+   * 总进度：多个文件同时下时看整体。
+   *
+   * 没有进行中的任务时整块隐藏——空着一条进度条比不显示更让人困惑。
+   * 来源标注只在两种来源并存时才分开写，否则直接说那一种。
+   */
+  setTotal(state: {
+    active: boolean;
+    loaded: number;
+    total: number;
+    speedLabel: string;
+    sourceLabel: string;
+  }): void {
+    if (!this.#total) return;
+    this.#total.hidden = !state.active;
+    if (!state.active) return;
+
+    const percent = state.total > 0 ? Math.min(100, (state.loaded / state.total) * 100) : 0;
+    if (this.#totalBar) this.#totalBar.style.width = `${percent}%`;
+    if (this.#totalLoaded) {
+      const size = state.total > 0 ? `${formatBytes(state.loaded)} / ${formatBytes(state.total)}` : formatBytes(state.loaded);
+      this.#totalLoaded.textContent = `${state.sourceLabel ? `${state.sourceLabel} · ` : ''}${size}`;
+    }
+    if (this.#totalSpeed) this.#totalSpeed.textContent = state.speedLabel;
   }
 
   /** 按 fileId 增删行，已存在的行原地保留（进度与焦点不受影响） */
