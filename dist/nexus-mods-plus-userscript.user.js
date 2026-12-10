@@ -11,6 +11,7 @@
 // @grant           GM_registerMenuCommand
 // @grant           GM_setValue
 // @grant           GM_xmlhttpRequest
+// @grant           unsafeWindow
 // @run-at          document-start
 // ==/UserScript==
 
@@ -1489,6 +1490,10 @@
 		};
 	}
 	var cachedDirectory = null;
+	function realWindow() {
+		if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
+		return window;
+	}
 	function describeError(error) {
 		if (error instanceof DownloadUrlError) return error.message;
 		const code = error?.code;
@@ -1516,7 +1521,7 @@
 		const context = parsed;
 		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
 		const downloadFile = deps.downloadFile ?? downloadToFolder;
-		const pickDirectory = deps.pickDirectory ?? (() => window.showDirectoryPicker({
+		const pickDirectory = deps.pickDirectory ?? (() => realWindow().showDirectoryPicker({
 			id: scopedId("archive"),
 			mode: "readwrite"
 		}));

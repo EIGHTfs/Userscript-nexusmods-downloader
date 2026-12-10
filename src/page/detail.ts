@@ -44,6 +44,20 @@ export interface DetailController {
 /** 目录句柄只在本次会话内有效：FSA 句柄不能序列化进存储，刷新后需要重新授权 */
 let cachedDirectory: FileSystemDirectoryHandle | null = null;
 
+/**
+ * 页面真实的 window。
+ *
+ * 油猴在 @grant 非 none 时把脚本跑在隔离环境里，那里的 window 是个代理对象，
+ * File System Access 这类页面级 API 拿不到（表现为调用 undefined 或静默失败）。
+ * unsafeWindow 才是页面自己的 window，FSA 操作必须从它取。
+ */
+function realWindow(): Window & typeof globalThis {
+  if (typeof unsafeWindow !== 'undefined' && unsafeWindow) {
+    return unsafeWindow as unknown as Window & typeof globalThis;
+  }
+  return window;
+}
+
 /** 错误码 → 用户能照着做的提示 */
 function describeError(error: unknown): string {
   if (error instanceof DownloadUrlError) return error.message;
@@ -87,8 +101,8 @@ export async function mountDetailPanel(
   const downloadFile = deps.downloadFile ?? downloadToFolder;
   const pickDirectory =
     deps.pickDirectory ??
-    // id 让浏览器记住上次选的目录，下次打开直接定位到那里
-    (() => window.showDirectoryPicker({ id: scopedId('archive'), mode: 'readwrite' }));
+    // 必须从页面真实 window 取：沙箱里的 window 上拿不到 FSA（旧实现踩过这个坑）
+    (() => realWindow().showDirectoryPicker({ id: scopedId('archive'), mode: 'readwrite' }));
 
   const panel = document.createElement(tag('panel')) as PanelElement;
   container.append(panel);
