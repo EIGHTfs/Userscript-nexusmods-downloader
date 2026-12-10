@@ -1,23 +1,34 @@
 /**
  * 入口装配。
  *
- * 这一版只负责两件事：把自己起来的痕迹挂到 <html> 上（外部与测试据此判断脚本是否真跑起来），
- * 以及按页面类型决定要不要继续。UI 组件与下载通道在后续批次接进来。
+ * 只做三件事：注入占位样式、注册并按页面情况挂载悬浮球、留一个「脚本已启动」的痕迹。
+ * 下载通道与业务逻辑由后续批次接进来；这里刻意保持极薄，避免它变成第二个大杂烩。
  */
-import { rootAttr } from './core/brand';
+import './components/dock';
+import { rootAttr, tag } from './core/brand';
+import { installGuardStyle } from './ui/guard-style';
 
-/**
- * 标记「脚本已启动」。
- *
- * 用属性而不是全局变量：油猴沙箱与页面上下文可能不是同一个 window，
- * 挂到 DOM 上两边都看得见，也不会污染全局名字。
- */
-function markBooted(): void {
+/** 页面类型：暂时只看是不是 N 网站点内，后续按视图（详情/列表）再细分 */
+function isNexusModsPage(): boolean {
+  return location.hostname === 'www.nexusmods.com';
+}
+
+function mountDock(): void {
+  if (!isNexusModsPage()) return;
+  if (document.querySelector(tag('dock'))) return;
+
+  const dock = document.createElement(tag('dock'));
+  document.body.append(dock);
   document.documentElement.setAttribute(rootAttr('booted'), '1');
 }
 
+function boot(): void {
+  installGuardStyle();
+  mountDock();
+}
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', markBooted, { once: true });
+  document.addEventListener('DOMContentLoaded', boot, { once: true });
 } else {
-  markBooted();
+  boot();
 }

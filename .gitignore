@@ -7,3 +7,6 @@ node_modules.orig/
 # aria2 下载落盘目录：内容不入库，只保留占位 .gitkeep
 downloads/*
 !downloads/.gitkeep
+
+# 本地渲染自检用的预览页，不入库
+preview/
