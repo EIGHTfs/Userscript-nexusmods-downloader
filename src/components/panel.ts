@@ -110,6 +110,13 @@ export class PanelElement extends HTMLElement {
     );
   };
 
+  /** 外部（例如保存设置后）想往状态行写一句话时走这里，不必持有面板实例 */
+  #handleStatus = (event: Event): void => {
+    const detail = (event as CustomEvent<{ text?: string; tone?: 'info' | 'ok' | 'error' }>).detail;
+    if (!detail?.text) return;
+    this.setStatus(detail.text, detail.tone ?? 'info');
+  };
+
   constructor() {
     super();
     const root = this.attachShadow({ mode: 'open' });
@@ -122,10 +129,12 @@ export class PanelElement extends HTMLElement {
 
   connectedCallback(): void {
     this.addEventListener(eventName('file-download'), this.#handleRowDownload);
+    this.addEventListener(eventName('status'), this.#handleStatus);
   }
 
   disconnectedCallback(): void {
     this.removeEventListener(eventName('file-download'), this.#handleRowDownload);
+    this.removeEventListener(eventName('status'), this.#handleStatus);
   }
 
   /** 汇总行文案由外层给：这里不知道「浏览器几个、aria2 几个」这类业务口径 */

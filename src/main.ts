@@ -6,8 +6,11 @@
  */
 import './components/dock';
 import { eventName, rootAttr, tag } from './core/brand';
+import { DEFAULT_SETTINGS, loadSettings, normalizeInteger, saveSettings } from './core/settings';
 import { readJson, writeJson } from './core/storage';
 import type { DockElement } from './components/dock';
+import { type SettingsDraft, type SettingsElement } from './components/settings';
+import './components/settings';
 import { mountDetailPanel } from './page/detail';
 import { installGuardStyle } from './ui/guard-style';
 import { installTokens } from './ui/tokens';
@@ -49,7 +52,56 @@ function persistDockPosition(): void {
   });
 }
 
-async function mountDock(): Promise<void> {
+/** 数值字段按允许范围归一，避免用户填 0 或 999 之后行为不可预期 */
+function normalizeDraft(draft: SettingsDraft): SettingsDraft {
+  return {
+    aria2Url: draft.aria2Url.trim(),
+    aria2Token: draft.aria2Token.trim(),
+    aria2Connections: normalizeInteger(draft.aria2Connections, DEFAULT_SETTINGS.aria2Connections, 1, 16),
+    imageBatchLimit: normalizeInteger(draft.imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50),
+  };
+}
+
+/**
+ * 设置与文件列表复用同一块位置：打开设置时先把列表藏起来，关掉再放回去。
+ * 两者都挂在悬浮球里，用户不用记住两个入口。
+ */
+function bindSettingsPanel(dock: DockElement): () => void {
+  let settingsElement: SettingsElement | null = null;
+
+  const panelOfDock = (): HTMLElement | null => dock.querySelector(tag('panel'));
+
+  const showSettings = (visible: boolean): void => {
+    if (!settingsElement) {
+      settingsElement = document.createElement(tag('settings')) as SettingsElement;
+      dock.append(settingsElement);
+    }
+    settingsElement.fill(normalizeDraft({ ...DEFAULT_SETTINGS, ...loadSettings() }));
+    settingsElement.hidden = !visible;
+    const panel = panelOfDock();
+    if (panel) panel.hidden = visible;
+    dock.open();
+  };
+
+  dock.addEventListener(eventName('settings-close'), () => showSettings(false));
+  dock.addEventListener(eventName('settings-save'), (event) => {
+    const draft = normalizeDraft((event as CustomEvent<SettingsDraft>).detail);
+    saveSettings(draft);
+    showSettings(false);
+    // aria2 状态在面板挂载时探测过，保存后需要刷新页面才会按新地址重判
+    const panel = panelOfDock();
+    panel?.dispatchEvent(
+      new CustomEvent(eventName('status'), {
+        bubbles: false,
+        detail: { text: '设置已保存，刷新页面后生效', tone: 'ok' },
+      }),
+    );
+  });
+
+  return () => showSettings(true);
+}
+
+function mountDock(): void {
   if (!isNexusModsPage()) return;
   if (document.querySelector(tag('dock'))) return;
 
@@ -57,10 +109,15 @@ async function mountDock(): Promise<void> {
   restoreDockPosition(dock);
   document.body.append(dock);
   persistDockPosition();
+  const openSettings = bindSettingsPanel(dock);
   document.documentElement.setAttribute(rootAttr('booted'), '1');
 
+  if (typeof GM_registerMenuCommand === 'function') {
+    GM_registerMenuCommand('Nexus Mods 下载增强：设置', openSettings);
+  }
+
   // 详情页才挂面板；其它页面悬浮球单独存在（后续合集/历史页各接各的模块）
-  await mountDetailPanel(dock);
+  void mountDetailPanel(dock).catch(() => undefined);
 }
 
 function boot(): void {

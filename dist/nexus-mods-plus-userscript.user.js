@@ -418,6 +418,187 @@
 	function writeJson(name, value) {
 		store().write(storageKey(name), JSON.stringify(value));
 	}
+	var DEFAULT_SETTINGS = {
+		archiveRoot: "",
+		autoArchive: true,
+		aria2Url: "",
+		aria2Token: "",
+		aria2Connections: 8,
+		imageBatchLimit: 20
+	};
+	var SETTINGS_KEY = "settings";
+	function loadSettings() {
+		const stored = readJson(SETTINGS_KEY, {});
+		return {
+			...DEFAULT_SETTINGS,
+			...stored
+		};
+	}
+	function saveSettings(patch) {
+		const next = {
+			...loadSettings(),
+			...patch
+		};
+		writeJson(SETTINGS_KEY, next);
+		return next;
+	}
+	function normalizeInteger(value, fallback, min, max) {
+		const parsed = typeof value === "number" ? value : Number.parseInt(String(value ?? ""), 10);
+		if (!Number.isFinite(parsed)) return fallback;
+		return Math.min(max, Math.max(min, Math.trunc(parsed)));
+	}
+	var SETTINGS_TEMPLATE = document.createElement("template");
+	SETTINGS_TEMPLATE.innerHTML = `
+  <style>
+    :host {
+      display: flex;
+      flex-direction: column;
+      gap: ${ref("gap")};
+      padding: ${ref("pad")};
+      font: ${ref("font-body")};
+      color: ${ref("text")};
+      background: ${ref("bg-panel")};
+    }
+    :host([hidden]) { display: none; }
+    [hidden] { display: none !important; }
+
+    .head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: ${ref("gap")};
+    }
+    .title { font-size: ${ref("font-size-sm")}; color: ${ref("text")}; font-weight: 600; }
+
+    label { display: grid; gap: 4px; font-size: ${ref("font-size-sm")}; color: ${ref("text-muted")}; }
+    input {
+      padding: 6px 8px;
+      border-radius: ${ref("radius-sm")};
+      border: 1px solid ${ref("border-strong")};
+      background: ${ref("bg-raised")};
+      color: ${ref("text")};
+      font: inherit;
+      font-size: ${ref("font-size-sm")};
+    }
+    input:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: ${ref("gap")}; }
+    .hint { font-size: ${ref("font-size-xs")}; color: ${ref("text-dim")}; }
+
+    .actions { display: flex; gap: ${ref("gap-sm")}; justify-content: flex-end; }
+    button {
+      padding: 5px 12px;
+      border-radius: ${ref("radius-sm")};
+      border: 1px solid ${ref("border-strong")};
+      background: ${ref("bg-raised")};
+      color: ${ref("text")};
+      font: inherit;
+      font-size: ${ref("font-size-sm")};
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    button:hover { background: ${ref("bg-hover")}; border-color: ${ref("accent")}; }
+    button:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
+    button.primary {
+      color: ${ref("accent-hover")};
+      background: ${ref("accent-soft")};
+      border-color: ${ref("accent")};
+    }
+    button.primary:hover { background: ${ref("accent")}; color: ${ref("on-accent")}; }
+  </style>
+  <div class="head">
+    <span class="title">设置</span>
+    <button class="close" type="button" title="关闭设置">关闭</button>
+  </div>
+
+  <label>
+    aria2 RPC 地址
+    <input class="aria2-url" type="url" placeholder="http://192.168.1.10:6800/jsonrpc" autocomplete="off" />
+  </label>
+  <p class="hint">留空则不显示「→ aria2」按钮。局域网地址必须写全，端口一般是 6800。</p>
+
+  <label>
+    aria2 Token
+    <input class="aria2-token" type="password" placeholder="与 aria2 --rpc-secret 一致，没设就留空" autocomplete="off" />
+  </label>
+
+  <div class="row">
+    <label>
+      单任务连接数
+      <input class="connections" type="number" min="1" max="16" step="1" />
+    </label>
+    <label>
+      图片批量上限
+      <input class="image-limit" type="number" min="1" max="50" step="1" />
+    </label>
+  </div>
+
+  <div class="actions">
+    <button class="reset" type="button">恢复默认</button>
+    <button class="save primary" type="button">保存</button>
+  </div>
+`;
+	var SettingsElement = class extends HTMLElement {
+		static observedAttributes = [];
+		#url = null;
+		#token = null;
+		#connections = null;
+		#imageLimit = null;
+		#handleSave = () => {
+			this.dispatchEvent(new CustomEvent(eventName("settings-save"), {
+				bubbles: true,
+				composed: true,
+				detail: this.readDraft()
+			}));
+		};
+		#handleClose = () => {
+			this.dispatchEvent(new CustomEvent(eventName("settings-close"), {
+				bubbles: true,
+				composed: true
+			}));
+		};
+		#handleReset = () => {
+			this.fill({
+				aria2Url: "",
+				aria2Token: "",
+				aria2Connections: 8,
+				imageBatchLimit: 20
+			});
+		};
+		constructor() {
+			super();
+			const root = this.attachShadow({ mode: "open" });
+			root.append(SETTINGS_TEMPLATE.content.cloneNode(true));
+			this.#url = root.querySelector(".aria2-url");
+			this.#token = root.querySelector(".aria2-token");
+			this.#connections = root.querySelector(".connections");
+			this.#imageLimit = root.querySelector(".image-limit");
+		}
+		connectedCallback() {
+			this.shadowRoot?.querySelector(".save")?.addEventListener("click", this.#handleSave);
+			this.shadowRoot?.querySelector(".close")?.addEventListener("click", this.#handleClose);
+			this.shadowRoot?.querySelector(".reset")?.addEventListener("click", this.#handleReset);
+		}
+		disconnectedCallback() {
+			this.shadowRoot?.querySelector(".save")?.removeEventListener("click", this.#handleSave);
+			this.shadowRoot?.querySelector(".close")?.removeEventListener("click", this.#handleClose);
+			this.shadowRoot?.querySelector(".reset")?.removeEventListener("click", this.#handleReset);
+		}
+		fill(values) {
+			if (this.#url) this.#url.value = values.aria2Url ?? "";
+			if (this.#token) this.#token.value = values.aria2Token ?? "";
+			if (this.#connections) this.#connections.value = String(values.aria2Connections ?? "");
+			if (this.#imageLimit) this.#imageLimit.value = String(values.imageBatchLimit ?? "");
+		}
+		readDraft() {
+			return {
+				aria2Url: (this.#url?.value ?? "").trim(),
+				aria2Token: (this.#token?.value ?? "").trim(),
+				aria2Connections: Number(this.#connections?.value || 0),
+				imageBatchLimit: Number(this.#imageLimit?.value || 0)
+			};
+		}
+	};
+	if (!customElements.get(tag("settings"))) customElements.define(tag("settings"), SettingsElement);
 	var NAME_CHAR_MAP = [...[
 		["#Uff1a", "："],
 		[": ", "："],
@@ -503,22 +684,6 @@
 		if (!Number.isFinite(total) || total <= 0) return 0;
 		const ratio = done / total * 100;
 		return Math.min(100, Math.max(0, Math.floor(ratio)));
-	}
-	var DEFAULT_SETTINGS = {
-		archiveRoot: "",
-		autoArchive: true,
-		aria2Url: "",
-		aria2Token: "",
-		aria2Connections: 8,
-		imageBatchLimit: 20
-	};
-	var SETTINGS_KEY = "settings";
-	function loadSettings() {
-		const stored = readJson(SETTINGS_KEY, {});
-		return {
-			...DEFAULT_SETTINGS,
-			...stored
-		};
 	}
 	var TOKEN_PREFIX = "token:";
 	var nextRequestId = 1;
@@ -1110,15 +1275,56 @@
 			timer = window.setTimeout(() => writeJson(DOCK_POSITION_KEY, detail), POSITION_SAVE_DELAY_MS);
 		});
 	}
-	async function mountDock() {
+	function normalizeDraft(draft) {
+		return {
+			aria2Url: draft.aria2Url.trim(),
+			aria2Token: draft.aria2Token.trim(),
+			aria2Connections: normalizeInteger(draft.aria2Connections, DEFAULT_SETTINGS.aria2Connections, 1, 16),
+			imageBatchLimit: normalizeInteger(draft.imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50)
+		};
+	}
+	function bindSettingsPanel(dock) {
+		let settingsElement = null;
+		const panelOfDock = () => dock.querySelector(tag("panel"));
+		const showSettings = (visible) => {
+			if (!settingsElement) {
+				settingsElement = document.createElement(tag("settings"));
+				dock.append(settingsElement);
+			}
+			settingsElement.fill(normalizeDraft({
+				...DEFAULT_SETTINGS,
+				...loadSettings()
+			}));
+			settingsElement.hidden = !visible;
+			const panel = panelOfDock();
+			if (panel) panel.hidden = visible;
+			dock.open();
+		};
+		dock.addEventListener(eventName("settings-close"), () => showSettings(false));
+		dock.addEventListener(eventName("settings-save"), (event) => {
+			saveSettings(normalizeDraft(event.detail));
+			showSettings(false);
+			panelOfDock()?.dispatchEvent(new CustomEvent(eventName("status"), {
+				bubbles: false,
+				detail: {
+					text: "设置已保存，刷新页面后生效",
+					tone: "ok"
+				}
+			}));
+		});
+		return () => showSettings(true);
+	}
+	function mountDock() {
 		if (!isNexusModsPage()) return;
 		if (document.querySelector(tag("dock"))) return;
 		const dock = document.createElement(tag("dock"));
 		restoreDockPosition(dock);
 		document.body.append(dock);
 		persistDockPosition();
+		const openSettings = bindSettingsPanel(dock);
 		document.documentElement.setAttribute(rootAttr("booted"), "1");
-		await mountDetailPanel(dock);
+		if (typeof GM_registerMenuCommand === "function") GM_registerMenuCommand("Nexus Mods 下载增强：设置", openSettings);
+		mountDetailPanel(dock).catch(() => void 0);
 	}
 	function boot() {
 		installTokens();
