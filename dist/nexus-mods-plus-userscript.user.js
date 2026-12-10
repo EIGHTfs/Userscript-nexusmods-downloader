@@ -927,6 +927,11 @@
 		const ratio = done / total * 100;
 		return Math.min(100, Math.max(0, Math.floor(ratio)));
 	}
+	function progressGradient(percent) {
+		const value = Math.min(100, Math.max(0, Number(percent) || 0));
+		const hue = Math.round(value / 100 * 120);
+		return `linear-gradient(90deg, hsl(${hue}, 72%, 46%), hsl(${hue + 18}, 80%, 58%))`;
+	}
 	var MAX_SAMPLES = 64;
 	var SpeedMeter = class {
 		#samples = [];
@@ -1550,15 +1555,16 @@
 			this.setAttribute("name", info.name);
 			this.setAttribute("version", info.version ?? "");
 			this.setAttribute("size", info.sizeLabel ?? "");
-			this.setAttribute("state", info.downloaded ? "done" : "idle");
 			this.setAttribute("aria2-state", info.aria2State ?? "hidden");
+			if (this.getAttribute("state") !== "downloading" || info.downloaded) this.setAttribute("state", info.downloaded ? "done" : "idle");
 		}
 		setProgress(percent, label) {
 			if (!this.#progressBox) return;
-			this.#progressBox.hidden = this.getAttribute("state") !== "downloading";
+			this.#progressBox.hidden = false;
 			if (this.#bar) {
 				const clamped = percent === null ? 100 : Math.max(0, Math.min(100, percent));
 				this.#bar.style.width = `${clamped}%`;
+				this.#bar.style.background = progressGradient(clamped);
 			}
 			if (this.#percent) this.#percent.textContent = label;
 		}
@@ -1936,7 +1942,10 @@
 			this.#total.hidden = !state.active;
 			if (!state.active) return;
 			const percent = state.total > 0 ? Math.min(100, state.loaded / state.total * 100) : 0;
-			if (this.#totalBar) this.#totalBar.style.width = `${percent}%`;
+			if (this.#totalBar) {
+				this.#totalBar.style.width = `${percent}%`;
+				this.#totalBar.style.background = progressGradient(percent);
+			}
 			if (this.#totalLoaded) {
 				const size = state.total > 0 ? `${formatBytes(state.loaded)} / ${formatBytes(state.total)}` : formatBytes(state.loaded);
 				this.#totalLoaded.textContent = `${state.sourceLabel ? `${state.sourceLabel} · ` : ""}${size}`;

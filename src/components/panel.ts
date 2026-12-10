@@ -1,5 +1,5 @@
 import { eventName, tag } from '../core/brand';
-import { formatBytes } from '../core/format';
+import { formatBytes, progressGradient } from '../core/format';
 import { ref } from '../ui/tokens';
 import { type FileRowElement, type FileRowInfo } from './file-row';
 import './file-row';
@@ -409,7 +409,11 @@ export class PanelElement extends HTMLElement {
     if (!state.active) return;
 
     const percent = state.total > 0 ? Math.min(100, (state.loaded / state.total) * 100) : 0;
-    if (this.#totalBar) this.#totalBar.style.width = `${percent}%`;
+    if (this.#totalBar) {
+      this.#totalBar.style.width = `${percent}%`;
+      // 与行内进度同一套配色：红→黄→绿
+      this.#totalBar.style.background = progressGradient(percent);
+    }
     if (this.#totalLoaded) {
       const size = state.total > 0 ? `${formatBytes(state.loaded)} / ${formatBytes(state.total)}` : formatBytes(state.loaded);
       this.#totalLoaded.textContent = `${state.sourceLabel ? `${state.sourceLabel} · ` : ''}${size}`;

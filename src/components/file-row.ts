@@ -1,4 +1,5 @@
 import { eventName, tag } from '../core/brand';
+import { progressGradient } from '../core/format';
 import { ref } from '../ui/tokens';
 
 /**
@@ -227,17 +228,28 @@ export class FileRowElement extends HTMLElement {
     this.setAttribute('name', info.name);
     this.setAttribute('version', info.version ?? '');
     this.setAttribute('size', info.sizeLabel ?? '');
-    this.setAttribute('state', info.downloaded ? 'done' : 'idle');
     this.setAttribute('aria2-state', info.aria2State ?? 'hidden');
+
+    // 正在下载的行不许被重渲染打回 idle：
+    // 面板会因为「刷新列表」「探测结果回来」「窗口尺寸变化后重排」等原因重新渲染，
+    // 一旦把状态覆盖掉，行内进度条会当场消失（用户看到的正是这个现象）。
+    // 但如果这次明确说「已下载」，那就是真的下完了，允许切到 done。
+    if (this.getAttribute('state') !== 'downloading' || info.downloaded) {
+      this.setAttribute('state', info.downloaded ? 'done' : 'idle');
+    }
   }
 
   /** 进度：percent 为 null 表示总大小还没探到，只显示文案不显示比例 */
   setProgress(percent: number | null, label: string): void {
     if (!this.#progressBox) return;
-    this.#progressBox.hidden = this.getAttribute('state') !== 'downloading';
+    // 主动显示而不是「看状态决定」：状态可能被重渲染改掉，
+    // 而进度是这一行正在发生的事实，不该被别处的刷新顺手抹掉
+    this.#progressBox.hidden = false;
     if (this.#bar) {
       const clamped = percent === null ? 100 : Math.max(0, Math.min(100, percent));
       this.#bar.style.width = `${clamped}%`;
+      // 条的颜色跟着百分比走：红→黄→绿，余光一扫就知道大概到哪了
+      this.#bar.style.background = progressGradient(clamped);
     }
     if (this.#percent) this.#percent.textContent = label;
   }

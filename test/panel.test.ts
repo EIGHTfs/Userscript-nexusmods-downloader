@@ -99,6 +99,46 @@ describe('file-row 组件', () => {
     expect(shadowQuery<HTMLElement>(row, '.bar > i')?.style.width).toBe('100%');
   });
 
+  it('正在下载的行：外层重渲染不会把行内进度冲掉', () => {
+    // 实际现象：切小窗/刷新列表/探测结果回来都会让外层重渲染，
+    // 状态一旦被覆盖回 idle，进度条当场消失
+    const row = createRow(SAMPLE[0]);
+    row.setAttribute('state', 'downloading');
+    row.setProgress(40, '4MB / 10MB · 40%');
+
+    row.setInfo({ ...SAMPLE[0] });
+
+    expect(row.getAttribute('state')).toBe('downloading');
+    expect(shadowQuery<HTMLElement>(row, '.progress')?.hidden).toBe(false);
+    expect(shadowQuery<HTMLElement>(row, '.bar > i')?.style.width).toBe('40%');
+  });
+
+  it('进度条颜色随百分比变化（红→黄→绿），不是固定色', () => {
+    const row = createRow(SAMPLE[0]);
+    const bar = shadowQuery<HTMLElement>(row, '.bar > i');
+
+    row.setProgress(5, '');
+    const early = bar?.style.background ?? '';
+    row.setProgress(95, '');
+    const late = bar?.style.background ?? '';
+
+    expect(early).toContain('hsl');
+    expect(late).toContain('hsl');
+    expect(early).not.toBe(late);
+  });
+
+  it('完成后再渲染，进度条收起、徽章亮起', () => {
+    const row = createRow(SAMPLE[0]);
+    row.setAttribute('state', 'downloading');
+    row.setProgress(100, '完成');
+
+    row.setInfo({ ...SAMPLE[0], downloaded: true });
+
+    expect(row.getAttribute('state')).toBe('done');
+    expect(shadowQuery<HTMLElement>(row, '.progress')?.hidden).toBe(true);
+    expect(shadowQuery<HTMLElement>(row, '.badge')?.hidden).toBe(false);
+  });
+
   it('没配 aria2 时按钮直接不显示（不让用户点了才知道）', () => {
     const row = createRow({ ...SAMPLE[0], aria2State: 'hidden' });
     expect(shadowQuery<HTMLButtonElement>(row, 'button.aria2')?.hidden).toBe(true);

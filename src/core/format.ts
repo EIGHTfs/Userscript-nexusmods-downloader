@@ -47,3 +47,15 @@ export function percentOf(done: number, total: number): number {
   const ratio = (done / total) * 100;
   return Math.min(100, Math.max(0, Math.floor(ratio)));
 }
+
+/**
+ * 进度条配色：随百分比从红走到绿（0% 红 → 50% 黄 → 100% 绿）。
+ *
+ * 固定单一颜色只能看出「条变长了」，色相变化能让人余光扫一眼就知道大概进度，
+ * 多个任务同时跑时尤其明显。
+ */
+export function progressGradient(percent: number): string {
+  const value = Math.min(100, Math.max(0, Number(percent) || 0));
+  const hue = Math.round((value / 100) * 120);
+  return `linear-gradient(90deg, hsl(${hue}, 72%, 46%), hsl(${hue + 18}, 80%, 58%))`;
+}
