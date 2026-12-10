@@ -4,17 +4,17 @@ import { ref } from '../ui/tokens';
 /**
  * 悬浮球 + 面板容器（自定义元素，标签名由 tag() 生成，注释里不写死具体名字）。
  *
- * 只负责「开合状态」，不碰任何业务数据 —— 面板内容由外层塞进 slot，
- * 点击只派发事件、改自己的 `open` 属性。这样它既能被这个脚本用，
- * 换个壳也能直接用，不需要了解下载逻辑。
+ * 两种形态：
+ *   - 空闲：一个下载图标，点击开合面板
+ *   - 有任务：变成环形进度 + 中心百分比，球下方显示总速度（迅雷那种一眼看得见进度的样子）
  *
- * 状态放在**属性**上而不是私有字段：`open` 需要能被外部脚本和 CSS 看到
- * （`:host([open])` 直接控制样式），也便于刷新后由外层恢复。
+ * 还能整颗拖到任意位置：按下后移动超过阈值才算拖动，否则仍算一次点击。
+ * 没有这个阈值，手一抖就会把「想开面板」变成「把球拖偏」。
  *
- * 颜色尺寸全部走设计令牌，外部覆盖 :root 上的同名 CSS 变量即可换主题。
+ * 状态一律走属性（open / mode / percent / speed），组件自己不做业务判断；
+ * 位置由外层保存与恢复，组件只管拖、并派发 dock-move 事件。
  */
 
-/** 结构一次性建好，之后只改属性，不重建 shadow 树（重建会把焦点丢掉） */
 const DOCK_TEMPLATE = document.createElement('template');
 DOCK_TEMPLATE.innerHTML = `
   <style>
@@ -25,13 +25,15 @@ DOCK_TEMPLATE.innerHTML = `
       z-index: 2147483000;
       font: ${ref('font-body')};
       color: ${ref('text')};
+      /* 拖动时不要选中页面文字，也不要让浏览器把手势吃掉 */
+      user-select: none;
+      touch-action: none;
     }
-    /* 组件内部给 :host 设了 display 的话，必须补这条，否则 hidden 属性会失效 */
     :host([hidden]) { display: none; }
-    /* 同上，作用于 shadow 内部元素：给了 display 的都得靠这条恢复 hidden 语义 */
     [hidden] { display: none !important; }
 
     #fab {
+      position: relative;
       width: ${ref('fab-size')};
       height: ${ref('fab-size')};
       padding: 0;
@@ -39,7 +41,7 @@ DOCK_TEMPLATE.innerHTML = `
       border: 1px solid ${ref('border-strong')};
       background: linear-gradient(150deg, ${ref('bg-raised')}, ${ref('bg-panel')} 70%);
       box-shadow: ${ref('shadow-fab')};
-      cursor: pointer;
+      cursor: grab;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -50,13 +52,9 @@ DOCK_TEMPLATE.innerHTML = `
       box-shadow: ${ref('shadow-fab-hover')};
       border-color: ${ref('accent')};
     }
-    #fab:active { transform: translateY(0); }
-    #fab:focus-visible {
-      outline: 2px solid ${ref('accent')};
-      outline-offset: 3px;
-    }
+    #fab:active { cursor: grabbing; transform: translateY(0); }
+    #fab:focus-visible { outline: 2px solid ${ref('accent')}; outline-offset: 3px; }
 
-    /* 图标用内联 svg：跨 shadow 引用不了外部 sprite，内联还能跟 currentColor 走 */
     .glyph {
       width: 20px;
       height: 20px;
@@ -65,8 +63,51 @@ DOCK_TEMPLATE.innerHTML = `
     }
     #fab:hover .glyph { color: ${ref('accent-hover')}; }
     :host([open]) #fab { border-color: ${ref('accent')}; }
-    /* 打开时图标收小一点，配合球体高亮表达「已展开」 */
     :host([open]) .glyph { color: ${ref('accent-hover')}; transform: scale(0.86); }
+
+    /* —— 下载态：环形进度 —— */
+    .ring {
+      position: absolute;
+      inset: 2px;
+      width: calc(100% - 4px);
+      height: calc(100% - 4px);
+      transform: rotate(-90deg);
+      pointer-events: none;
+    }
+    .ring-track { stroke: ${ref('bg-raised')}; }
+    .ring-bar {
+      stroke: ${ref('accent')};
+      /* 周长 2πr，r=16 时约 100.5；用 dasharray/dashoffset 表现进度 */
+      stroke-dasharray: 100.5;
+      stroke-dashoffset: 100.5;
+      transition: stroke-dashoffset 0.35s ease;
+      stroke-linecap: round;
+    }
+    .pct {
+      position: relative;
+      font-size: ${ref('font-size-xs')};
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: ${ref('text')};
+      pointer-events: none;
+    }
+
+    /* 速度挂在小球下方：球内塞不下又不想挤掉百分比 */
+    .speed {
+      position: absolute;
+      left: 50%;
+      top: calc(100% + 4px);
+      transform: translateX(-50%);
+      padding: 1px 6px;
+      border-radius: 999px;
+      white-space: nowrap;
+      font-size: ${ref('font-size-xs')};
+      font-variant-numeric: tabular-nums;
+      color: ${ref('accent-hover')};
+      background: ${ref('bg-panel')};
+      border: 1px solid ${ref('border')};
+      pointer-events: none;
+    }
 
     #panel {
       position: absolute;
@@ -81,7 +122,6 @@ DOCK_TEMPLATE.innerHTML = `
       border: 1px solid ${ref('border-strong')};
       background: ${ref('bg-panel')};
       box-shadow: ${ref('shadow-panel')};
-      /* 面板自己淡入一下，避免「啪」地出现；keyframes 名在 shadow 内是局部的，不会和页面撞 */
       animation: panel-in 0.14s ease-out;
     }
     #panel[hidden] { display: none; }
@@ -90,15 +130,9 @@ DOCK_TEMPLATE.innerHTML = `
       to { opacity: 1; transform: translateY(0); }
     }
 
-    /* shadow 内的滚动条也得自己管，否则在深色页面上是一条扎眼的白条 */
     #panel::-webkit-scrollbar { width: 8px; }
-    #panel::-webkit-scrollbar-thumb {
-      background: ${ref('border-strong')};
-      border-radius: 4px;
-    }
+    #panel::-webkit-scrollbar-thumb { background: ${ref('border-strong')}; border-radius: 4px; }
     #panel::-webkit-scrollbar-track { background: transparent; }
-
-    :host([open]) #panel { display: flex; }
   </style>
   <button id="fab" part="fab" type="button" aria-expanded="false" aria-controls="panel" aria-label="打开下载面板">
     <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -106,23 +140,106 @@ DOCK_TEMPLATE.innerHTML = `
       <polyline points="7 10 12 15 17 10" />
       <line x1="12" y1="15" x2="12" y2="3" />
     </svg>
+    <svg class="ring" viewBox="0 0 36 36" aria-hidden="true" hidden>
+      <circle class="ring-track" cx="18" cy="18" r="16" fill="none" stroke-width="2.5" />
+      <circle class="ring-bar" cx="18" cy="18" r="16" fill="none" stroke-width="2.5" />
+    </svg>
+    <span class="pct" hidden></span>
   </button>
+  <span class="speed" part="speed" hidden></span>
   <div id="panel" part="panel" role="region" aria-label="下载面板" hidden>
     <slot></slot>
   </div>
 `;
 
+/** 判定「这是拖动而不是点击」的位移阈值（像素）：低于它算手抖 */
+const DRAG_THRESHOLD_PX = 4;
+/** 环形进度周长：2π × r(16) ≈ 100.53 */
+const RING_CIRCUMFERENCE = 100.5;
+
+interface DragState {
+  active: boolean;
+  moved: boolean;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  originLeft: number;
+  originTop: number;
+}
+
 export class DockElement extends HTMLElement {
-  /** 只观察会改变外观与可访问性的属性；观察一切等于每次改动都白跑一次回调 */
-  static readonly observedAttributes = ['open'];
+  static readonly observedAttributes = ['open', 'mode', 'percent', 'speed'];
 
   #fab: HTMLButtonElement | null = null;
   #panel: HTMLElement | null = null;
+  #glyph: SVGElement | null = null;
+  #ring: SVGElement | null = null;
+  #ringBar: SVGElement | null = null;
+  #percentText: HTMLElement | null = null;
+  #speedText: HTMLElement | null = null;
   #lastNotified: boolean | null = null;
+  #suppressClick = false;
 
-  /** 箭头函数字段：引用稳定，重复挂载时 addEventListener 不会叠加 */
-  #handleFabClick = (): void => {
+  #drag: DragState = {
+    active: false,
+    moved: false,
+    pointerId: 0,
+    startX: 0,
+    startY: 0,
+    originLeft: 0,
+    originTop: 0,
+  };
+
+  #handleClick = (): void => {
+    // 拖动结束时浏览器还会补一次 click，这里吞掉，避免「拖完顺便把面板开关了」
+    if (this.#suppressClick) {
+      this.#suppressClick = false;
+      return;
+    }
     this.toggle();
+  };
+
+  #handlePointerDown = (event: PointerEvent): void => {
+    if (event.button !== 0) return;
+    const rect = this.getBoundingClientRect();
+    this.#drag = {
+      active: true,
+      moved: false,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originLeft: rect.left,
+      originTop: rect.top,
+    };
+    // 有些宿主（含测试环境的 DOM 实现）没有指针捕获，拿不到就不捕获，拖动仍然靠事件冒泡工作
+    this.#fab?.setPointerCapture?.(event.pointerId);
+  };
+
+  #handlePointerMove = (event: PointerEvent): void => {
+    if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
+    const deltaX = event.clientX - this.#drag.startX;
+    const deltaY = event.clientY - this.#drag.startY;
+    if (!this.#drag.moved && Math.abs(deltaX) + Math.abs(deltaY) < DRAG_THRESHOLD_PX) return;
+    this.#drag.moved = true;
+    this.setPosition(this.#drag.originLeft + deltaX, this.#drag.originTop + deltaY);
+  };
+
+  #handlePointerUp = (event: PointerEvent): void => {
+    if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
+    const moved = this.#drag.moved;
+    this.#drag.active = false;
+    this.#fab?.releasePointerCapture?.(event.pointerId);
+    if (!moved) return;
+
+    this.#suppressClick = true;
+    const rect = this.getBoundingClientRect();
+    this.dispatchEvent(
+      new CustomEvent(eventName('dock-move'), {
+        bubbles: true,
+        composed: true,
+        detail: { left: Math.round(rect.left), top: Math.round(rect.top) },
+      }),
+    );
   };
 
   constructor() {
@@ -131,20 +248,28 @@ export class DockElement extends HTMLElement {
     root.append(DOCK_TEMPLATE.content.cloneNode(true));
     this.#fab = root.querySelector('button');
     this.#panel = root.querySelector('#panel');
+    this.#glyph = root.querySelector('.glyph');
+    this.#ring = root.querySelector('.ring');
+    this.#ringBar = root.querySelector('.ring-bar');
+    this.#percentText = root.querySelector('.pct');
+    this.#speedText = root.querySelector('.speed');
   }
 
-  /**
-   * 可能被调用多次：SPA 换页会把元素摘下再插回。
-   * 这里只做幂等的事（同一引用重复 add 会被平台去重），状态由 #sync 重算。
-   */
   connectedCallback(): void {
-    this.#fab?.addEventListener('click', this.#handleFabClick);
+    this.#fab?.addEventListener('click', this.#handleClick);
+    this.#fab?.addEventListener('pointerdown', this.#handlePointerDown);
+    this.#fab?.addEventListener('pointermove', this.#handlePointerMove);
+    this.#fab?.addEventListener('pointerup', this.#handlePointerUp);
+    this.#fab?.addEventListener('pointercancel', this.#handlePointerUp);
     this.#sync();
   }
 
-  /** 移除时必须摘干净，否则换页后旧元素的监听器会一直指着已脱离文档的节点 */
   disconnectedCallback(): void {
-    this.#fab?.removeEventListener('click', this.#handleFabClick);
+    this.#fab?.removeEventListener('click', this.#handleClick);
+    this.#fab?.removeEventListener('pointerdown', this.#handlePointerDown);
+    this.#fab?.removeEventListener('pointermove', this.#handlePointerMove);
+    this.#fab?.removeEventListener('pointerup', this.#handlePointerUp);
+    this.#fab?.removeEventListener('pointercancel', this.#handlePointerUp);
   }
 
   attributeChangedCallback(): void {
@@ -156,7 +281,6 @@ export class DockElement extends HTMLElement {
   }
 
   set isOpen(next: boolean) {
-    // boolean 属性用「存在即真」表达，绝不写 open="false"
     this.toggleAttribute('open', Boolean(next));
   }
 
@@ -172,10 +296,68 @@ export class DockElement extends HTMLElement {
     this.isOpen = !this.isOpen;
   }
 
+  /**
+   * 下载态：一次给齐「有没有任务、总进度、总速度」。
+   * 传 active=false 就回到空闲图标，不用逐个字段清空。
+   */
+  setDownloadState(state: { active: boolean; percent?: number; speedLabel?: string }): void {
+    this.setAttribute('mode', state.active ? 'downloading' : 'idle');
+    this.setAttribute('percent', String(Math.max(0, Math.min(100, Math.round(state.percent ?? 0)))));
+    this.setAttribute('speed', state.active ? (state.speedLabel ?? '') : '');
+  }
+
+  /** 拖到指定位置；超出视口时会被夹回来，避免把球拖丢 */
+  setPosition(left: number, top: number): void {
+    const size = this.offsetWidth || Number.parseInt(getComputedStyle(this).width, 10) || 0;
+    const maxLeft = Math.max(0, window.innerWidth - size);
+    const maxTop = Math.max(0, window.innerHeight - size);
+    const clampedLeft = Math.min(maxLeft, Math.max(0, Math.round(left)));
+    const clampedTop = Math.min(maxTop, Math.max(0, Math.round(top)));
+    this.style.left = `${clampedLeft}px`;
+    this.style.top = `${clampedTop}px`;
+    this.style.right = 'auto';
+    this.style.bottom = 'auto';
+  }
+
+  /** 回到默认的右下角 */
+  resetPosition(): void {
+    this.style.left = '';
+    this.style.top = '';
+    this.style.right = '';
+    this.style.bottom = '';
+  }
+
   #sync(): void {
     const isOpen = this.isOpen;
+    const downloading = this.getAttribute('mode') === 'downloading';
+    const percent = Math.max(0, Math.min(100, Number.parseInt(this.getAttribute('percent') ?? '0', 10) || 0));
+    const speedLabel = this.getAttribute('speed') ?? '';
+
     if (this.#panel) this.#panel.hidden = !isOpen;
     if (this.#fab) this.#fab.setAttribute('aria-expanded', String(isOpen));
+
+    // 空闲显示图标，下载中显示环 + 百分比：三个元素互斥，只留一个可见
+    // 图标/进度环是 SVG 元素：SVG 不认 HTML 的 hidden 属性语义，但仍是普通属性，
+    // 配合上面的 [hidden] 规则即可；不要用 .hidden 属性赋值（SVGElement 上根本没有这个属性）
+    if (this.#glyph) this.#glyph.toggleAttribute('hidden', downloading);
+    if (this.#ring) this.#ring.toggleAttribute('hidden', !downloading);
+    if (this.#percentText) {
+      this.#percentText.hidden = !downloading;
+      this.#percentText.textContent = `${percent}%`;
+    }
+    if (this.#speedText) {
+      this.#speedText.hidden = !downloading || !speedLabel;
+      this.#speedText.textContent = speedLabel;
+    }
+    if (this.#ringBar) {
+      this.#ringBar.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - percent / 100));
+    }
+    if (this.#fab) {
+      this.#fab.setAttribute(
+        'aria-label',
+        downloading ? `下载中 ${percent}%${speedLabel ? `，速度 ${speedLabel}` : ''}，点击查看详情` : '打开下载面板',
+      );
+    }
 
     // 只在真的变化时通知外层：初始挂载与重复插入都会走这里，不该反复打扰消费者
     if (this.#lastNotified === isOpen) return;

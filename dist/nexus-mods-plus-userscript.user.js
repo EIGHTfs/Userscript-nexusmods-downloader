@@ -19,6 +19,9 @@
 	function tag(name) {
 		return `nmd-${name}`;
 	}
+	function storageKey(name) {
+		return `nmd.${name}`;
+	}
 	function eventName(name) {
 		return `nmd-${name}`;
 	}
@@ -81,13 +84,15 @@
       z-index: 2147483000;
       font: ${ref("font-body")};
       color: ${ref("text")};
+      /* 拖动时不要选中页面文字，也不要让浏览器把手势吃掉 */
+      user-select: none;
+      touch-action: none;
     }
-    /* 组件内部给 :host 设了 display 的话，必须补这条，否则 hidden 属性会失效 */
     :host([hidden]) { display: none; }
-    /* 同上，作用于 shadow 内部元素：给了 display 的都得靠这条恢复 hidden 语义 */
     [hidden] { display: none !important; }
 
     #fab {
+      position: relative;
       width: ${ref("fab-size")};
       height: ${ref("fab-size")};
       padding: 0;
@@ -95,7 +100,7 @@
       border: 1px solid ${ref("border-strong")};
       background: linear-gradient(150deg, ${ref("bg-raised")}, ${ref("bg-panel")} 70%);
       box-shadow: ${ref("shadow-fab")};
-      cursor: pointer;
+      cursor: grab;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -106,13 +111,9 @@
       box-shadow: ${ref("shadow-fab-hover")};
       border-color: ${ref("accent")};
     }
-    #fab:active { transform: translateY(0); }
-    #fab:focus-visible {
-      outline: 2px solid ${ref("accent")};
-      outline-offset: 3px;
-    }
+    #fab:active { cursor: grabbing; transform: translateY(0); }
+    #fab:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 3px; }
 
-    /* 图标用内联 svg：跨 shadow 引用不了外部 sprite，内联还能跟 currentColor 走 */
     .glyph {
       width: 20px;
       height: 20px;
@@ -121,8 +122,51 @@
     }
     #fab:hover .glyph { color: ${ref("accent-hover")}; }
     :host([open]) #fab { border-color: ${ref("accent")}; }
-    /* 打开时图标收小一点，配合球体高亮表达「已展开」 */
     :host([open]) .glyph { color: ${ref("accent-hover")}; transform: scale(0.86); }
+
+    /* —— 下载态：环形进度 —— */
+    .ring {
+      position: absolute;
+      inset: 2px;
+      width: calc(100% - 4px);
+      height: calc(100% - 4px);
+      transform: rotate(-90deg);
+      pointer-events: none;
+    }
+    .ring-track { stroke: ${ref("bg-raised")}; }
+    .ring-bar {
+      stroke: ${ref("accent")};
+      /* 周长 2πr，r=16 时约 100.5；用 dasharray/dashoffset 表现进度 */
+      stroke-dasharray: 100.5;
+      stroke-dashoffset: 100.5;
+      transition: stroke-dashoffset 0.35s ease;
+      stroke-linecap: round;
+    }
+    .pct {
+      position: relative;
+      font-size: ${ref("font-size-xs")};
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+      color: ${ref("text")};
+      pointer-events: none;
+    }
+
+    /* 速度挂在小球下方：球内塞不下又不想挤掉百分比 */
+    .speed {
+      position: absolute;
+      left: 50%;
+      top: calc(100% + 4px);
+      transform: translateX(-50%);
+      padding: 1px 6px;
+      border-radius: 999px;
+      white-space: nowrap;
+      font-size: ${ref("font-size-xs")};
+      font-variant-numeric: tabular-nums;
+      color: ${ref("accent-hover")};
+      background: ${ref("bg-panel")};
+      border: 1px solid ${ref("border")};
+      pointer-events: none;
+    }
 
     #panel {
       position: absolute;
@@ -137,7 +181,6 @@
       border: 1px solid ${ref("border-strong")};
       background: ${ref("bg-panel")};
       box-shadow: ${ref("shadow-panel")};
-      /* 面板自己淡入一下，避免「啪」地出现；keyframes 名在 shadow 内是局部的，不会和页面撞 */
       animation: panel-in 0.14s ease-out;
     }
     #panel[hidden] { display: none; }
@@ -146,15 +189,9 @@
       to { opacity: 1; transform: translateY(0); }
     }
 
-    /* shadow 内的滚动条也得自己管，否则在深色页面上是一条扎眼的白条 */
     #panel::-webkit-scrollbar { width: 8px; }
-    #panel::-webkit-scrollbar-thumb {
-      background: ${ref("border-strong")};
-      border-radius: 4px;
-    }
+    #panel::-webkit-scrollbar-thumb { background: ${ref("border-strong")}; border-radius: 4px; }
     #panel::-webkit-scrollbar-track { background: transparent; }
-
-    :host([open]) #panel { display: flex; }
   </style>
   <button id="fab" part="fab" type="button" aria-expanded="false" aria-controls="panel" aria-label="打开下载面板">
     <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -162,18 +199,89 @@
       <polyline points="7 10 12 15 17 10" />
       <line x1="12" y1="15" x2="12" y2="3" />
     </svg>
+    <svg class="ring" viewBox="0 0 36 36" aria-hidden="true" hidden>
+      <circle class="ring-track" cx="18" cy="18" r="16" fill="none" stroke-width="2.5" />
+      <circle class="ring-bar" cx="18" cy="18" r="16" fill="none" stroke-width="2.5" />
+    </svg>
+    <span class="pct" hidden></span>
   </button>
+  <span class="speed" part="speed" hidden></span>
   <div id="panel" part="panel" role="region" aria-label="下载面板" hidden>
     <slot></slot>
   </div>
 `;
+	var DRAG_THRESHOLD_PX = 4;
+	var RING_CIRCUMFERENCE = 100.5;
 	var DockElement = class extends HTMLElement {
-		static observedAttributes = ["open"];
+		static observedAttributes = [
+			"open",
+			"mode",
+			"percent",
+			"speed"
+		];
 		#fab = null;
 		#panel = null;
+		#glyph = null;
+		#ring = null;
+		#ringBar = null;
+		#percentText = null;
+		#speedText = null;
 		#lastNotified = null;
-		#handleFabClick = () => {
+		#suppressClick = false;
+		#drag = {
+			active: false,
+			moved: false,
+			pointerId: 0,
+			startX: 0,
+			startY: 0,
+			originLeft: 0,
+			originTop: 0
+		};
+		#handleClick = () => {
+			if (this.#suppressClick) {
+				this.#suppressClick = false;
+				return;
+			}
 			this.toggle();
+		};
+		#handlePointerDown = (event) => {
+			if (event.button !== 0) return;
+			const rect = this.getBoundingClientRect();
+			this.#drag = {
+				active: true,
+				moved: false,
+				pointerId: event.pointerId,
+				startX: event.clientX,
+				startY: event.clientY,
+				originLeft: rect.left,
+				originTop: rect.top
+			};
+			this.#fab?.setPointerCapture?.(event.pointerId);
+		};
+		#handlePointerMove = (event) => {
+			if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
+			const deltaX = event.clientX - this.#drag.startX;
+			const deltaY = event.clientY - this.#drag.startY;
+			if (!this.#drag.moved && Math.abs(deltaX) + Math.abs(deltaY) < DRAG_THRESHOLD_PX) return;
+			this.#drag.moved = true;
+			this.setPosition(this.#drag.originLeft + deltaX, this.#drag.originTop + deltaY);
+		};
+		#handlePointerUp = (event) => {
+			if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
+			const moved = this.#drag.moved;
+			this.#drag.active = false;
+			this.#fab?.releasePointerCapture?.(event.pointerId);
+			if (!moved) return;
+			this.#suppressClick = true;
+			const rect = this.getBoundingClientRect();
+			this.dispatchEvent(new CustomEvent(eventName("dock-move"), {
+				bubbles: true,
+				composed: true,
+				detail: {
+					left: Math.round(rect.left),
+					top: Math.round(rect.top)
+				}
+			}));
 		};
 		constructor() {
 			super();
@@ -181,13 +289,26 @@
 			root.append(DOCK_TEMPLATE.content.cloneNode(true));
 			this.#fab = root.querySelector("button");
 			this.#panel = root.querySelector("#panel");
+			this.#glyph = root.querySelector(".glyph");
+			this.#ring = root.querySelector(".ring");
+			this.#ringBar = root.querySelector(".ring-bar");
+			this.#percentText = root.querySelector(".pct");
+			this.#speedText = root.querySelector(".speed");
 		}
 		connectedCallback() {
-			this.#fab?.addEventListener("click", this.#handleFabClick);
+			this.#fab?.addEventListener("click", this.#handleClick);
+			this.#fab?.addEventListener("pointerdown", this.#handlePointerDown);
+			this.#fab?.addEventListener("pointermove", this.#handlePointerMove);
+			this.#fab?.addEventListener("pointerup", this.#handlePointerUp);
+			this.#fab?.addEventListener("pointercancel", this.#handlePointerUp);
 			this.#sync();
 		}
 		disconnectedCallback() {
-			this.#fab?.removeEventListener("click", this.#handleFabClick);
+			this.#fab?.removeEventListener("click", this.#handleClick);
+			this.#fab?.removeEventListener("pointerdown", this.#handlePointerDown);
+			this.#fab?.removeEventListener("pointermove", this.#handlePointerMove);
+			this.#fab?.removeEventListener("pointerup", this.#handlePointerUp);
+			this.#fab?.removeEventListener("pointercancel", this.#handlePointerUp);
 		}
 		attributeChangedCallback() {
 			this.#sync();
@@ -207,10 +328,47 @@
 		toggle() {
 			this.isOpen = !this.isOpen;
 		}
+		setDownloadState(state) {
+			this.setAttribute("mode", state.active ? "downloading" : "idle");
+			this.setAttribute("percent", String(Math.max(0, Math.min(100, Math.round(state.percent ?? 0)))));
+			this.setAttribute("speed", state.active ? state.speedLabel ?? "" : "");
+		}
+		setPosition(left, top) {
+			const size = this.offsetWidth || Number.parseInt(getComputedStyle(this).width, 10) || 0;
+			const maxLeft = Math.max(0, window.innerWidth - size);
+			const maxTop = Math.max(0, window.innerHeight - size);
+			const clampedLeft = Math.min(maxLeft, Math.max(0, Math.round(left)));
+			const clampedTop = Math.min(maxTop, Math.max(0, Math.round(top)));
+			this.style.left = `${clampedLeft}px`;
+			this.style.top = `${clampedTop}px`;
+			this.style.right = "auto";
+			this.style.bottom = "auto";
+		}
+		resetPosition() {
+			this.style.left = "";
+			this.style.top = "";
+			this.style.right = "";
+			this.style.bottom = "";
+		}
 		#sync() {
 			const isOpen = this.isOpen;
+			const downloading = this.getAttribute("mode") === "downloading";
+			const percent = Math.max(0, Math.min(100, Number.parseInt(this.getAttribute("percent") ?? "0", 10) || 0));
+			const speedLabel = this.getAttribute("speed") ?? "";
 			if (this.#panel) this.#panel.hidden = !isOpen;
 			if (this.#fab) this.#fab.setAttribute("aria-expanded", String(isOpen));
+			if (this.#glyph) this.#glyph.toggleAttribute("hidden", downloading);
+			if (this.#ring) this.#ring.toggleAttribute("hidden", !downloading);
+			if (this.#percentText) {
+				this.#percentText.hidden = !downloading;
+				this.#percentText.textContent = `${percent}%`;
+			}
+			if (this.#speedText) {
+				this.#speedText.hidden = !downloading || !speedLabel;
+				this.#speedText.textContent = speedLabel;
+			}
+			if (this.#ringBar) this.#ringBar.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - percent / 100));
+			if (this.#fab) this.#fab.setAttribute("aria-label", downloading ? `下载中 ${percent}%${speedLabel ? `，速度 ${speedLabel}` : ""}，点击查看详情` : "打开下载面板");
 			if (this.#lastNotified === isOpen) return;
 			this.#lastNotified = isOpen;
 			this.dispatchEvent(new CustomEvent(eventName("dock-toggle"), {
@@ -221,6 +379,42 @@
 		}
 	};
 	if (!customElements.get(tag("dock"))) customElements.define(tag("dock"), DockElement);
+	var memory = new Map();
+	function hasGm() {
+		return typeof GM_getValue === "function" && typeof GM_setValue === "function";
+	}
+	var gmStore = {
+		read: (key) => String(GM_getValue(key, "")),
+		write: (key, value) => GM_setValue(key, value),
+		remove: (key) => {
+			if (typeof GM_deleteValue === "function") GM_deleteValue(key);
+			else GM_setValue(key, "");
+		}
+	};
+	var memoryStore = {
+		read: (key) => memory.get(key) ?? "",
+		write: (key, value) => {
+			memory.set(key, value);
+		},
+		remove: (key) => {
+			memory.delete(key);
+		}
+	};
+	function store() {
+		return hasGm() ? gmStore : memoryStore;
+	}
+	function readJson(name, fallback) {
+		const raw = store().read(storageKey(name));
+		if (!raw) return fallback;
+		try {
+			return JSON.parse(raw) ?? fallback;
+		} catch {
+			return fallback;
+		}
+	}
+	function writeJson(name, value) {
+		store().write(storageKey(name), JSON.stringify(value));
+	}
 	var REVEAL_KEYFRAMES = `nmd-defined-reveal`;
 	var GUARD_CSS = `
   ${tag("dock")}:not(:defined) {
@@ -236,14 +430,35 @@
 		styleElement.textContent = GUARD_CSS;
 		document.head.append(styleElement);
 	}
+	var DOCK_POSITION_KEY = "dock-position";
+	var POSITION_SAVE_DELAY_MS = 300;
+	function isDockPosition(value) {
+		const record = value;
+		return !!record && Number.isFinite(record.left) && Number.isFinite(record.top);
+	}
 	function isNexusModsPage() {
 		return location.hostname === "www.nexusmods.com";
+	}
+	function restoreDockPosition(dock) {
+		const saved = readJson(DOCK_POSITION_KEY, null);
+		if (isDockPosition(saved)) dock.setPosition(saved.left, saved.top);
+	}
+	function persistDockPosition() {
+		let timer = 0;
+		document.addEventListener(eventName("dock-move"), (event) => {
+			const detail = event.detail;
+			if (!isDockPosition(detail)) return;
+			window.clearTimeout(timer);
+			timer = window.setTimeout(() => writeJson(DOCK_POSITION_KEY, detail), POSITION_SAVE_DELAY_MS);
+		});
 	}
 	function mountDock() {
 		if (!isNexusModsPage()) return;
 		if (document.querySelector(tag("dock"))) return;
 		const dock = document.createElement(tag("dock"));
+		restoreDockPosition(dock);
 		document.body.append(dock);
+		persistDockPosition();
 		document.documentElement.setAttribute(rootAttr("booted"), "1");
 	}
 	function boot() {
