@@ -7,7 +7,9 @@
 // @license         MIT
 // @match           https://www.nexusmods.com/*
 // @grant           GM_deleteValue
+// @grant           GM_download
 // @grant           GM_getValue
+// @grant           GM_info
 // @grant           GM_registerMenuCommand
 // @grant           GM_setValue
 // @grant           GM_xmlhttpRequest
@@ -788,6 +790,24 @@
 			progress
 		};
 	}
+	function isDocumentHidden() {
+		if (typeof document === "undefined") return false;
+		return document.visibilityState === "hidden";
+	}
+	async function waitWhileHidden(signal, hidden = isDocumentHidden) {
+		while (hidden()) {
+			signal?.throwIfAborted();
+			await new Promise((resolve) => {
+				const finish = () => {
+					document.removeEventListener("visibilitychange", finish);
+					signal?.removeEventListener("abort", finish);
+					resolve();
+				};
+				document.addEventListener("visibilitychange", finish);
+				signal?.addEventListener("abort", finish, { once: true });
+			});
+		}
+	}
 	async function ensureDirectory(root, directoryPath) {
 		let current = root;
 		const segments = directoryPath.split("/").map((segment) => segment.trim()).filter(Boolean);
@@ -851,6 +871,7 @@
 		hooks.onProgress?.(0, totalBytes);
 		for (;;) {
 			hooks.signal?.throwIfAborted();
+			await waitWhileHidden(hooks.signal);
 			const range = nextRange(written, totalBytes, segmentBytes);
 			if (!range) break;
 			const response = await fetchSegment(plan.url, range, hooks.signal);
@@ -876,6 +897,98 @@
 			bytesWritten: written,
 			segments
 		};
+	}
+	function canUseFileSystemAccess(view = window) {
+		return typeof view.showDirectoryPicker === "function";
+	}
+	async function downloadWithoutArchive(url, fileName) {
+		if (!url) return {
+			ok: false,
+			message: "没有可下载的地址"
+		};
+		if (typeof GM_download === "function") return new Promise((resolve) => {
+			GM_download({
+				url,
+				name: fileName,
+				saveAs: false,
+				onload: () => resolve({
+					ok: true,
+					message: "已交给浏览器下载"
+				}),
+				onerror: (error) => resolve({
+					ok: false,
+					message: `浏览器下载失败：${error?.error ?? "未知原因"}`
+				})
+			});
+		});
+		try {
+			const anchor = document.createElement("a");
+			anchor.href = url;
+			anchor.download = fileName;
+			anchor.rel = "noopener";
+			document.body.append(anchor);
+			anchor.click();
+			anchor.remove();
+			return {
+				ok: true,
+				message: "已交给浏览器下载（文件名可能由浏览器决定）"
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				message: `浏览器下载失败：${error?.message ?? "未知原因"}`
+			};
+		}
+	}
+	function gmManagerName() {
+		try {
+			return typeof GM_info !== "undefined" && GM_info && GM_info.scriptHandler || "";
+		} catch {
+			return "";
+		}
+	}
+	function hasGmDownloadApi() {
+		if (typeof GM_download !== "function") return false;
+		return !/violentmonkey/i.test(gmManagerName());
+	}
+	async function probeFileName(url, fallback = "", fetchImpl) {
+		const doFetch = fetchImpl ?? fetch;
+		try {
+			const disposition = (await doFetch(url, {
+				method: "HEAD",
+				credentials: "omit"
+			})).headers.get("content-disposition") ?? "";
+			const matched = /filename\*?=(?:UTF-8''|")?([^";]+)/i.exec(disposition);
+			const candidate = matched?.[1] ? decodeURIComponent(matched[1].replace(/"/g, "")) : "";
+			if (candidate) return candidate;
+		} catch {}
+		return fallback || fileNameFromUrl(url) || "download.bin";
+	}
+	function downloadViaGm(url, relativePath, hooks = {}) {
+		if (!hasGmDownloadApi()) return Promise.reject(new Error("当前脚本管理器不提供可用的下载接口"));
+		return new Promise((resolve, reject) => {
+			let settled = false;
+			const finish = (error) => {
+				if (settled) return;
+				settled = true;
+				if (error) reject(error);
+				else resolve();
+			};
+			const request = {
+				url,
+				name: relativePath,
+				downloadMode: "browser",
+				saveAs: false,
+				conflictAction: "uniquify",
+				onload: () => finish(null),
+				onerror: (error) => {
+					const reason = error?.error || error?.reason || error?.message || "未知原因";
+					hooks.onLateError?.(reason);
+					finish(new Error(`浏览器下载失败：${reason}`));
+				}
+			};
+			GM_download(request);
+		});
 	}
 	var ROW_TEMPLATE = document.createElement("template");
 	ROW_TEMPLATE.innerHTML = `
@@ -1375,6 +1488,17 @@
 		}
 		setAuthState(state) {
 			if (!this.#auth) return;
+			const channel = state.channel ?? "fsa";
+			if (channel === "none") {
+				this.#auth.textContent = "此浏览器不支持归档目录";
+				this.#auth.removeAttribute("data-ok");
+				return;
+			}
+			if (channel === "gm") {
+				this.#auth.textContent = state.folder ? `下载到：${state.folder}/` : "下载到浏览器下载目录";
+				this.#auth.setAttribute("data-ok", "yes");
+				return;
+			}
 			if (state.authorized) {
 				this.#auth.textContent = state.folder ? `已授权：${state.folder}` : "已授权目录";
 				this.#auth.setAttribute("data-ok", "yes");
@@ -1731,6 +1855,7 @@
 			id: scopedId("archive"),
 			mode: "readwrite"
 		}));
+		const archiveChannel = canUseFileSystemAccess(realWindow()) ? "fsa" : hasGmDownloadApi() ? "gm" : "none";
 		const panel = document.createElement(tag("panel"));
 		container.append(panel);
 		let currentFiles = [];
@@ -1751,6 +1876,7 @@
 		});
 		function syncAuthState() {
 			panel.setAuthState({
+				channel: archiveChannel,
 				authorized: Boolean(cachedDirectory),
 				folder: folderPrefix
 			});
@@ -1805,7 +1931,7 @@
 			}
 		}
 		async function startDownload(file, row) {
-			if (!await ensureDirectory()) return;
+			if (archiveChannel === "fsa" && !await ensureDirectory()) return;
 			row?.setAttribute("state", "downloading");
 			row?.setProgress(0, "准备中…");
 			panel.setStatus("正在获取下载地址…");
@@ -1817,26 +1943,48 @@
 					gameId
 				});
 				const fileName = sanitizeFileName(file.name, `file-${file.fileId}.bin`);
-				panel.setStatus("正在下载…");
-				const result = await downloadFile(cachedDirectory, {
-					url,
-					directoryPath: folderPrefix,
-					fileName
-				}, { onProgress: (done, total) => {
-					const percent = percentOf(done, total);
-					row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
-					panel.setStatus(`下载中 ${percent}%（${formatBytes(done)}）`);
-				} });
+				if (archiveChannel === "fsa") {
+					panel.setStatus("正在下载…");
+					const result = await downloadFile(cachedDirectory, {
+						url,
+						directoryPath: folderPrefix,
+						fileName
+					}, { onProgress: (done, total) => {
+						const percent = percentOf(done, total);
+						row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
+						panel.setStatus(`下载中 ${percent}%（${formatBytes(done)}）`);
+					} });
+					markDownloaded(file.fileId);
+					row?.setAttribute("state", "done");
+					renderRows(currentFiles);
+					panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, "ok");
+					return;
+				}
+				if (archiveChannel === "gm") {
+					const probedName = await probeFileName(url, fileName, deps.fetchImpl);
+					await downloadViaGm(url, `${folderPrefix}/${probedName}`);
+					markDownloaded(file.fileId);
+					row?.setAttribute("state", "done");
+					renderRows(currentFiles);
+					panel.setStatus(`已交给浏览器下载：${folderPrefix}/${probedName}`, "ok");
+					return;
+				}
+				const fallbackResult = await downloadWithoutArchive(url, fileName);
+				if (!fallbackResult.ok) throw new Error(fallbackResult.message);
 				markDownloaded(file.fileId);
 				row?.setAttribute("state", "done");
 				renderRows(currentFiles);
-				panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, "ok");
+				panel.setStatus(fallbackResult.message, "ok");
 			} catch (error) {
 				row?.setAttribute("state", "error");
 				panel.setStatus(describeError(error), "error");
 			}
 		}
 		async function downloadImages() {
+			if (archiveChannel !== "fsa") {
+				panel.setStatus("当前浏览器不支持归档目录，图片批量暂不可用", "error");
+				return;
+			}
 			const urls = collectImageUrls({
 				pictureUrl,
 				limit: imageBatchLimit()

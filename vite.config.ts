@@ -28,6 +28,8 @@ export default defineConfig({
           'GM_deleteValue',
           'GM_xmlhttpRequest',
           'GM_registerMenuCommand',
+          // 手机上唯一能落盘的通道：FSA 在 Android 与 Firefox 上一律没有
+          'GM_download',
         ],
       },
       build: {

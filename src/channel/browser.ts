@@ -1,4 +1,5 @@
 import { effectiveSegmentBytes, nextRange, rangeHeader, resolveStall, STALL_TIMEOUT_MS } from '../core/segment';
+import { waitWhileHidden } from './pause-policy';
 
 /**
  * 浏览器通道：用 File System Access 把文件直接写进「游戏名/Mod名」目录。
@@ -142,6 +143,8 @@ export async function downloadToFolder(
   hooks.onProgress?.(0, totalBytes);
   for (;;) {
     hooks.signal?.throwIfAborted();
+    // 切到后台就等回前台再继续：段边界是最安全的暂停点（当前段已落盘，进度不丢）
+    await waitWhileHidden(hooks.signal);
     const range = nextRange(written, totalBytes, segmentBytes);
     if (!range) break;
 

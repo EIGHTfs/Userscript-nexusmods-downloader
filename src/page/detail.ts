@@ -7,6 +7,8 @@ import { imageBatchLimit, loadSettings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
 import { ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadToFolder } from '../channel/browser';
+import { canUseFileSystemAccess, downloadWithoutArchive } from '../channel/fallback';
+import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
 // 副作用导入：只写 `import type` 会被编译器擦掉，自定义元素就永远不会注册，
 // 于是 createElement 拿到的是 HTMLUnknownElement，调它的方法直接抛错。
 import '../components/panel';
@@ -108,6 +110,18 @@ export async function mountDetailPanel(
     // 必须从页面真实 window 取：沙箱里的 window 上拿不到 FSA（旧实现踩过这个坑）
     (() => realWindow().showDirectoryPicker({ id: scopedId('archive'), mode: 'readwrite' }));
 
+  /**
+   * 三档归档能力，判定顺序不能变：
+   *   fsa  —— 桌面 Chromium：能自建目录、能分段续传
+   *   gm   —— 手机与 Firefox 唯一可行：靠 GM_download 的 name 带子目录
+   *   none —— 两条都没有：只能普通下载，界面上必须如实说明
+   */
+  const archiveChannel: 'fsa' | 'gm' | 'none' = canUseFileSystemAccess(realWindow())
+    ? 'fsa'
+    : hasGmDownloadApi()
+      ? 'gm'
+      : 'none';
+
   const panel = document.createElement(tag('panel')) as PanelElement;
   container.append(panel);
 
@@ -137,6 +151,7 @@ export async function mountDetailPanel(
 
   function syncAuthState(): void {
     panel.setAuthState({
+      channel: archiveChannel,
       authorized: Boolean(cachedDirectory),
       folder: folderPrefix,
     });
@@ -200,7 +215,8 @@ export async function mountDetailPanel(
   }
 
   async function startDownload(file: ModFileEntry, row: FileRowElement | undefined): Promise<void> {
-    if (!(await ensureDirectory())) return;
+    // 只有 FSA 档需要先授权目录；手机档直接落到浏览器下载目录，不打扰用户
+    if (archiveChannel === 'fsa' && !(await ensureDirectory())) return;
 
     row?.setAttribute('state', 'downloading');
     row?.setProgress(0, '准备中…');
@@ -211,25 +227,46 @@ export async function mountDetailPanel(
         { fetchImpl: deps.fetchImpl },
         { domain: context.domain, modId: context.modId, fileId: file.fileId, gameId },
       );
-
       const fileName = sanitizeFileName(file.name, `file-${file.fileId}.bin`);
-      panel.setStatus('正在下载…');
-      const result = await downloadFile(
-        cachedDirectory as FileSystemDirectoryHandle,
-        { url, directoryPath: folderPrefix, fileName },
-        {
-          onProgress: (done, total) => {
-            const percent = percentOf(done, total);
-            row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
-            panel.setStatus(`下载中 ${percent}%（${formatBytes(done)}）`);
-          },
-        },
-      );
 
+      if (archiveChannel === 'fsa') {
+        panel.setStatus('正在下载…');
+        const result = await downloadFile(
+          cachedDirectory as FileSystemDirectoryHandle,
+          { url, directoryPath: folderPrefix, fileName },
+          {
+            onProgress: (done, total) => {
+              const percent = percentOf(done, total);
+              row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
+              panel.setStatus(`下载中 ${percent}%（${formatBytes(done)}）`);
+            },
+          },
+        );
+        markDownloaded(file.fileId);
+        row?.setAttribute('state', 'done');
+        renderRows(currentFiles);
+        panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, 'ok');
+        return;
+      }
+
+      if (archiveChannel === 'gm') {
+        // GM_download 是 URL 直传、下载完不能改名，落盘前先探一次真实文件名
+        const probedName = await probeFileName(url, fileName, deps.fetchImpl);
+        await downloadViaGm(url, `${folderPrefix}/${probedName}`);
+        markDownloaded(file.fileId);
+        row?.setAttribute('state', 'done');
+        renderRows(currentFiles);
+        panel.setStatus(`已交给浏览器下载：${folderPrefix}/${probedName}`, 'ok');
+        return;
+      }
+
+      // 两条归档通道都没有：普通下载，文件名由浏览器决定，界面上照实说
+      const fallbackResult = await downloadWithoutArchive(url, fileName);
+      if (!fallbackResult.ok) throw new Error(fallbackResult.message);
       markDownloaded(file.fileId);
       row?.setAttribute('state', 'done');
       renderRows(currentFiles);
-      panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, 'ok');
+      panel.setStatus(fallbackResult.message, 'ok');
     } catch (error) {
       row?.setAttribute('state', 'error');
       panel.setStatus(describeError(error), 'error');
@@ -238,6 +275,12 @@ export async function mountDetailPanel(
 
   /** 图片批量：逐张下载到 mod 目录下的 images/，一张一张汇报进度 */
   async function downloadImages(): Promise<void> {
+    if (archiveChannel !== 'fsa') {
+      // GM_download 逐张投递会被浏览器的并发上限拦住，几百张图会排成一条长队，
+      // 所以在没有 FSA 的环境先不做，明确说明而不是假装支持
+      panel.setStatus('当前浏览器不支持归档目录，图片批量暂不可用', 'error');
+      return;
+    }
     const urls = collectImageUrls({ pictureUrl, limit: imageBatchLimit() });
     if (!urls.length) {
       panel.setStatus('这个 mod 没找到可下载的图片', 'error');

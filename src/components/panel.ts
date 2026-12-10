@@ -296,9 +296,26 @@ export class PanelElement extends HTMLElement {
     else this.#account.removeAttribute('data-login');
   }
 
-  /** 归档目录授权状态：授权过就显示目录名，未授权提示去点「选目录」 */
-  setAuthState(state: { authorized: boolean; folder?: string }): void {
+  /**
+   * 归档能力状态，三档：
+   *   fsa  —— 桌面浏览器，能自建目录（显示是否已授权）
+   *   gm   —— 手机上唯一可行的通道，落到浏览器下载目录下的子目录
+   *   none —— 两条都没有，只能普通下载，必须如实说「不支持归档」
+   */
+  setAuthState(state: { authorized?: boolean; folder?: string; channel?: 'fsa' | 'gm' | 'none' }): void {
     if (!this.#auth) return;
+    const channel = state.channel ?? 'fsa';
+
+    if (channel === 'none') {
+      this.#auth.textContent = '此浏览器不支持归档目录';
+      this.#auth.removeAttribute('data-ok');
+      return;
+    }
+    if (channel === 'gm') {
+      this.#auth.textContent = state.folder ? `下载到：${state.folder}/` : '下载到浏览器下载目录';
+      this.#auth.setAttribute('data-ok', 'yes');
+      return;
+    }
     if (state.authorized) {
       this.#auth.textContent = state.folder ? `已授权：${state.folder}` : '已授权目录';
       this.#auth.setAttribute('data-ok', 'yes');
