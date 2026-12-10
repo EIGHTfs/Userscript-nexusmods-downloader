@@ -32,9 +32,15 @@ function isDockPosition(value: unknown): value is DockPosition {
   return !!record && Number.isFinite(record.left) && Number.isFinite(record.top);
 }
 
-/** 页面类型：暂时只看是不是 N 网站点内，后续按视图（详情/列表）再细分 */
+/**
+ * 页面类型：暂时只看是不是 N 网站点内，后续按视图（详情/列表）再细分。
+ *
+ * 本地回环地址也放行：预览页要能真跑整条链路（面板、授权、下载通道），
+ * 否则每次自测都得登站点手工点一遍。这不改变线上行为。
+ */
 function isNexusModsPage(): boolean {
-  return location.hostname === 'www.nexusmods.com';
+  const host = location.hostname;
+  return host === 'www.nexusmods.com' || host === 'localhost' || host === '127.0.0.1';
 }
 
 /** 恢复用户上次拖到的位置；没存过就保持默认右下角 */

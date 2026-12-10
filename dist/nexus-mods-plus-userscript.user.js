@@ -872,6 +872,17 @@
 		const kept = entries.sort((left, right) => right[1] - left[1]).slice(0, DOWNLOADED_MAX);
 		return Object.fromEntries(kept);
 	}
+	var EVENTS = {
+		dockToggle: eventName("dock-toggle"),
+		dockMove: eventName("dock-move"),
+		fileDownload: eventName("file-download"),
+		download: eventName("download"),
+		toolbar: eventName("toolbar"),
+		status: eventName("status"),
+		settingsSave: eventName("settings-save"),
+		settingsClose: eventName("settings-close"),
+		settingsTest: eventName("settings-test")
+	};
 	var RESIDUAL_FORBIDDEN = /[\x00-\x1F\\/:*?"<>|]/g;
 	var FILE_NAME_MAX_LENGTH = 120;
 	function sanitizeFileName(raw, fallback) {
@@ -1268,6 +1279,14 @@
 		try {
 			if (typeof handle.queryPermission !== "function") return false;
 			return await handle.queryPermission({ mode: "readwrite" }) === "granted";
+		} catch {
+			return false;
+		}
+	}
+	async function requestRootPermission(handle) {
+		try {
+			if (typeof handle.requestPermission !== "function") return false;
+			return await handle.requestPermission({ mode: "readwrite" }) === "granted";
 		} catch {
 			return false;
 		}
@@ -1784,10 +1803,15 @@
 			if (state.authorized) {
 				this.#auth.textContent = state.folder ? `已授权：${state.folder}` : "已授权目录";
 				this.#auth.setAttribute("data-ok", "yes");
-			} else {
-				this.#auth.textContent = "未授权目录";
-				this.#auth.removeAttribute("data-ok");
+				return;
 			}
+			if (state.expired) {
+				this.#auth.textContent = state.folder ? `需重新授权：${state.folder}` : "需重新授权目录";
+				this.#auth.removeAttribute("data-ok");
+				return;
+			}
+			this.#auth.textContent = "未授权目录";
+			this.#auth.removeAttribute("data-ok");
 		}
 		setAria2Ready(ready) {
 			if (this.#imagesAria2Button) this.#imagesAria2Button.disabled = !ready;
@@ -1826,6 +1850,21 @@
 			url = new URL(href);
 		} catch {
 			return null;
+		}
+		if (/^(localhost|127\.0\.0\.1)$/i.test(url.hostname)) {
+			const forcedModId = Number.parseInt(url.searchParams.get("modId") ?? "", 10);
+			if (Number.isFinite(forcedModId) && forcedModId > 0) return {
+				mode: "detail",
+				domain: url.searchParams.get("domain") || "preview",
+				modId: forcedModId,
+				collectionSlug: ""
+			};
+			return {
+				mode: "other",
+				domain: "",
+				modId: 0,
+				collectionSlug: ""
+			};
 		}
 		if (!/(^|\.)nexusmods\.com$/i.test(url.hostname)) return null;
 		const path = url.pathname;
@@ -2101,7 +2140,6 @@
 		const text = (node.textContent ?? "").trim();
 		return title || text;
 	}
-	var cachedDirectory = null;
 	function describeError(error) {
 		if (error instanceof DownloadUrlError) return error.message;
 		const code = error?.code;
@@ -2131,7 +2169,7 @@
 		const downloadFile = deps.downloadFile ?? downloadToFolder;
 		const pickDirectory = deps.pickDirectory ?? (() => {
 			const picker = pickerApi();
-			if (!picker) throw new Error("此浏览器不支持选择目录");
+			if (!picker) throw new Error("当前环境不提供目录选择器");
 			return picker({
 				id: scopedId("archive"),
 				mode: "readwrite"
@@ -2145,6 +2183,9 @@
 		let folderPrefix = "";
 		let pictureUrl = "";
 		let viewerDownloaded = false;
+		let activeDirectory = null;
+		let rememberedHandle = null;
+		let rootExpired = false;
 		panel.setSummary("正在读取文件列表…");
 		panel.setAccount(pickViewerName());
 		const settings = loadSettings();
@@ -2159,7 +2200,8 @@
 		function syncAuthState() {
 			panel.setAuthState({
 				channel: archiveChannel,
-				authorized: Boolean(cachedDirectory),
+				authorized: Boolean(activeDirectory),
+				expired: rootExpired,
 				folder: folderPrefix
 			});
 		}
@@ -2197,38 +2239,81 @@
 			}
 		}
 		async function restoreDirectory() {
-			if (archiveChannel !== "fsa" || cachedDirectory) return;
+			if (archiveChannel !== "fsa" || activeDirectory) return;
 			const handle = await loadRootHandle();
 			if (!handle) return;
 			if (await hasRootPermission(handle)) {
-				cachedDirectory = handle;
-				syncAuthState();
+				activeDirectory = handle;
+				rememberedHandle = handle;
+				rootExpired = false;
+			} else {
+				rememberedHandle = handle;
+				rootExpired = true;
 			}
+			syncAuthState();
 		}
-		async function ensureDirectory() {
-			if (cachedDirectory) return true;
-			panel.setStatus("请选择归档目录（只需授权一次，之后自动复用）");
+		async function ensureRoot() {
+			if (activeDirectory) return activeDirectory;
+			const handle = rememberedHandle ?? await loadRootHandle();
+			if (!handle) return null;
+			if (await hasRootPermission(handle) || await requestRootPermission(handle)) {
+				activeDirectory = handle;
+				rememberedHandle = handle;
+				rootExpired = false;
+				syncAuthState();
+				return handle;
+			}
+			rememberedHandle = handle;
+			rootExpired = true;
+			syncAuthState();
+			return null;
+		}
+		async function pickRoot() {
 			try {
 				const handle = await pickDirectory();
-				cachedDirectory = handle;
-				saveRootHandle(handle);
+				activeDirectory = handle;
+				rememberedHandle = handle;
+				rootExpired = false;
+				if (!await saveRootHandle(handle)) panel.setStatus("目录已选，但浏览器没能记住（刷新后需重选）", "info");
 				syncAuthState();
-				return true;
+				return handle;
 			} catch (error) {
 				if (error?.name === "AbortError") {
 					panel.setStatus("已取消目录授权");
-					return false;
+					return null;
 				}
 				panel.setStatus(describeError(error), "error");
-				return false;
+				return null;
 			}
 		}
+		async function resolveChannel() {
+			if (archiveChannel === "fsa") {
+				const existing = await ensureRoot();
+				if (existing) return {
+					channel: "fsa",
+					directory: existing
+				};
+				const picked = await pickRoot();
+				if (picked) return {
+					channel: "fsa",
+					directory: picked
+				};
+				return {
+					channel: "none",
+					directory: null
+				};
+			}
+			return {
+				channel: archiveChannel,
+				directory: null
+			};
+		}
 		async function startDownload(file, row) {
-			if (archiveChannel === "fsa" && !await ensureDirectory()) return;
 			row?.setAttribute("state", "downloading");
 			row?.setProgress(0, "准备中…");
 			panel.setStatus("正在获取下载地址…");
 			try {
+				const target = await resolveChannel();
 				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
 					domain: context.domain,
 					modId: context.modId,
@@ -2236,9 +2321,9 @@
 					gameId
 				});
 				const fileName = sanitizeFileName(file.name, `file-${file.fileId}.bin`);
-				if (archiveChannel === "fsa") {
+				if (target.channel === "fsa" && target.directory) {
 					panel.setStatus("正在下载…");
-					const result = await downloadFile(cachedDirectory, {
+					const result = await downloadFile(target.directory, {
 						url,
 						directoryPath: folderPrefix,
 						fileName,
@@ -2254,7 +2339,7 @@
 					panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, "ok");
 					return;
 				}
-				if (archiveChannel === "gm") {
+				if (target.channel === "gm") {
 					const probedName = await probeFileName(url, fileName, deps.fetchImpl);
 					await downloadViaGm(url, `${folderPrefix}/${probedName}`);
 					markDownloaded(file.fileId);
@@ -2276,7 +2361,7 @@
 		}
 		async function downloadImages() {
 			if (archiveChannel !== "fsa") {
-				panel.setStatus("当前浏览器不支持归档目录，图片批量暂不可用", "error");
+				panel.setStatus("当前环境不支持归档目录，图片批量暂不可用", "error");
 				return;
 			}
 			const urls = collectImageUrls({
@@ -2287,13 +2372,17 @@
 				panel.setStatus("这个 mod 没找到可下载的图片", "error");
 				return;
 			}
-			if (!await ensureDirectory()) return;
+			const directory = await ensureRoot();
+			if (!directory) {
+				panel.setStatus("需要先选一次归档目录才能批量存图", "error");
+				return;
+			}
 			const imagesFolder = `${folderPrefix}/images`;
 			let saved = 0;
 			for (let index = 0; index < urls.length; index += 1) {
 				panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
 				try {
-					await downloadFile(cachedDirectory, {
+					await downloadFile(directory, {
 						url: urls[index],
 						directoryPath: imagesFolder,
 						fileName: imageFileName(urls[index], index)
@@ -2314,10 +2403,12 @@
 					await downloadImages();
 					return;
 				case "pair":
-					cachedDirectory = null;
+					activeDirectory = null;
+					rememberedHandle = null;
+					rootExpired = false;
 					await clearRootHandle();
 					syncAuthState();
-					await ensureDirectory();
+					await pickRoot();
 					return;
 				case "images-aria2":
 					panel.setStatus("图片→aria2 在 aria2 编排完成后开放", "error");
@@ -2325,7 +2416,7 @@
 				default: return;
 			}
 		}
-		panel.addEventListener("download", (event) => {
+		panel.addEventListener(EVENTS.download, (event) => {
 			const detail = event.detail;
 			const file = currentFiles.find((entry) => entry.fileId === detail?.fileId);
 			if (!file) return;
@@ -2336,7 +2427,7 @@
 			}
 			startDownload(file, row);
 		});
-		panel.addEventListener("toolbar", (event) => {
+		panel.addEventListener(EVENTS.toolbar, (event) => {
 			const tool = event.detail?.tool;
 			if (tool) handleTool(tool);
 		});
@@ -2371,7 +2462,8 @@
 		return !!record && Number.isFinite(record.left) && Number.isFinite(record.top);
 	}
 	function isNexusModsPage() {
-		return location.hostname === "www.nexusmods.com";
+		const host = location.hostname;
+		return host === "www.nexusmods.com" || host === "localhost" || host === "127.0.0.1";
 	}
 	function restoreDockPosition(dock) {
 		const saved = readJson(DOCK_POSITION_KEY, null);

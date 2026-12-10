@@ -29,6 +29,22 @@ export function parsePageContext(href: string): PageContext | null {
   } catch {
     return null;
   }
+
+  // 本地回环仅用于端到端自测：带上 modId 参数就按详情页处理，
+  // 否则一律 other。这段不影响线上判断（线上只看下面那条 nexumods 域名分支）。
+  if (/^(localhost|127\.0\.0\.1)$/i.test(url.hostname)) {
+    const forcedModId = Number.parseInt(url.searchParams.get('modId') ?? '', 10);
+    if (Number.isFinite(forcedModId) && forcedModId > 0) {
+      return {
+        mode: 'detail',
+        domain: url.searchParams.get('domain') || 'preview',
+        modId: forcedModId,
+        collectionSlug: '',
+      };
+    }
+    return { mode: 'other', domain: '', modId: 0, collectionSlug: '' };
+  }
+
   if (!/(^|\.)nexusmods\.com$/i.test(url.hostname)) return null;
 
   const path = url.pathname;

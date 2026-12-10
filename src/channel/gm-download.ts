@@ -1,8 +1,10 @@
 /**
  * GM_download 通道：脚本管理器提供的下载接口，**能带子目录**。
  *
- * 为什么必须有这条路：`showDirectoryPicker` 只有桌面 Chromium 系有，
- * 手机与 Firefox 上一律不可用。旧实现因此在手机上完全能下，新版只做 FSA 才会「点了没反应」。
+ * 它是「探测不到目录能力」时的降级路径，不是按平台划分的路径：
+ * 有些环境确实没有 `showDirectoryPicker`（比如某些 Firefox 版本、被裁剪的 WebView），
+ * 但**不要按平台名去猜**——实测 Android Edge 上这个 API 可用，按「移动端不行」写死判断
+ * 会把能用的环境降级掉。
  *
  * 四条实测出来的调用约束（照抄旧实现的最终形态，不要改动）：
  *   1. `downloadMode: 'browser'` —— ScriptCat 默认 native 是先用 GM_xmlhttpRequest

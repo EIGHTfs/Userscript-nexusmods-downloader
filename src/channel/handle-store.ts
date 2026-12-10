@@ -136,3 +136,20 @@ export async function hasRootPermission(handle: FileSystemDirectoryHandle): Prom
     return false;
   }
 }
+
+/**
+ * 申请权限（会弹一个轻量的确认，不是目录选择器）。
+ *
+ * 必须发生在用户手势里：浏览器只给约 5 秒的激活窗口，
+ * 中间只要先 await 过一次网络请求就可能失效。所以调用方要把它放在
+ * 「点击之后的第一段同步流程」里，不要等解析完下载地址再申请。
+ */
+export async function requestRootPermission(handle: FileSystemDirectoryHandle): Promise<boolean> {
+  try {
+    if (typeof handle.requestPermission !== 'function') return false;
+    const status = await handle.requestPermission({ mode: 'readwrite' });
+    return status === 'granted';
+  } catch {
+    return false;
+  }
+}

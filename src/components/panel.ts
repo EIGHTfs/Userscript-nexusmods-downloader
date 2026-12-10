@@ -297,12 +297,18 @@ export class PanelElement extends HTMLElement {
   }
 
   /**
-   * 归档能力状态，三档：
-   *   fsa  —— 桌面浏览器，能自建目录（显示是否已授权）
-   *   gm   —— 手机上唯一可行的通道，落到浏览器下载目录下的子目录
-   *   none —— 两条都没有，只能普通下载，必须如实说「不支持归档」
+   * 归档能力状态，四种：
+   *   fsa + 已授权 —— 可直接下载
+   *   fsa + 有旧句柄但权限失效 —— 提示「重新授权」（浏览器重启后常见，点一次轻确认即可恢复）
+   *   fsa + 从未选过 —— 提示「未授权目录」
+   *   gm / none —— 探测不到目录能力时的降级通道，如实说明文件落在哪
    */
-  setAuthState(state: { authorized?: boolean; folder?: string; channel?: 'fsa' | 'gm' | 'none' }): void {
+  setAuthState(state: {
+    authorized?: boolean;
+    expired?: boolean;
+    folder?: string;
+    channel?: 'fsa' | 'gm' | 'none';
+  }): void {
     if (!this.#auth) return;
     const channel = state.channel ?? 'fsa';
 
@@ -319,10 +325,16 @@ export class PanelElement extends HTMLElement {
     if (state.authorized) {
       this.#auth.textContent = state.folder ? `已授权：${state.folder}` : '已授权目录';
       this.#auth.setAttribute('data-ok', 'yes');
-    } else {
-      this.#auth.textContent = '未授权目录';
-      this.#auth.removeAttribute('data-ok');
+      return;
     }
+    if (state.expired) {
+      // 句柄还在、权限过期：点一次轻确认就能恢复，不必重选目录
+      this.#auth.textContent = state.folder ? `需重新授权：${state.folder}` : '需重新授权目录';
+      this.#auth.removeAttribute('data-ok');
+      return;
+    }
+    this.#auth.textContent = '未授权目录';
+    this.#auth.removeAttribute('data-ok');
   }
 
   /** aria2 可用性决定「图片→aria2」是否可点；文件行上的按钮状态由行自己管 */

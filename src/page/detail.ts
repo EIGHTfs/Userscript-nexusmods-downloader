@@ -1,6 +1,7 @@
 import { archiveFolderPath } from '../core/archive';
 import { tag, scopedId } from '../core/brand';
 import { loadDownloaded, markDownloaded } from '../core/downloaded';
+import { EVENTS } from '../core/events';
 import { sanitizeFileName } from '../core/filename';
 import { formatBytes, percentOf } from '../core/format';
 import { imageBatchLimit, loadSettings } from '../core/settings';
@@ -9,7 +10,7 @@ import { ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadToFolder } from '../channel/browser';
 import { downloadWithoutArchive } from '../channel/fallback';
 import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
-import { clearRootHandle, hasRootPermission, loadRootHandle, saveRootHandle } from '../channel/handle-store';
+import { clearRootHandle, hasRootPermission, loadRootHandle, requestRootPermission, saveRootHandle } from '../channel/handle-store';
 import { canPickDirectory, pickerApi } from '../core/safe-window';
 // 副作用导入：只写 `import type` 会被编译器擦掉，自定义元素就永远不会注册，
 // 于是 createElement 拿到的是 HTMLUnknownElement，调它的方法直接抛错。
@@ -48,9 +49,6 @@ export interface DetailController {
   files: () => ModFileEntry[];
   panel: PanelElement;
 }
-
-/** 目录句柄只在本次会话内有效：FSA 句柄不能序列化进存储，刷新后需要重新授权 */
-let cachedDirectory: FileSystemDirectoryHandle | null = null;
 
 /** 错误码 → 用户能照着做的提示 */
 function describeError(error: unknown): string {
@@ -98,14 +96,14 @@ export async function mountDetailPanel(
     // 必须用绑定过真实 window 的选择器：直接调会抛 Illegal invocation
     (() => {
       const picker = pickerApi();
-      if (!picker) throw new Error('此浏览器不支持选择目录');
+      if (!picker) throw new Error('当前环境不提供目录选择器');
       return picker({ id: scopedId('archive'), mode: 'readwrite' });
     });
 
   /**
-   * 三档归档能力，判定顺序不能变：
-   *   fsa  —— 桌面 Chromium：能自建目录、能分段续传
-   *   gm   —— 手机与 Firefox 唯一可行：靠 GM_download 的 name 带子目录
+   * 归档能力按**运行时探测**分档，不按平台判断：
+   *   fsa  —— 探测到目录选择器：能自建目录、能分段续传（实测 Android Edge 也支持）
+   *   gm   —— 探测不到时靠 GM_download 的 name 带子目录
    *   none —— 两条都没有：只能普通下载，界面上必须如实说明
    */
   const archiveChannel: 'fsa' | 'gm' | 'none' = canPickDirectory()
@@ -122,6 +120,13 @@ export async function mountDetailPanel(
   let folderPrefix = '';
   let pictureUrl = '';
   let viewerDownloaded = false;
+
+  /** 本次会话里已确认可写的目录 */
+  let activeDirectory: FileSystemDirectoryHandle | null = null;
+  /** 从库里读到、可能已失效的旧句柄：下载时在手势里续一次权限 */
+  let rememberedHandle: FileSystemDirectoryHandle | null = null;
+  /** 旧句柄存在但权限失效，界面要提示「需重新授权」 */
+  let rootExpired = false;
 
   panel.setSummary('正在读取文件列表…');
   panel.setAccount(pickViewerName());
@@ -144,7 +149,8 @@ export async function mountDetailPanel(
   function syncAuthState(): void {
     panel.setAuthState({
       channel: archiveChannel,
-      authorized: Boolean(cachedDirectory),
+      authorized: Boolean(activeDirectory),
+      expired: rootExpired,
       folder: folderPrefix,
     });
   }
@@ -191,62 +197,108 @@ export async function mountDetailPanel(
   /**
    * 启动时恢复上次授权的目录。
    *
-   * 只用 queryPermission（不弹窗）：刷新后用户不一定还处在手势里，
-   * requestPermission 在这里调用必失败。权限失效就保持「未授权」，等他点一次。
+   * 只查询权限、不申请：刷新后用户不一定还在手势窗口里，申请必失败。
+   * 权限已回落时记下来，等用户真正点下载时在手势里续一次。
    */
   async function restoreDirectory(): Promise<void> {
-    if (archiveChannel !== 'fsa' || cachedDirectory) return;
+    if (archiveChannel !== 'fsa' || activeDirectory) return;
     const handle = await loadRootHandle();
     if (!handle) return;
     if (await hasRootPermission(handle)) {
-      cachedDirectory = handle;
-      syncAuthState();
+      activeDirectory = handle;
+      rememberedHandle = handle;
+      rootExpired = false;
+    } else {
+      rememberedHandle = handle;
+      rootExpired = true;
     }
+    syncAuthState();
   }
 
-  /** 首次下载或换目录都要走这里；用户主动取消不算失败 */
-  async function ensureDirectory(): Promise<boolean> {
-    // 已有的句柄在启动时已确认过权限，这里不再重复查询——
-    // 查询虽不弹窗但要 await，多一次就会多消耗一点用户手势的窗口期
-    if (cachedDirectory) return true;
+  /**
+   * 下载链路用：确保有可用目录，**绝不弹目录选择器**。
+   *
+   * 目录只在工具条「选目录」里选；这里最多弹一次轻量的权限确认（浏览器重启后常见）。
+   * 返回 null 表示这一档不可用，调用方应降级到别的通道，而不是中止整次下载。
+   */
+  async function ensureRoot(): Promise<FileSystemDirectoryHandle | null> {
+    if (activeDirectory) return activeDirectory;
 
-    panel.setStatus('请选择归档目录（只需授权一次，之后自动复用）');
+    const handle = rememberedHandle ?? (await loadRootHandle());
+    if (!handle) return null;
+
+    if ((await hasRootPermission(handle)) || (await requestRootPermission(handle))) {
+      activeDirectory = handle;
+      rememberedHandle = handle;
+      rootExpired = false;
+      syncAuthState();
+      return handle;
+    }
+    rememberedHandle = handle;
+    rootExpired = true;
+    syncAuthState();
+    return null;
+  }
+
+  /** 只有工具条「选目录」会走这里：弹一次目录选择器并落库 */
+  async function pickRoot(): Promise<FileSystemDirectoryHandle | null> {
     try {
       const handle = await pickDirectory();
-      cachedDirectory = handle;
-      // 落库失败不影响本次下载，只是刷新后要重选；所以不 await 也不报错
-      void saveRootHandle(handle);
+      activeDirectory = handle;
+      rememberedHandle = handle;
+      rootExpired = false;
+      // 落库失败不影响本次下载，只是刷新后要重选
+      const saved = await saveRootHandle(handle);
+      if (!saved) panel.setStatus('目录已选，但浏览器没能记住（刷新后需重选）', 'info');
       syncAuthState();
-      return true;
+      return handle;
     } catch (error) {
       if ((error as Error | null)?.name === 'AbortError') {
         panel.setStatus('已取消目录授权');
-        return false;
+        return null;
       }
       panel.setStatus(describeError(error), 'error');
-      return false;
+      return null;
     }
   }
 
-  async function startDownload(file: ModFileEntry, row: FileRowElement | undefined): Promise<void> {
-    // 只有 FSA 档需要先授权目录；手机档直接落到浏览器下载目录，不打扰用户
-    if (archiveChannel === 'fsa' && !(await ensureDirectory())) return;
+  /**
+   * 按当前可用能力决定这次用哪条通道。
+   *
+   * 有目录能力但还没授权时，**在用户这次点击的手势里直接弹一次选择器**，
+   * 而不是静默降级到浏览器下载——用户点「一键下载」的意图就是归档，
+   * 悄悄换个落点比让他多点一次更糟。取消选择就中止本次下载（不算失败）。
+   */
+  async function resolveChannel(): Promise<{ channel: 'fsa' | 'gm' | 'none'; directory: FileSystemDirectoryHandle | null }> {
+    if (archiveChannel === 'fsa') {
+      const existing = await ensureRoot();
+      if (existing) return { channel: 'fsa', directory: existing };
 
+      const picked = await pickRoot();
+      if (picked) return { channel: 'fsa', directory: picked };
+      // 用户取消了目录选择：中止本次下载，不要把文件偷偷丢到浏览器下载目录
+      return { channel: 'none', directory: null };
+    }
+    return { channel: archiveChannel, directory: null };
+  }
+
+  async function startDownload(file: ModFileEntry, row: FileRowElement | undefined): Promise<void> {
     row?.setAttribute('state', 'downloading');
     row?.setProgress(0, '准备中…');
     panel.setStatus('正在获取下载地址…');
 
     try {
+      const target = await resolveChannel();
       const url = await resolveDownloadUrl(
         { fetchImpl: deps.fetchImpl },
         { domain: context.domain, modId: context.modId, fileId: file.fileId, gameId },
       );
       const fileName = sanitizeFileName(file.name, `file-${file.fileId}.bin`);
 
-      if (archiveChannel === 'fsa') {
+      if (target.channel === 'fsa' && target.directory) {
         panel.setStatus('正在下载…');
         const result = await downloadFile(
-          cachedDirectory as FileSystemDirectoryHandle,
+          target.directory,
           {
             url,
             directoryPath: folderPrefix,
@@ -270,7 +322,7 @@ export async function mountDetailPanel(
         return;
       }
 
-      if (archiveChannel === 'gm') {
+      if (target.channel === 'gm') {
         // GM_download 是 URL 直传、下载完不能改名，落盘前先探一次真实文件名
         const probedName = await probeFileName(url, fileName, deps.fetchImpl);
         await downloadViaGm(url, `${folderPrefix}/${probedName}`);
@@ -297,9 +349,9 @@ export async function mountDetailPanel(
   /** 图片批量：逐张下载到 mod 目录下的 images/，一张一张汇报进度 */
   async function downloadImages(): Promise<void> {
     if (archiveChannel !== 'fsa') {
-      // GM_download 逐张投递会被浏览器的并发上限拦住，几百张图会排成一条长队，
-      // 所以在没有 FSA 的环境先不做，明确说明而不是假装支持
-      panel.setStatus('当前浏览器不支持归档目录，图片批量暂不可用', 'error');
+      // 降级通道逐张投递会被浏览器的并发上限拦住，几百张图会排成一条长队，
+      // 所以在没有目录能力的环境先不做，明确说明而不是假装支持
+      panel.setStatus('当前环境不支持归档目录，图片批量暂不可用', 'error');
       return;
     }
     const urls = collectImageUrls({ pictureUrl, limit: imageBatchLimit() });
@@ -307,7 +359,11 @@ export async function mountDetailPanel(
       panel.setStatus('这个 mod 没找到可下载的图片', 'error');
       return;
     }
-    if (!(await ensureDirectory())) return;
+    const directory = await ensureRoot();
+    if (!directory) {
+      panel.setStatus('需要先选一次归档目录才能批量存图', 'error');
+      return;
+    }
 
     const imagesFolder = `${folderPrefix}/images`;
     let saved = 0;
@@ -315,7 +371,7 @@ export async function mountDetailPanel(
       panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
       try {
         await downloadFile(
-          cachedDirectory as FileSystemDirectoryHandle,
+          directory,
           { url: urls[index], directoryPath: imagesFolder, fileName: imageFileName(urls[index], index) },
           {},
         );
@@ -337,10 +393,12 @@ export async function mountDetailPanel(
         return;
       case 'pair':
         // 主动换目录：清掉旧句柄与库里的记录再选，用于「换盘 / 换机器」
-        cachedDirectory = null;
+        activeDirectory = null;
+        rememberedHandle = null;
+        rootExpired = false;
         await clearRootHandle();
         syncAuthState();
-        await ensureDirectory();
+        await pickRoot();
         return;
       case 'images-aria2':
         panel.setStatus('图片→aria2 在 aria2 编排完成后开放', 'error');
@@ -351,7 +409,7 @@ export async function mountDetailPanel(
     }
   }
 
-  panel.addEventListener('download', (event) => {
+  panel.addEventListener(EVENTS.download, (event) => {
     const detail = (event as CustomEvent<{ fileId: string; channel: 'browser' | 'aria2' }>).detail;
     const file = currentFiles.find((entry) => entry.fileId === detail?.fileId);
     if (!file) return;
@@ -364,7 +422,7 @@ export async function mountDetailPanel(
     void startDownload(file, row);
   });
 
-  panel.addEventListener('toolbar', (event) => {
+  panel.addEventListener(EVENTS.toolbar, (event) => {
     const tool = (event as CustomEvent<{ tool: ToolAction | 'settings' }>).detail?.tool;
     if (tool) void handleTool(tool);
   });
