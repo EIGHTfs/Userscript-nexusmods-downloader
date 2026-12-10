@@ -4,8 +4,10 @@ import { loadDownloaded, markDownloaded } from '../core/downloaded';
 import { sanitizeFileName } from '../core/filename';
 import { formatBytes, percentOf } from '../core/format';
 import { loadSettings } from '../core/settings';
+import { createGmPost } from '../channel/aria2-rpc';
+import { ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadToFolder } from '../channel/browser';
-import { type FileRowElement } from '../components/file-row';
+import { type Aria2State, type FileRowElement } from '../components/file-row';
 import { type PanelElement } from '../components/panel';
 import { isModDetailPage, parsePageContext, type PageContext } from './context';
 import { DownloadUrlError, resolveDownloadUrl } from './download-url';
@@ -48,6 +50,27 @@ function describeError(error: unknown): string {
   return message || '下载失败';
 }
 
+/** 探测超时：比正式请求短，别让面板一直挂着等 aria2 */
+const ARIA2_PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * 探测 aria2 是否连得上。
+ *
+ * 只用来决定按钮是可用还是置灰，所以任何失败都算「连不上」，不往外抛：
+ * 连不上不该影响浏览器通道，也不该让整个面板报错。
+ */
+async function probeAria2(url: string, token: string): Promise<boolean> {
+  const timeout = new Promise<never>((_resolve, reject) => {
+    setTimeout(() => reject(new Error('探测超时')), ARIA2_PROBE_TIMEOUT_MS);
+  });
+  try {
+    await Promise.race([ping(createGmPost(), { url, token }), timeout]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function mountDetailPanel(
   container: HTMLElement,
   deps: DetailDeps = {},
@@ -72,9 +95,21 @@ export async function mountDetailPanel(
   let gameId = '';
   let folderPrefix = '';
 
+  const settings = loadSettings();
+  // 没配 aria2 → 不显示按钮；配了但还没探测完 → 先置灰，避免用户点了才报错
+  let aria2State: Aria2State = settings.aria2Url ? 'offline' : 'hidden';
+
+  if (settings.aria2Url) {
+    void probeAria2(settings.aria2Url, settings.aria2Token).then((reachable) => {
+      aria2State = reachable ? 'ready' : 'offline';
+      // 探测结果回来再刷一遍行状态：首屏可能已经画好了
+      if (currentFiles.length) renderRows(currentFiles);
+      if (!reachable) panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+    });
+  }
+
   function renderRows(files: ModFileEntry[]): void {
     const done = loadDownloaded();
-    const aria2Enabled = Boolean(loadSettings().aria2Url);
     panel.setFiles(
       files.map((file) => ({
         fileId: file.fileId,
@@ -82,7 +117,7 @@ export async function mountDetailPanel(
         version: file.version,
         sizeLabel: file.sizeInBytes ? formatBytes(file.sizeInBytes) : '',
         downloaded: Boolean(done[file.fileId]),
-        aria2Enabled,
+        aria2State,
       })),
     );
     const doneCount = files.filter((file) => done[file.fileId]).length;

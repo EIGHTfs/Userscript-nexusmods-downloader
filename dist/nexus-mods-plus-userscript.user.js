@@ -520,6 +520,62 @@
 			...stored
 		};
 	}
+	var TOKEN_PREFIX = "token:";
+	var nextRequestId = 1;
+	var RPC_TIMEOUT_MS = 15e3;
+	function buildRequestBody(method, params, token) {
+		const finalParams = token ? [`${TOKEN_PREFIX}${token}`, ...params] : params;
+		const requestId = String(nextRequestId);
+		nextRequestId += 1;
+		return JSON.stringify({
+			jsonrpc: "2.0",
+			id: requestId,
+			method,
+			params: finalParams
+		});
+	}
+	function parseRpcResponse(raw) {
+		const text = String(raw ?? "").trim();
+		if (!text) throw new Error("aria2 返回了空响应");
+		let envelope;
+		try {
+			envelope = JSON.parse(text);
+		} catch {
+			throw new Error("aria2 返回的不是 JSON（地址填错？端口上是别的服务？）");
+		}
+		if (envelope.error) {
+			const code = envelope.error.code ?? 0;
+			const message = envelope.error.message ?? "未知错误";
+			throw new Error(`aria2 拒绝请求（${code}）：${message}`);
+		}
+		return envelope.result;
+	}
+	async function callRpc(post, config, method, params = []) {
+		if (!config.url) throw new Error("未配置 aria2 地址");
+		const body = buildRequestBody(method, params, config.token);
+		return parseRpcResponse(await post(config.url, body));
+	}
+	function createGmPost() {
+		return (url, body) => new Promise((resolve, reject) => {
+			GM_xmlhttpRequest({
+				method: "POST",
+				url,
+				data: body,
+				headers: { "Content-Type": "application/json" },
+				timeout: RPC_TIMEOUT_MS,
+				onload: (response) => {
+					if (response.status >= 200 && response.status < 300) resolve(response.responseText);
+					else reject(new Error(`aria2 连接失败：HTTP ${response.status}`));
+				},
+				onerror: () => reject(new Error("连不上 aria2（地址或端口不对？）")),
+				ontimeout: () => reject(new Error("aria2 请求超时"))
+			});
+		});
+	}
+	async function ping(post, config) {
+		const result = await callRpc(post, config, "aria2.getVersion");
+		return String(result?.version ?? "unknown");
+	}
 	var DEFAULT_SEGMENT_BYTES = 4194304;
 	var MIN_SEGMENT_BYTES = 1048576;
 	var STALL_TIMEOUT_MS = 3e4;
@@ -894,6 +950,21 @@
 		if (code) return String(error.message || code);
 		return (error?.message ?? String(error)) || "下载失败";
 	}
+	var ARIA2_PROBE_TIMEOUT_MS = 5e3;
+	async function probeAria2(url, token) {
+		const timeout = new Promise((_resolve, reject) => {
+			setTimeout(() => reject(new Error("探测超时")), ARIA2_PROBE_TIMEOUT_MS);
+		});
+		try {
+			await Promise.race([ping(createGmPost(), {
+				url,
+				token
+			}), timeout]);
+			return true;
+		} catch {
+			return false;
+		}
+	}
 	async function mountDetailPanel(container, deps = {}) {
 		const parsed = parsePageContext(deps.href ?? location.href);
 		if (!isModDetailPage(parsed)) return null;
@@ -910,16 +981,22 @@
 		let currentFiles = [];
 		let gameId = "";
 		let folderPrefix = "";
+		const settings = loadSettings();
+		let aria2State = settings.aria2Url ? "offline" : "hidden";
+		if (settings.aria2Url) probeAria2(settings.aria2Url, settings.aria2Token).then((reachable) => {
+			aria2State = reachable ? "ready" : "offline";
+			if (currentFiles.length) renderRows(currentFiles);
+			if (!reachable) panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+		});
 		function renderRows(files) {
 			const done = loadDownloaded();
-			const aria2Enabled = Boolean(loadSettings().aria2Url);
 			panel.setFiles(files.map((file) => ({
 				fileId: file.fileId,
 				name: file.name || `文件 ${file.fileId}`,
 				version: file.version,
 				sizeLabel: file.sizeInBytes ? formatBytes(file.sizeInBytes) : "",
 				downloaded: Boolean(done[file.fileId]),
-				aria2Enabled
+				aria2State
 			})));
 			const doneCount = files.filter((file) => done[file.fileId]).length;
 			panel.setSummary(`${files.length} 个文件${doneCount ? `（已下载 ${doneCount} 个）` : ""}`);

@@ -99,9 +99,29 @@ describe('file-row 组件', () => {
     expect(shadowQuery<HTMLElement>(row, '.bar > i')?.style.width).toBe('100%');
   });
 
-  it('没配 aria2 时把 aria2 按钮藏掉，而不是留个点了报错的按钮', () => {
-    const row = createRow({ ...SAMPLE[0], aria2Enabled: false });
+  it('没配 aria2 时按钮直接不显示（不让用户点了才知道）', () => {
+    const row = createRow({ ...SAMPLE[0], aria2State: 'hidden' });
     expect(shadowQuery<HTMLButtonElement>(row, 'button.aria2')?.hidden).toBe(true);
+  });
+
+  it('配了 aria2 但连不上：按钮置灰并说明原因', () => {
+    const row = createRow({ ...SAMPLE[0], aria2State: 'offline' });
+    const button = shadowQuery<HTMLButtonElement>(row, 'button.aria2');
+    expect(button?.hidden).toBe(false);
+    expect(button?.disabled).toBe(true);
+    expect(button?.title).toContain('连不上');
+  });
+
+  it('aria2 可用时按钮正常，且探测结果变化会刷新状态', () => {
+    const row = createRow({ ...SAMPLE[0], aria2State: 'ready' });
+    const button = shadowQuery<HTMLButtonElement>(row, 'button.aria2');
+    expect(button?.hidden).toBe(false);
+    expect(button?.disabled).toBe(false);
+    expect(button?.title).toBe('');
+
+    // 探测结果回来时外层只改属性，按钮要跟着变
+    row.setInfo({ ...SAMPLE[0], aria2State: 'offline' });
+    expect(button?.disabled).toBe(true);
   });
 
   it('从文档移除后点击不再派发事件', () => {

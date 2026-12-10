@@ -156,17 +156,24 @@ ROW_TEMPLATE.innerHTML = `
   </div>
 `;
 
+/**
+ * aria2 按钮的三种状态：
+ *   hidden  —— 根本没配 aria2，不显示按钮（不让用户点了才知道）
+ *   offline —— 配了但连不上：按钮留着但置灰，鼠标停留能看到原因
+ *   ready   —— 可用
+ */
+export type Aria2State = 'hidden' | 'offline' | 'ready';
+
 export interface FileRowInfo {
   name: string;
   version?: string;
   sizeLabel?: string;
   downloaded?: boolean;
-  /** 没填 aria2 地址时把 aria2 按钮藏起来，而不是留个点了会报错的按钮 */
-  aria2Enabled?: boolean;
+  aria2State?: Aria2State;
 }
 
 export class FileRowElement extends HTMLElement {
-  static readonly observedAttributes = ['state', 'name', 'version', 'size'];
+  static readonly observedAttributes = ['state', 'name', 'version', 'size', 'aria2-state'];
 
   #name: HTMLElement | null = null;
   #version: HTMLElement | null = null;
@@ -221,7 +228,7 @@ export class FileRowElement extends HTMLElement {
     this.setAttribute('version', info.version ?? '');
     this.setAttribute('size', info.sizeLabel ?? '');
     this.setAttribute('state', info.downloaded ? 'done' : 'idle');
-    if (this.#aria2Button) this.#aria2Button.hidden = info.aria2Enabled === false;
+    this.setAttribute('aria2-state', info.aria2State ?? 'hidden');
   }
 
   /** 进度：percent 为 null 表示总大小还没探到，只显示文案不显示比例 */
@@ -258,7 +265,14 @@ export class FileRowElement extends HTMLElement {
 
     const busy = state === 'downloading' || state === 'queued';
     if (this.#downloadButton) this.#downloadButton.disabled = busy || state === 'done';
-    if (this.#aria2Button) this.#aria2Button.disabled = busy;
+
+    // aria2 三态：没配就藏起来；配了连不上就置灰并说明原因，而不是让人点了才报错
+    const aria2State = (this.getAttribute('aria2-state') as Aria2State | null) ?? 'hidden';
+    if (this.#aria2Button) {
+      this.#aria2Button.hidden = aria2State === 'hidden';
+      this.#aria2Button.disabled = busy || aria2State === 'offline';
+      this.#aria2Button.title = aria2State === 'offline' ? 'aria2 连不上：检查设置里的地址与 token' : '';
+    }
   }
 }
 
