@@ -8,6 +8,7 @@ import './components/dock';
 import { eventName, rootAttr, tag } from './core/brand';
 import { readJson, writeJson } from './core/storage';
 import type { DockElement } from './components/dock';
+import { mountDetailPanel } from './page/detail';
 import { installGuardStyle } from './ui/guard-style';
 import { installTokens } from './ui/tokens';
 
@@ -48,7 +49,7 @@ function persistDockPosition(): void {
   });
 }
 
-function mountDock(): void {
+async function mountDock(): Promise<void> {
   if (!isNexusModsPage()) return;
   if (document.querySelector(tag('dock'))) return;
 
@@ -57,12 +58,16 @@ function mountDock(): void {
   document.body.append(dock);
   persistDockPosition();
   document.documentElement.setAttribute(rootAttr('booted'), '1');
+
+  // 详情页才挂面板；其它页面悬浮球单独存在（后续合集/历史页各接各的模块）
+  await mountDetailPanel(dock);
 }
 
 function boot(): void {
   installTokens();
   installGuardStyle();
-  mountDock();
+  // 挂载是异步的（要取文件列表），但启动本身不该等它：出错也不影响悬浮球可用
+  void mountDock();
 }
 
 if (document.readyState === 'loading') {

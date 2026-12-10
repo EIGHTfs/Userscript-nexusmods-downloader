@@ -25,6 +25,9 @@
 	function eventName(name) {
 		return `nmd-${name}`;
 	}
+	function scopedId(name) {
+		return `nmd-${name}`;
+	}
 	function rootAttr(name) {
 		return `data-nmd-${name}`;
 	}
@@ -415,6 +418,584 @@
 	function writeJson(name, value) {
 		store().write(storageKey(name), JSON.stringify(value));
 	}
+	var NAME_CHAR_MAP = [...[
+		["#Uff1a", "："],
+		[": ", "："],
+		["<", " "],
+		[">", " "],
+		[":", " "],
+		["\"", " "],
+		["/", " "],
+		["\\", " "],
+		["|", " "],
+		["?", " "],
+		["*", " "]
+	]].sort((left, right) => right[0].length - left[0].length);
+	function applyCharMap(input, map = NAME_CHAR_MAP) {
+		let text = String(input ?? "");
+		for (const [from, to] of map) {
+			if (!from) continue;
+			text = text.split(from).join(to);
+		}
+		return text;
+	}
+	var RESIDUAL_FORBIDDEN$1 = /[\x00-\x1F\\/:*?"<>|]/g;
+	var FOLDER_MAX_LENGTH = 80;
+	function sanitizeFolderName(raw, fallback = "") {
+		let name = applyCharMap(String(raw ?? "")).replace(RESIDUAL_FORBIDDEN$1, "_").replace(/\s+/g, " ").replace(/^[.\s]+|[.\s]+$/g, "");
+		if (name.length > FOLDER_MAX_LENGTH) name = name.slice(0, FOLDER_MAX_LENGTH).replace(/[.\s]+$/g, "");
+		return name || fallback || "unknown-mod";
+	}
+	function archiveFolderPath(gameName, modFolder) {
+		const mod = sanitizeFolderName(modFolder, "unknown-mod");
+		const game = String(gameName ?? "").trim() ? sanitizeFolderName(gameName, "") : "";
+		return game ? `${game}/${mod}` : mod;
+	}
+	var DOWNLOADED_KEY = "downloaded";
+	var DOWNLOADED_MAX = 3e3;
+	function loadDownloaded() {
+		return readJson(DOWNLOADED_KEY, {});
+	}
+	function markDownloaded(fileId, now = Date.now()) {
+		const id = String(fileId ?? "");
+		if (!id) return;
+		const record = loadDownloaded();
+		record[id] = now;
+		writeJson(DOWNLOADED_KEY, pruneRecord(record));
+	}
+	function pruneRecord(record) {
+		const entries = Object.entries(record);
+		if (entries.length <= DOWNLOADED_MAX) return record;
+		const kept = entries.sort((left, right) => right[1] - left[1]).slice(0, DOWNLOADED_MAX);
+		return Object.fromEntries(kept);
+	}
+	var RESIDUAL_FORBIDDEN = /[\x00-\x1F\\/:*?"<>|]/g;
+	var FILE_NAME_MAX_LENGTH = 120;
+	function sanitizeFileName(raw, fallback) {
+		let trimmed = applyCharMap(String(raw ?? "")).replace(RESIDUAL_FORBIDDEN, "_").replace(/\s+/g, " ").trim();
+		if (trimmed.length > FILE_NAME_MAX_LENGTH) {
+			const dotIndex = trimmed.lastIndexOf(".");
+			const extension = dotIndex > 0 ? trimmed.slice(dotIndex) : "";
+			trimmed = trimmed.slice(0, FILE_NAME_MAX_LENGTH - extension.length) + extension;
+		}
+		return trimmed || fallback || "file.zip";
+	}
+	var BYTE_UNITS = [
+		"B",
+		"KB",
+		"MB",
+		"GB",
+		"TB"
+	];
+	function formatBytes(bytes) {
+		const value = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+		if (value < 1024) return `${Math.round(value)}B`;
+		let size = value;
+		let unitIndex = 0;
+		while (size >= 1024 && unitIndex < BYTE_UNITS.length - 1) {
+			size /= 1024;
+			unitIndex += 1;
+		}
+		const digits = size >= 100 ? 0 : 1;
+		return `${size.toFixed(digits)}${BYTE_UNITS[unitIndex]}`;
+	}
+	function percentOf(done, total) {
+		if (!Number.isFinite(total) || total <= 0) return 0;
+		const ratio = done / total * 100;
+		return Math.min(100, Math.max(0, Math.floor(ratio)));
+	}
+	var DEFAULT_SETTINGS = {
+		archiveRoot: "",
+		autoArchive: true,
+		aria2Url: "",
+		aria2Token: "",
+		aria2Connections: 8,
+		imageBatchLimit: 20
+	};
+	var SETTINGS_KEY = "settings";
+	function loadSettings() {
+		const stored = readJson(SETTINGS_KEY, {});
+		return {
+			...DEFAULT_SETTINGS,
+			...stored
+		};
+	}
+	var DEFAULT_SEGMENT_BYTES = 4194304;
+	var MIN_SEGMENT_BYTES = 1048576;
+	var STALL_TIMEOUT_MS = 3e4;
+	function nextRange(doneBytes, totalBytes, segmentBytes) {
+		if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+		const done = Math.max(0, Math.trunc(Number.isFinite(doneBytes) ? doneBytes : 0));
+		if (done >= totalBytes) return null;
+		const size = Math.max(MIN_SEGMENT_BYTES, Math.trunc(segmentBytes));
+		const start = done;
+		return {
+			start,
+			end: Math.min(totalBytes - 1, start + size - 1)
+		};
+	}
+	function rangeHeader(range) {
+		if (!range) return "";
+		return `bytes=${range.start}-${range.end}`;
+	}
+	function effectiveSegmentBytes(totalBytes, preferred = DEFAULT_SEGMENT_BYTES) {
+		const preferredSize = Math.max(MIN_SEGMENT_BYTES, Math.trunc(preferred));
+		if (!Number.isFinite(totalBytes) || totalBytes <= 0) return preferredSize;
+		if (totalBytes <= preferredSize * 2) return Math.max(MIN_SEGMENT_BYTES, Math.trunc(totalBytes));
+		return preferredSize;
+	}
+	function resolveStall(previousProgress, bytesInMemory, bytesOnDisk, lastAdvanceAt, now, stallMs = STALL_TIMEOUT_MS) {
+		const progress = Math.max(0, Math.trunc(bytesInMemory || 0), Math.trunc(bytesOnDisk || 0));
+		const advanced = progress > previousProgress;
+		const lastAdvance = advanced ? now : lastAdvanceAt;
+		return {
+			stalled: !advanced && now - lastAdvance >= stallMs,
+			lastAdvanceAt: lastAdvance,
+			progress
+		};
+	}
+	async function ensureDirectory(root, directoryPath) {
+		let current = root;
+		const segments = directoryPath.split("/").map((segment) => segment.trim()).filter(Boolean);
+		for (const segment of segments) current = await current.getDirectoryHandle(segment, { create: true });
+		return current;
+	}
+	async function fetchSegment(url, range, signal) {
+		const header = rangeHeader(range);
+		return await fetch(url, {
+			method: "GET",
+			credentials: "omit",
+			headers: header ? { Range: header } : {},
+			signal
+		});
+	}
+	async function writeSegment(fileHandle, startOffset, body, hooks, alreadyWritten, totalBytes) {
+		if (!body) return 0;
+		const writable = await fileHandle.createWritable({ keepExistingData: true });
+		await writable.seek(startOffset);
+		const reader = body.getReader();
+		let segmentBytes = 0;
+		let lastAdvanceAt = Date.now();
+		let previousProgress = alreadyWritten;
+		try {
+			for (;;) {
+				hooks.signal?.throwIfAborted();
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (!value) continue;
+				await writable.write(value);
+				segmentBytes += value.byteLength;
+				const inMemory = alreadyWritten + segmentBytes;
+				const stall = resolveStall(previousProgress, inMemory, inMemory, lastAdvanceAt, Date.now(), hooks.stallMs ?? 3e4);
+				previousProgress = stall.progress;
+				lastAdvanceAt = stall.lastAdvanceAt;
+				if (stall.stalled) throw new Error("下载中断：长时间没有数据（已落盘的部分会保留）");
+				hooks.onProgress?.(inMemory, totalBytes);
+			}
+		} finally {
+			await writable.close();
+			reader.releaseLock();
+		}
+		return segmentBytes;
+	}
+	async function downloadToFolder(root, plan, hooks = {}) {
+		const fileHandle = await (await ensureDirectory(root, plan.directoryPath)).getFileHandle(plan.fileName, { create: true });
+		const totalBytes = plan.totalBytes && plan.totalBytes > 0 ? plan.totalBytes : 0;
+		if (!totalBytes) {
+			const response = await fetchSegment(plan.url, null, hooks.signal);
+			if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
+			const written = await writeSegment(fileHandle, 0, response.body, hooks, 0, 0);
+			return {
+				fileName: plan.fileName,
+				bytesWritten: written,
+				segments: 1
+			};
+		}
+		const segmentBytes = effectiveSegmentBytes(totalBytes);
+		let written = 0;
+		let segments = 0;
+		hooks.onProgress?.(0, totalBytes);
+		for (;;) {
+			hooks.signal?.throwIfAborted();
+			const range = nextRange(written, totalBytes, segmentBytes);
+			if (!range) break;
+			const response = await fetchSegment(plan.url, range, hooks.signal);
+			if (response.status !== 206) {
+				if (response.status === 200) {
+					const whole = await writeSegment(fileHandle, 0, response.body, hooks, 0, totalBytes);
+					return {
+						fileName: plan.fileName,
+						bytesWritten: whole,
+						segments: 1
+					};
+				}
+				throw new Error(`下载失败：HTTP ${response.status}`);
+			}
+			const got = await writeSegment(fileHandle, range.start, response.body, hooks, written, totalBytes);
+			if (got === 0) break;
+			written += got;
+			segments += 1;
+			hooks.onProgress?.(written, totalBytes);
+		}
+		return {
+			fileName: plan.fileName,
+			bytesWritten: written,
+			segments
+		};
+	}
+	var MOD_DETAIL_PATTERNS = [/^\/games\/([^/]+)\/mods\/(\d+)/, /^\/([^/]+)\/mods\/(\d+)/];
+	var COLLECTION_PATTERNS = [/^\/games\/([^/]+)\/collections\/([^/?#]+)/, /^\/([^/]+)\/collections\/([^/?#]+)/];
+	var LIST_PATTERNS = [/^\/games\/([^/]+)\/mods\/?$/, /^\/([^/]+)\/mods\/?$/];
+	function parsePageContext(href) {
+		let url;
+		try {
+			url = new URL(href);
+		} catch {
+			return null;
+		}
+		if (!/(^|\.)nexusmods\.com$/i.test(url.hostname)) return null;
+		const path = url.pathname;
+		for (const pattern of MOD_DETAIL_PATTERNS) {
+			const matched = pattern.exec(path);
+			if (matched) {
+				const modId = Number.parseInt(matched[2], 10);
+				if (!Number.isFinite(modId) || modId <= 0) return null;
+				return {
+					mode: "detail",
+					domain: matched[1],
+					modId,
+					collectionSlug: ""
+				};
+			}
+		}
+		for (const pattern of COLLECTION_PATTERNS) {
+			const matched = pattern.exec(path);
+			if (matched) return {
+				mode: "collection",
+				domain: matched[1],
+				modId: 0,
+				collectionSlug: matched[2]
+			};
+		}
+		for (const pattern of LIST_PATTERNS) {
+			const matched = pattern.exec(path);
+			if (matched) return {
+				mode: "list",
+				domain: matched[1],
+				modId: 0,
+				collectionSlug: ""
+			};
+		}
+		if (/^\/search\/?$/.test(path) || path.startsWith("/search")) return {
+			mode: "search",
+			domain: "",
+			modId: 0,
+			collectionSlug: ""
+		};
+		return {
+			mode: "other",
+			domain: "",
+			modId: 0,
+			collectionSlug: ""
+		};
+	}
+	function isModDetailPage(context) {
+		return !!context && context.mode === "detail";
+	}
+	var DownloadUrlError = class extends Error {
+		code;
+		constructor(code, message) {
+			super(message);
+			this.name = "DownloadUrlError";
+			this.code = code;
+		}
+	};
+	var GENERATE_PATH = "/Core/Libs/Common/Managers/Downloads?GenerateDownloadUrl";
+	var FILE_PAGE_PATH = (domain, modId, fileId) => `/${encodeURIComponent(domain)}/mods/${modId}?tab=files&file_id=${encodeURIComponent(fileId)}&nmm=1`;
+	function decodeDownloadUrl(raw) {
+		return String(raw ?? "").replace(/\\\//g, "/").replace(/&amp;/g, "&").replace(/&#38;/g, "&").replace(/\\u0026/gi, "&");
+	}
+	function extractDownloadUrl(html) {
+		for (const pattern of [
+			/const downloadUrl\s*=\s*['"]([^'"]+)['"]/,
+			/id="slowDownloadButton"[^>]*data-download-url="([^"]+)"/,
+			/data-download-url\s*=\s*["']([^"']+)["']/,
+			/href\s*=\s*["'](nxm:\/\/[^"']+)["']/i
+		]) {
+			const matched = pattern.exec(html);
+			if (matched?.[1]) return decodeDownloadUrl(matched[1]);
+		}
+		return "";
+	}
+	var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+	async function generateDownloadUrl(deps, fileId, gameId) {
+		const doFetch = deps.fetchImpl ?? fetch;
+		let response;
+		try {
+			response = await doFetch(GENERATE_PATH, {
+				method: "POST",
+				credentials: "include",
+				headers: {
+					"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+					"X-Requested-With": "XMLHttpRequest"
+				},
+				body: `fid=${encodeURIComponent(fileId)}&game_id=${encodeURIComponent(gameId)}`
+			});
+		} catch {
+			throw new DownloadUrlError("NETWORK", "网络错误，无法连接 Nexus");
+		}
+		if (!response.ok) {
+			if (response.status === 401 || response.status === 403) throw new DownloadUrlError("FORBIDDEN", "没有下载权限（登录失效、需要 Premium，或作者未开放该文件）");
+			if (response.status === 429) throw new DownloadUrlError("RATE_LIMIT", "请求过于频繁，站点已限流");
+			throw new DownloadUrlError("API", `生成下载链接失败（HTTP ${response.status}）`);
+		}
+		let payload;
+		try {
+			payload = await response.json();
+		} catch {
+			throw new DownloadUrlError("API", "接口返回的不是有效 JSON");
+		}
+		const url = String(payload?.url ?? "");
+		if (!url) throw new DownloadUrlError("API", "接口没有返回下载地址");
+		return url;
+	}
+	async function resolveDownloadUrl(deps, params) {
+		if (!params.gameId) throw new DownloadUrlError("NO_GAME", "缺少游戏标识，无法换下载地址");
+		let apiError = null;
+		try {
+			return await generateDownloadUrl(deps, params.fileId, params.gameId);
+		} catch (error) {
+			apiError = error;
+			if (apiError.code === "NETWORK") {
+				await (deps.sleep ?? defaultSleep)(800);
+				try {
+					return await generateDownloadUrl(deps, params.fileId, params.gameId);
+				} catch (retryError) {
+					apiError = retryError;
+				}
+			}
+		}
+		const doFetch = deps.fetchImpl ?? fetch;
+		let status = 0;
+		let html = "";
+		try {
+			const response = await doFetch(FILE_PAGE_PATH(params.domain, params.modId, params.fileId), { credentials: "include" });
+			status = response.status;
+			html = response.ok ? await response.text() : "";
+		} catch {
+			throw new DownloadUrlError("NETWORK", "网络错误，无法打开文件页");
+		}
+		if (!html) {
+			if (status === 429) throw new DownloadUrlError("RATE_LIMIT", "请求过于频繁，站点已限流");
+			if (status === 401 || status === 403) throw new DownloadUrlError("FORBIDDEN", "没有下载权限（登录失效、需要 Premium，或作者未开放该文件）");
+			if (apiError) throw apiError;
+			throw new DownloadUrlError("API", `文件页返回空内容（HTTP ${status}）`);
+		}
+		if (html.includes("class=\"replaced-login-link\"")) throw new DownloadUrlError("AUTH", "请先登录 Nexus Mods 账号");
+		if (html.includes("Just a moment")) throw new DownloadUrlError("CLOUDFLARE", "触发了 Cloudflare 校验，请手动打开该文件页完成校验后再试");
+		if (html.includes("temporarily suspended")) throw new DownloadUrlError("RATE_LIMIT", "站点临时限制了下载，请稍后再试");
+		const url = extractDownloadUrl(html);
+		if (!url) {
+			if (apiError) throw apiError;
+			throw new DownloadUrlError("NO_URL", "未取到下载地址（该文件可能需要手动确认或 Premium）");
+		}
+		return url;
+	}
+	var GAME_BY_DOMAIN_QUERY = `query GameByDomain($domain: String!) {
+  game(domainName: $domain) {
+    id
+    name
+    domainName
+  }
+}`;
+	var MOD_FILES_QUERY = `query ModFiles($modId: ID!, $gameId: ID!) {
+  modFiles(modId: $modId, gameId: $gameId) {
+    fileId name version sizeInBytes category primary totalDownloads uri
+  }
+}`;
+	function createGqlTransport(options = {}) {
+		const endpoint = options.endpoint ?? "/api/graphql";
+		const doFetch = options.fetchImpl ?? fetch;
+		return async (query, variables, operationName) => {
+			const response = await doFetch(endpoint, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-graphql-operationname": operationName
+				},
+				credentials: "include",
+				body: JSON.stringify({
+					query,
+					variables,
+					operationName
+				})
+			});
+			if (!response.ok) throw new Error(`取文件列表失败：HTTP ${response.status}`);
+			const envelope = await response.json();
+			if (envelope.errors && envelope.errors.length) throw new Error(envelope.errors[0].message || "GraphQL 返回错误");
+			return envelope.data;
+		};
+	}
+	function toNumber(value) {
+		const parsed = typeof value === "number" ? value : Number.parseInt(String(value ?? ""), 10);
+		return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+	}
+	function normalizeModFiles(raw) {
+		return (Array.isArray(raw) ? raw : []).map((entry) => {
+			const record = entry ?? {};
+			const fileId = String(record.fileId ?? "").trim();
+			if (!fileId) return null;
+			return {
+				fileId,
+				name: String(record.name ?? "").trim(),
+				version: String(record.version ?? "").trim(),
+				sizeInBytes: toNumber(record.sizeInBytes),
+				category: String(record.category ?? ""),
+				primary: Boolean(record.primary),
+				totalDownloads: toNumber(record.totalDownloads),
+				uri: String(record.uri ?? "")
+			};
+		}).filter((entry) => entry !== null);
+	}
+	async function fetchModFiles(transport, modId, gameId) {
+		if (!modId || !gameId) throw new Error("缺少 mod 或游戏标识");
+		return normalizeModFiles((await transport(MOD_FILES_QUERY, {
+			modId: String(modId),
+			gameId: String(gameId)
+		}, "ModFiles"))?.modFiles);
+	}
+	var MOD_NAME_QUERY = `query ModName($modId: ID!, $gameId: ID!) {
+  mod(modId: $modId, gameId: $gameId) {
+    name
+  }
+}`;
+	async function fetchDetailFiles(transport, domain, modId) {
+		if (!domain) throw new Error("缺少游戏域名");
+		if (!modId) throw new Error("缺少 mod 标识");
+		const gameData = await transport(GAME_BY_DOMAIN_QUERY, { domain }, "GameByDomain");
+		const gameId = String(gameData?.game?.id ?? "");
+		if (!gameId) throw new Error(`未找到游戏：${domain}`);
+		const gameName = String(gameData?.game?.name ?? "").trim();
+		const [modData, files] = await Promise.all([transport(MOD_NAME_QUERY, {
+			modId: String(modId),
+			gameId
+		}, "ModName").catch(() => null), fetchModFiles(transport, modId, gameId)]);
+		return {
+			gameId,
+			gameName,
+			modName: String(modData?.mod?.name ?? "").trim(),
+			files
+		};
+	}
+	var cachedDirectory = null;
+	function describeError(error) {
+		if (error instanceof DownloadUrlError) return error.message;
+		const code = error?.code;
+		if (code) return String(error.message || code);
+		return (error?.message ?? String(error)) || "下载失败";
+	}
+	async function mountDetailPanel(container, deps = {}) {
+		const parsed = parsePageContext(deps.href ?? location.href);
+		if (!isModDetailPage(parsed)) return null;
+		const context = parsed;
+		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
+		const downloadFile = deps.downloadFile ?? downloadToFolder;
+		const pickDirectory = deps.pickDirectory ?? (() => window.showDirectoryPicker({
+			id: scopedId("archive"),
+			mode: "readwrite"
+		}));
+		const panel = document.createElement(tag("panel"));
+		container.append(panel);
+		panel.setSummary("正在读取文件列表…");
+		let currentFiles = [];
+		let gameId = "";
+		let folderPrefix = "";
+		function renderRows(files) {
+			const done = loadDownloaded();
+			const aria2Enabled = Boolean(loadSettings().aria2Url);
+			panel.setFiles(files.map((file) => ({
+				fileId: file.fileId,
+				name: file.name || `文件 ${file.fileId}`,
+				version: file.version,
+				sizeLabel: file.sizeInBytes ? formatBytes(file.sizeInBytes) : "",
+				downloaded: Boolean(done[file.fileId]),
+				aria2Enabled
+			})));
+			const doneCount = files.filter((file) => done[file.fileId]).length;
+			panel.setSummary(`${files.length} 个文件${doneCount ? `（已下载 ${doneCount} 个）` : ""}`);
+		}
+		async function reload() {
+			panel.setStatus("正在读取文件列表…");
+			try {
+				const detail = await fetchDetailFiles(transport, context.domain, context.modId);
+				currentFiles = detail.files;
+				gameId = detail.gameId;
+				folderPrefix = archiveFolderPath(detail.gameName, detail.modName || `Mod ${context.modId}`);
+				renderRows(currentFiles);
+				panel.setStatus("");
+			} catch (error) {
+				panel.setSummary("读取失败");
+				panel.setStatus(describeError(error), "error");
+			}
+		}
+		async function startDownload(file, row) {
+			row?.setAttribute("state", "downloading");
+			row?.setProgress(0, "准备中…");
+			panel.setStatus("正在获取下载地址…");
+			try {
+				if (!cachedDirectory) {
+					panel.setStatus("请选择归档目录（只需授权一次，刷新后需重新选择）");
+					cachedDirectory = await pickDirectory();
+				}
+				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
+					domain: context.domain,
+					modId: context.modId,
+					fileId: file.fileId,
+					gameId
+				});
+				const fileName = sanitizeFileName(file.name, `file-${file.fileId}.bin`);
+				panel.setStatus("正在下载…");
+				const result = await downloadFile(cachedDirectory, {
+					url,
+					directoryPath: folderPrefix,
+					fileName
+				}, { onProgress: (done, total) => {
+					const percent = percentOf(done, total);
+					row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
+					panel.setStatus(`下载中 ${percent}%（${formatBytes(done)}）`);
+				} });
+				markDownloaded(file.fileId);
+				row?.setAttribute("state", "done");
+				renderRows(currentFiles);
+				panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, "ok");
+			} catch (error) {
+				if (error?.name === "AbortError") {
+					row?.setAttribute("state", "idle");
+					panel.setStatus("已取消");
+					return;
+				}
+				row?.setAttribute("state", "error");
+				panel.setStatus(describeError(error), "error");
+			}
+		}
+		panel.addEventListener("download", (event) => {
+			const detail = event.detail;
+			const file = currentFiles.find((entry) => entry.fileId === detail?.fileId);
+			if (!file) return;
+			const row = panel.rowOf(file.fileId);
+			if (detail.channel === "aria2") {
+				panel.setStatus("aria2 通道尚未接好（当前版本请用「一键下载」）", "error");
+				return;
+			}
+			startDownload(file, row);
+		});
+		await reload();
+		return {
+			reload,
+			files: () => currentFiles,
+			panel
+		};
+	}
 	var REVEAL_KEYFRAMES = `nmd-defined-reveal`;
 	var GUARD_CSS = `
   ${tag("dock")}:not(:defined) {
@@ -452,7 +1033,7 @@
 			timer = window.setTimeout(() => writeJson(DOCK_POSITION_KEY, detail), POSITION_SAVE_DELAY_MS);
 		});
 	}
-	function mountDock() {
+	async function mountDock() {
 		if (!isNexusModsPage()) return;
 		if (document.querySelector(tag("dock"))) return;
 		const dock = document.createElement(tag("dock"));
@@ -460,6 +1041,7 @@
 		document.body.append(dock);
 		persistDockPosition();
 		document.documentElement.setAttribute(rootAttr("booted"), "1");
+		await mountDetailPanel(dock);
 	}
 	function boot() {
 		installTokens();

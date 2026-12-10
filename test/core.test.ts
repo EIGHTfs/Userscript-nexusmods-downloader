@@ -66,8 +66,8 @@ describe('文件名里解出显示名与版本', () => {
 });
 
 describe('磁盘文件名清理', () => {
-  it('去掉非法字符并保留扩展名', () => {
-    expect(sanitizeFileName('a/b:c*d?.zip')).toBe('a_b_c_d_.zip');
+  it('非法字符按映射表换成空格，并保住扩展名', () => {
+    expect(sanitizeFileName('a/b:c*d?.zip')).toBe('a b c d .zip');
   });
 
   it('超长时截主干、保住扩展名', () => {
@@ -84,9 +84,9 @@ describe('磁盘文件名清理', () => {
 });
 
 describe('归档目录', () => {
-  it('游戏名 + Mod 名两级', () => {
+  it('游戏名 + Mod 名两级，冒号走映射表变全角', () => {
     expect(archiveFolderPath('Snowbreak: Containment Zone', 'Haru/Purelight')).toBe(
-      'Snowbreak_ Containment Zone/Haru_Purelight',
+      'Snowbreak：Containment Zone/Haru Purelight',
     );
   });
 

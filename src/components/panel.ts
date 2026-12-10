@@ -46,6 +46,17 @@ PANEL_TEMPLATE.innerHTML = `
       color: ${ref('text')};
       font-variant-numeric: tabular-nums;
     }
+    /* 状态行：下载进度、错误提示都写这里，一行就够，不再另开日志区 */
+    .status {
+      font-size: ${ref('font-size-xs')};
+      color: ${ref('text-muted')};
+      text-align: right;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .status[data-tone="error"] { color: ${ref('danger')}; }
+    .status[data-tone="ok"] { color: ${ref('success')}; }
 
     .list {
       flex: 1;
@@ -69,6 +80,7 @@ PANEL_TEMPLATE.innerHTML = `
   </style>
   <div class="head" part="head">
     <span class="summary"></span>
+    <span class="status" part="status"></span>
   </div>
   <div class="list" part="list"></div>
   <p class="empty" hidden>这个 mod 没有可下载的文件</p>
@@ -81,6 +93,7 @@ export class PanelElement extends HTMLElement {
   #list: HTMLElement | null = null;
   #empty: HTMLElement | null = null;
   #summary: HTMLElement | null = null;
+  #status: HTMLElement | null = null;
   #rows = new Map<string, FileRowElement>();
 
   /** 行事件统一在面板这一层接住：行自己不知道 fileId，面板知道 */
@@ -104,6 +117,7 @@ export class PanelElement extends HTMLElement {
     this.#list = root.querySelector('.list');
     this.#empty = root.querySelector('.empty');
     this.#summary = root.querySelector('.summary');
+    this.#status = root.querySelector('.status');
   }
 
   connectedCallback(): void {
@@ -117,6 +131,15 @@ export class PanelElement extends HTMLElement {
   /** 汇总行文案由外层给：这里不知道「浏览器几个、aria2 几个」这类业务口径 */
   setSummary(text: string): void {
     if (this.#summary) this.#summary.textContent = text;
+  }
+
+  /** 状态行同样由外层给：进度、错误、成功提示都写这里，传空串即清空 */
+  setStatus(text: string, tone: 'info' | 'ok' | 'error' = 'info'): void {
+    if (!this.#status) return;
+    this.#status.textContent = text;
+    // 用 data 属性控制颜色，避免外层去拼样式字符串
+    if (tone === 'info') this.#status.removeAttribute('data-tone');
+    else this.#status.setAttribute('data-tone', tone);
   }
 
   /** 按 fileId 增删行，已存在的行原地保留（进度与焦点不受影响） */

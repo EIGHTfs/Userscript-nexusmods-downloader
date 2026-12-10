@@ -129,8 +129,17 @@ export async function fetchModFiles(
   return normalizeModFiles(data?.modFiles);
 }
 
+/** 只要 mod 名字：归档目录要用它，其余字段下载场景用不上，少取少传 */
+export const MOD_NAME_QUERY = `query ModName($modId: ID!, $gameId: ID!) {
+  mod(modId: $modId, gameId: $gameId) {
+    name
+  }
+}`;
+
 export interface DetailFiles {
   gameId: string;
+  gameName: string;
+  modName: string;
   files: ModFileEntry[];
 }
 
@@ -139,6 +148,9 @@ export interface DetailFiles {
  *
  * 旧实现曾在这里走了弯路：把「当前页面上下文」当成已经有 gameId，
  * 结果接口拿不到参数、下载地址为空。gameId 必须从接口取，不要假设页面上有。
+ *
+ * 游戏名与 mod 名一起取回来：归档目录是「游戏名/Mod名」，
+ * 靠 URL 里的域名拼目录会得到 snowbreakcontainmentzone 这种机器名。
  */
 export async function fetchDetailFiles(
   transport: GqlTransport,
@@ -149,11 +161,18 @@ export async function fetchDetailFiles(
   if (!modId) throw new Error('缺少 mod 标识');
 
   const gameData = (await transport(GAME_BY_DOMAIN_QUERY, { domain }, 'GameByDomain')) as {
-    game?: { id?: unknown } | null;
+    game?: { id?: unknown; name?: unknown } | null;
   } | null;
   const gameId = String(gameData?.game?.id ?? '');
   if (!gameId) throw new Error(`未找到游戏：${domain}`);
+  const gameName = String(gameData?.game?.name ?? '').trim();
 
-  const files = await fetchModFiles(transport, modId, gameId);
-  return { gameId, files };
+  // 两者都只依赖 gameId，并行取；任一失败都不该挡住文件列表
+  const [modData, files] = await Promise.all([
+    transport(MOD_NAME_QUERY, { modId: String(modId), gameId }, 'ModName').catch(() => null),
+    fetchModFiles(transport, modId, gameId),
+  ]);
+
+  const modName = String((modData as { mod?: { name?: unknown } } | null)?.mod?.name ?? '').trim();
+  return { gameId, gameName, modName, files };
 }

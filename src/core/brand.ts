@@ -34,6 +34,14 @@ export function eventName(name: string): string {
   return `${PREFIX}-${name}`;
 }
 
+/**
+ * 给浏览器 API 用的标识（目录选择器的 id、自定义 data 属性等）。
+ * 与 tag() 同源但语义不同：这些不是元素标签名，读代码时不至于误解。
+ */
+export function scopedId(name: string): string {
+  return `${PREFIX}-${name}`;
+}
+
 /** 挂在 html 上的属性名，用来给外部/测试判断「脚本起来了」 */
 export function rootAttr(name: string): string {
   return `data-${PREFIX}-${name}`;

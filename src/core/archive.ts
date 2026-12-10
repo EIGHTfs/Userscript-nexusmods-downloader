@@ -1,19 +1,24 @@
+import { applyCharMap } from './filename-map';
+
 /**
  * 归档目录：按「游戏名 / Mod 名」两级建目录。
  *
  * 与文件名的区别：目录名**不能有**路径分隔符和点结尾（会多建一层 / Windows 建不出来），
- * 也不保扩展名；长度上限比文件名短，因为要留出下面还有文件名和一串子目录的余量。
+ * 也不保扩展名；长度上限比文件名短，因为要留出下面还有文件名和一串子目录的余地。
+ *
+ * 字符处理与文件名共用同一张映射表：游戏名里的 `Snowbreak: Containment Zone`
+ * 会变成 `Snowbreak：Containment Zone`，比 `Snowbreak_ Containment Zone` 好看得多。
  */
 
-/** 目录名里一个都不许留的字符（`/` 也要，否则会多建一层目录） */
-const FOLDER_FORBIDDEN = /[\x00-\x1F\\/:*?"<>|]/g;
+/** 映射表没覆盖到的非法字符：目录名里连 `/` 都不许留，否则会多建一层 */
+const RESIDUAL_FORBIDDEN = /[\x00-\x1F\\/:*?"<>|]/g;
 
 /** 目录名长度上限：各系统整条路径都有限制，单段留 80 给文件名与子目录余地 */
 const FOLDER_MAX_LENGTH = 80;
 
 export function sanitizeFolderName(raw: string | null | undefined, fallback = ''): string {
-  let name = String(raw ?? '')
-    .replace(FOLDER_FORBIDDEN, '_')
+  let name = applyCharMap(String(raw ?? ''))
+    .replace(RESIDUAL_FORBIDDEN, '_')
     .replace(/\s+/g, ' ')
     .replace(/^[.\s]+|[.\s]+$/g, '');
   if (name.length > FOLDER_MAX_LENGTH) {
