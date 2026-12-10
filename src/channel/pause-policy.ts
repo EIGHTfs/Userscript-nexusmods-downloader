@@ -1,17 +1,13 @@
 /**
  * 切到后台时的下载策略。
  *
- * 为什么要有策略而不是简单粗暴地中止：来回切标签页是很常见的动作，
- * 每次切走就断连、切回来再重连，反而比让它在后台慢慢跑更慢。
- * 所以默认是「暂停但不放弃」——停在那一段上，回前台从原地继续；
- * 真要彻底中止得显式打开开关。
- *
- * 两个开关都写成代码常量而不是设置项：这类参数一改就会显著影响耗电与流量，
- * 不适合让用户在不知道后果的情况下随手拨。
+ * 默认**不干预**：桌面浏览器切标签页时页面并不冻结，下载照常继续；
+ * 主动暂停反而会让用户回来发现「离开两分钟一点没动」。
+ * 移动端被浏览器冻结时会抛 AbortError，那种情况由上层当「暂停」处理、回前台续传即可。
  */
 
-/** 切后台时是否暂停下载（暂停但不放弃，回前台继续） */
-export const PAUSE_WHEN_HIDDEN = true;
+/** 切后台时是否暂停下载。默认关——不要凭直觉设成 true */
+export const PAUSE_WHEN_HIDDEN = false;
 
 /** 切后台时是否彻底中止下载（默认关；开了会丢掉当前段的进度） */
 export const ABORT_WHEN_HIDDEN = false;
@@ -25,13 +21,16 @@ export function isDocumentHidden(): boolean {
 /**
  * 若页面在后台，就等到它回到前台再继续。
  *
- * 中止信号会一并打断等待：用户取消时不该卡在一个永远等不到的可见事件上。
+ * @param enabled 是否启用暂停；默认跟随 PAUSE_WHEN_HIDDEN（当前为关），
+ *   留出参数是为了让两种行为都能被测试，而不是把常量写死在逻辑里。
+ * @param hidden 可见性来源，测试可注入
  */
 export async function waitWhileHidden(
   signal?: AbortSignal,
   hidden: () => boolean = isDocumentHidden,
+  enabled: boolean = PAUSE_WHEN_HIDDEN,
 ): Promise<void> {
-  if (!PAUSE_WHEN_HIDDEN) return;
+  if (!enabled) return;
 
   while (hidden()) {
     signal?.throwIfAborted();

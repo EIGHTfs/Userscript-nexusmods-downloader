@@ -446,6 +446,11 @@
 			return "";
 		}
 	}
+	function extensionOf(value) {
+		const leaf = String(value ?? "").split(/[?#]/)[0].split("/").pop() ?? "";
+		const matched = /\.([A-Za-z0-9]{1,8})$/.exec(leaf);
+		return matched ? `.${matched[1].toLowerCase()}` : "";
+	}
 	async function ping(post, config) {
 		const result = await callRpc(post, config, "aria2.getVersion");
 		return String(result?.version ?? "unknown");
@@ -920,7 +925,7 @@
 	}
 	var DEFAULT_SEGMENT_BYTES = 4194304;
 	var MIN_SEGMENT_BYTES = 1048576;
-	var STALL_TIMEOUT_MS = 3e4;
+	var STALL_CHECK_MS = 3e3;
 	var SEGMENT_TIME_MS = 18e4;
 	function shouldFlushSegment(sinceCloseBytes, lastCloseAt, now, segmentBytes = DEFAULT_SEGMENT_BYTES) {
 		const since = Math.max(0, sinceCloseBytes);
@@ -949,21 +954,12 @@
 		if (totalBytes <= preferredSize * 2) return Math.max(MIN_SEGMENT_BYTES, Math.trunc(totalBytes));
 		return preferredSize;
 	}
-	function resolveStall(previousProgress, bytesInMemory, bytesOnDisk, lastAdvanceAt, now, stallMs = STALL_TIMEOUT_MS) {
-		const progress = Math.max(0, Math.trunc(bytesInMemory || 0), Math.trunc(bytesOnDisk || 0));
-		const advanced = progress > previousProgress;
-		const lastAdvance = advanced ? now : lastAdvanceAt;
-		return {
-			stalled: !advanced && now - lastAdvance >= stallMs,
-			lastAdvanceAt: lastAdvance,
-			progress
-		};
-	}
 	function isDocumentHidden() {
 		if (typeof document === "undefined") return false;
 		return document.visibilityState === "hidden";
 	}
-	async function waitWhileHidden(signal, hidden = isDocumentHidden) {
+	async function waitWhileHidden(signal, hidden = isDocumentHidden, enabled = false) {
+		if (!enabled) return;
 		while (hidden()) {
 			signal?.throwIfAborted();
 			await new Promise((resolve) => {
@@ -997,7 +993,7 @@
 		if (offset > 0) await writable.seek(offset);
 		return writable;
 	}
-	async function writeSegment(fileHandle, startOffset, body, hooks, alreadyWritten, totalBytes) {
+	async function writeSegment(fileHandle, startOffset, body, hooks, alreadyWritten, totalBytes, onStall) {
 		if (!body) return 0;
 		const targetSegmentBytes = effectiveSegmentBytes(totalBytes || 0);
 		let writable = await openWritable(fileHandle, startOffset);
@@ -1006,7 +1002,22 @@
 		let sinceClose = 0;
 		let lastCloseAt = Date.now();
 		let lastAdvanceAt = Date.now();
-		let previousProgress = alreadyWritten;
+		const stallMs = hooks.stallMs ?? 3e4;
+		let stalled = false;
+		const watchdog = setInterval(() => {
+			if (stalled || Date.now() - lastAdvanceAt < stallMs) return;
+			fileHandle.getFile().then((file) => {
+				if ((Number(file.size) || 0) > alreadyWritten + segmentBytes) {
+					lastAdvanceAt = Date.now();
+					return;
+				}
+				stalled = true;
+				onStall();
+			}).catch(() => {
+				stalled = true;
+				onStall();
+			});
+		}, STALL_CHECK_MS);
 		try {
 			for (;;) {
 				hooks.signal?.throwIfAborted();
@@ -1021,36 +1032,36 @@
 				await writable.write(value);
 				segmentBytes += value.byteLength;
 				sinceClose += value.byteLength;
+				lastAdvanceAt = Date.now();
 				if (shouldFlushSegment(sinceClose, lastCloseAt, Date.now(), targetSegmentBytes)) {
 					await writable.close();
 					writable = null;
 					hooks.onSegmentDone?.(alreadyWritten + segmentBytes);
 				}
-				const inMemory = alreadyWritten + segmentBytes;
-				let stall = resolveStall(previousProgress, inMemory, 0, lastAdvanceAt, Date.now(), hooks.stallMs ?? 3e4);
-				if (stall.stalled) {
-					const onDisk = (await fileHandle.getFile()).size;
-					stall = resolveStall(previousProgress, inMemory, onDisk, lastAdvanceAt, Date.now(), hooks.stallMs ?? 3e4);
-				}
-				previousProgress = stall.progress;
-				lastAdvanceAt = stall.lastAdvanceAt;
-				if (stall.stalled) throw new Error("下载中断：长时间没有数据（已落盘的部分会保留）");
-				hooks.onProgress?.(inMemory, totalBytes);
+				hooks.onProgress?.(alreadyWritten + segmentBytes, totalBytes);
 			}
 		} finally {
-			if (writable) await writable.close();
+			clearInterval(watchdog);
+			if (writable) try {
+				await writable.close();
+			} catch {}
 			reader.releaseLock();
 		}
+		if (stalled) throw new Error("下载中断：长时间没有数据（已落盘的部分会保留）");
 		return segmentBytes;
 	}
 	async function downloadToFolder(root, plan, hooks = {}) {
 		const directory = await ensureDirectory(root, plan.directoryPath);
 		const fileHandle = await directory.getFileHandle(plan.fileName, { create: true });
 		const totalFromResponse = (response) => {
-			const range = /bytes\s+\d+-\d+\/(\d+)/i.exec(response.headers.get("content-range") ?? "");
-			if (range) return Number.parseInt(range[1], 10) || 0;
-			const length = Number.parseInt(response.headers.get("content-length") ?? "", 10);
-			return Number.isFinite(length) ? length : 0;
+			const contentRange = response.headers.get("content-range") ?? "";
+			const rangeTotal = /bytes\s+\d+-\d+\/(\d+)/i.exec(contentRange);
+			if (rangeTotal) return Number.parseInt(rangeTotal[1], 10) || 0;
+			if (response.status === 200) {
+				const length = Number.parseInt(response.headers.get("content-length") ?? "", 10);
+				return Number.isFinite(length) ? length : 0;
+			}
+			return 0;
 		};
 		const finalize = async (writtenBytes, total, segmentCount) => {
 			if (writtenBytes <= 0) {
@@ -1068,10 +1079,12 @@
 		};
 		const planTotal = plan.totalBytes && plan.totalBytes > 0 ? plan.totalBytes : 0;
 		if (!planTotal) {
-			const response = await fetchSegment(plan.url, null, hooks.signal);
+			const controller = new AbortController();
+			const signal = hooks.signal ? AbortSignal.any([hooks.signal, controller.signal]) : controller.signal;
+			const response = await fetchSegment(plan.url, null, signal);
 			if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
 			const total = totalFromResponse(response);
-			return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total), total, 1);
+			return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort()), total, 1);
 		}
 		const segmentBytes = effectiveSegmentBytes(planTotal);
 		const existingFile = await fileHandle.getFile().catch(() => null);
@@ -1079,22 +1092,33 @@
 		let totalBytes = planTotal;
 		hooks.onProgress?.(written, totalBytes);
 		let segments = 0;
+		let expectedEtag = "";
 		for (;;) {
 			hooks.signal?.throwIfAborted();
 			await waitWhileHidden(hooks.signal);
 			const range = nextRange(written, totalBytes, segmentBytes);
 			if (!range) break;
-			const response = await fetchSegment(plan.url, range, hooks.signal);
+			const controller = new AbortController();
+			const signal = hooks.signal ? AbortSignal.any([hooks.signal, controller.signal]) : controller.signal;
+			const response = await fetchSegment(plan.url, range, signal);
 			if (response.status !== 206) {
 				if (response.status === 200) {
 					const total = totalFromResponse(response);
-					return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total), total, 1);
+					return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort()), total, 1);
 				}
 				throw new Error(`下载失败：HTTP ${response.status}`);
 			}
+			const contentRange = response.headers.get("content-range") ?? "";
+			const serverStart = /bytes\s+(\d+)-\d+\//i.exec(contentRange);
+			if (serverStart && Number(serverStart[1]) !== range.start) throw new Error(`服务器返回的起点（${serverStart[1]}）与请求（${range.start}）不一致，已中止`);
+			const etag = response.headers.get("etag") ?? "";
+			if (etag) {
+				if (!expectedEtag) expectedEtag = etag;
+				else if (etag !== expectedEtag) throw new Error("远端文件已更新（ETag 变化），请重新开始下载");
+			}
 			const serverTotal = totalFromResponse(response);
 			if (serverTotal > 0 && serverTotal !== totalBytes) totalBytes = serverTotal;
-			const got = await writeSegment(fileHandle, range.start, response.body, hooks, written, totalBytes);
+			const got = await writeSegment(fileHandle, range.start, response.body, hooks, written, totalBytes, () => controller.abort());
 			if (got === 0) break;
 			written += got;
 			segments += 1;
@@ -1639,6 +1663,39 @@
     .status[data-tone="error"] { color: ${ref("danger")}; }
     .status[data-tone="ok"] { color: ${ref("success")}; }
 
+    /* 总进度：多个文件同时下载时看整体，行内进度各自报自己的 */
+    .total {
+      display: grid;
+      gap: 4px;
+      padding: 8px ${ref("pad")};
+      border-bottom: 1px solid ${ref("border")};
+      background: ${ref("bg-row")};
+    }
+    .total[hidden] { display: none; }
+    .total-bar {
+      height: 6px;
+      border-radius: 999px;
+      background: ${ref("bg-raised")};
+      overflow: hidden;
+    }
+    .total-bar > i {
+      display: block;
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      /* 渐变条：进度越长越亮，比单色更容易一眼看出在推进 */
+      background: linear-gradient(90deg, ${ref("accent")}, ${ref("accent-hover")});
+      transition: width 0.3s ease;
+    }
+    .total-text {
+      display: flex;
+      gap: ${ref("gap")};
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+      font-variant-numeric: tabular-nums;
+    }
+    .total-text .speed { color: ${ref("accent-hover")}; }
+
     .list {
       flex: 1;
       min-height: 0;
@@ -1699,6 +1756,14 @@
   </div>
 
   <div class="status" part="status"></div>
+  <div class="total" part="total" hidden>
+    <div class="total-bar"><i></i></div>
+    <div class="total-text">
+      <span class="loaded"></span>
+      <span class="speed"></span>
+      <span class="source"></span>
+    </div>
+  </div>
   <div class="list" part="list"></div>
   <p class="empty" hidden>这个 mod 没有可下载的文件</p>
 `;
@@ -2140,6 +2205,11 @@
 		const text = (node.textContent ?? "").trim();
 		return title || text;
 	}
+	function buildFileName(file, resolvedUrl) {
+		const fromUrl = fileNameFromUrl(resolvedUrl);
+		if (/\.[A-Za-z0-9]{1,8}$/.test(fromUrl)) return sanitizeFileName(fromUrl, `file-${file.fileId}.zip`);
+		return `${sanitizeFileName(file.name, `file-${file.fileId}`)}${extensionOf(fromUrl) || extensionOf(file.uri) || ".zip"}`;
+	}
 	function describeError(error) {
 		if (error instanceof DownloadUrlError) return error.message;
 		const code = error?.code;
@@ -2253,20 +2323,32 @@
 			syncAuthState();
 		}
 		async function ensureRoot() {
-			if (activeDirectory) return activeDirectory;
+			if (activeDirectory) return {
+				handle: activeDirectory,
+				reason: "ok"
+			};
 			const handle = rememberedHandle ?? await loadRootHandle();
-			if (!handle) return null;
+			if (!handle) return {
+				handle: null,
+				reason: "never"
+			};
 			if (await hasRootPermission(handle) || await requestRootPermission(handle)) {
 				activeDirectory = handle;
 				rememberedHandle = handle;
 				rootExpired = false;
 				syncAuthState();
-				return handle;
+				return {
+					handle,
+					reason: "ok"
+				};
 			}
 			rememberedHandle = handle;
 			rootExpired = true;
 			syncAuthState();
-			return null;
+			return {
+				handle: null,
+				reason: "denied"
+			};
 		}
 		async function pickRoot() {
 			try {
@@ -2287,12 +2369,16 @@
 			}
 		}
 		async function resolveChannel() {
-			if (archiveChannel === "fsa") {
-				const existing = await ensureRoot();
-				if (existing) return {
-					channel: "fsa",
-					directory: existing
-				};
+			if (archiveChannel !== "fsa") return {
+				channel: archiveChannel,
+				directory: null
+			};
+			const root = await ensureRoot();
+			if (root.handle) return {
+				channel: "fsa",
+				directory: root.handle
+			};
+			if (root.reason === "never") {
 				const picked = await pickRoot();
 				if (picked) return {
 					channel: "fsa",
@@ -2303,8 +2389,9 @@
 					directory: null
 				};
 			}
+			panel.setStatus("归档目录权限已失效，请点工具条的「选目录」重新授权", "error");
 			return {
-				channel: archiveChannel,
+				channel: "none",
 				directory: null
 			};
 		}
@@ -2320,7 +2407,7 @@
 					fileId: file.fileId,
 					gameId
 				});
-				const fileName = sanitizeFileName(file.name, `file-${file.fileId}.bin`);
+				const fileName = buildFileName(file, url);
 				if (target.channel === "fsa" && target.directory) {
 					panel.setStatus("正在下载…");
 					const result = await downloadFile(target.directory, {
@@ -2372,11 +2459,12 @@
 				panel.setStatus("这个 mod 没找到可下载的图片", "error");
 				return;
 			}
-			const directory = await ensureRoot();
-			if (!directory) {
-				panel.setStatus("需要先选一次归档目录才能批量存图", "error");
+			const root = await ensureRoot();
+			if (!root.handle) {
+				panel.setStatus(root.reason === "never" ? "批量存图前需要先选一次归档目录（点工具条的「选目录」）" : "归档目录权限已失效，请点「选目录」重新授权", "error");
 				return;
 			}
+			const directory = root.handle;
 			const imagesFolder = `${folderPrefix}/images`;
 			let saved = 0;
 			for (let index = 0; index < urls.length; index += 1) {

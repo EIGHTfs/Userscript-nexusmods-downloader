@@ -71,3 +71,15 @@ export function parseNexusFileNameVersion(
 export function normalizeFileName(raw: string): string {
   return String(raw ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
+
+/**
+ * 取扩展名（含点）；拿不到返回空串。
+ *
+ * 用于补全那些「站点标题不带扩展名」的文件名：落盘时没有扩展名，
+ * 双击解压/打开都不认，属于必须补的一环。
+ */
+export function extensionOf(value: string): string {
+  const leaf = String(value ?? '').split(/[?#]/)[0].split('/').pop() ?? '';
+  const matched = /\.([A-Za-z0-9]{1,8})$/.exec(leaf);
+  return matched ? `.${matched[1].toLowerCase()}` : '';
+}

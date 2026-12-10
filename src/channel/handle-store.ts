@@ -6,7 +6,7 @@ import { realWindow } from '../core/safe-window';
  * FSA 的 handle 是**结构化克隆**对象：能存进 IndexedDB，不能 JSON 进 GM 存储
  * （JSON 化会丢方法，读回来是个普通对象，一调就炸）。
  *
- * 两个必须注意的点（旧实现踩过，注释里写明）：
+ * 两个必须注意的点：
  *   1. **必须用页面真实 indexedDB**：沙箱环境若把 indexedDB 隔离，
  *      handle 会存进另一个库，刷新后在沙箱里读不到，表现为「明明授权过却每次都要求重选」。
  *   2. **查询权限与申请权限是两件事**：`queryPermission` 可以随时调（不弹窗），

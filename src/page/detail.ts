@@ -3,6 +3,7 @@ import { tag, scopedId } from '../core/brand';
 import { loadDownloaded, markDownloaded } from '../core/downloaded';
 import { EVENTS } from '../core/events';
 import { sanitizeFileName } from '../core/filename';
+import { extensionOf, fileNameFromUrl } from '../core/url';
 import { formatBytes, percentOf } from '../core/format';
 import { imageBatchLimit, loadSettings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
@@ -48,6 +49,24 @@ export interface DetailController {
   reload: () => Promise<void>;
   files: () => ModFileEntry[];
   panel: PanelElement;
+}
+
+/**
+ * 落盘文件名。
+ *
+ * 优先用 CDN 直链末段——那里是站点自己生成的真名（形如
+ * `标题-<modId>-<fileId>-<版本>-<时间戳>.zip`），带正确扩展名。
+ * 接口返回的 `file.name` 只是显示标题，常不带扩展名，直接当文件名会落出一个
+ * 双击打不开的无后缀文件（实测踩过）。
+ */
+export function buildFileName(file: ModFileEntry, resolvedUrl: string): string {
+  const fromUrl = fileNameFromUrl(resolvedUrl);
+  if (/\.[A-Za-z0-9]{1,8}$/.test(fromUrl)) return sanitizeFileName(fromUrl, `file-${file.fileId}.zip`);
+
+  // 直链末段也没有扩展名（少见）：用标题接上从直链借来的扩展名
+  const base = sanitizeFileName(file.name, `file-${file.fileId}`);
+  const extension = extensionOf(fromUrl) || extensionOf(file.uri) || '.zip';
+  return `${base}${extension}`;
 }
 
 /** 错误码 → 用户能照着做的提示 */
@@ -218,26 +237,32 @@ export async function mountDetailPanel(
   /**
    * 下载链路用：确保有可用目录，**绝不弹目录选择器**。
    *
-   * 目录只在工具条「选目录」里选；这里最多弹一次轻量的权限确认（浏览器重启后常见）。
-   * 返回 null 表示这一档不可用，调用方应降级到别的通道，而不是中止整次下载。
+   * reason 的区分很重要：
+   *   never  —— 从来没选过：首次可以从下载链路里弹一次选择器
+   *   denied —— 选过但权限拿不回来：**不允许再弹**，只提示去工具条重选
+   *              （否则每次刷新/每次点下载都弹一次系统目录框，非常烦）
+   *   ok     —— 可用
    */
-  async function ensureRoot(): Promise<FileSystemDirectoryHandle | null> {
-    if (activeDirectory) return activeDirectory;
+  async function ensureRoot(): Promise<{
+    handle: FileSystemDirectoryHandle | null;
+    reason: 'ok' | 'never' | 'denied';
+  }> {
+    if (activeDirectory) return { handle: activeDirectory, reason: 'ok' };
 
     const handle = rememberedHandle ?? (await loadRootHandle());
-    if (!handle) return null;
+    if (!handle) return { handle: null, reason: 'never' };
 
     if ((await hasRootPermission(handle)) || (await requestRootPermission(handle))) {
       activeDirectory = handle;
       rememberedHandle = handle;
       rootExpired = false;
       syncAuthState();
-      return handle;
+      return { handle, reason: 'ok' };
     }
     rememberedHandle = handle;
     rootExpired = true;
     syncAuthState();
-    return null;
+    return { handle: null, reason: 'denied' };
   }
 
   /** 只有工具条「选目录」会走这里：弹一次目录选择器并落库 */
@@ -263,23 +288,26 @@ export async function mountDetailPanel(
   }
 
   /**
-   * 按当前可用能力决定这次用哪条通道。
+   * 决定这次用哪条通道。
    *
-   * 有目录能力但还没授权时，**在用户这次点击的手势里直接弹一次选择器**，
-   * 而不是静默降级到浏览器下载——用户点「一键下载」的意图就是归档，
-   * 悄悄换个落点比让他多点一次更糟。取消选择就中止本次下载（不算失败）。
+   * 弹目录选择器的条件只有一个：**从来没选过目录**。
+   * 选过之后即使权限失效也不再弹系统目录框（每次刷新都弹一次太烦），
+   * 改为提示用户去工具条点「选目录」。
    */
   async function resolveChannel(): Promise<{ channel: 'fsa' | 'gm' | 'none'; directory: FileSystemDirectoryHandle | null }> {
-    if (archiveChannel === 'fsa') {
-      const existing = await ensureRoot();
-      if (existing) return { channel: 'fsa', directory: existing };
+    if (archiveChannel !== 'fsa') return { channel: archiveChannel, directory: null };
 
+    const root = await ensureRoot();
+    if (root.handle) return { channel: 'fsa', directory: root.handle };
+
+    if (root.reason === 'never') {
       const picked = await pickRoot();
       if (picked) return { channel: 'fsa', directory: picked };
-      // 用户取消了目录选择：中止本次下载，不要把文件偷偷丢到浏览器下载目录
       return { channel: 'none', directory: null };
     }
-    return { channel: archiveChannel, directory: null };
+
+    panel.setStatus('归档目录权限已失效，请点工具条的「选目录」重新授权', 'error');
+    return { channel: 'none', directory: null };
   }
 
   async function startDownload(file: ModFileEntry, row: FileRowElement | undefined): Promise<void> {
@@ -293,7 +321,7 @@ export async function mountDetailPanel(
         { fetchImpl: deps.fetchImpl },
         { domain: context.domain, modId: context.modId, fileId: file.fileId, gameId },
       );
-      const fileName = sanitizeFileName(file.name, `file-${file.fileId}.bin`);
+      const fileName = buildFileName(file, url);
 
       if (target.channel === 'fsa' && target.directory) {
         panel.setStatus('正在下载…');
@@ -359,11 +387,17 @@ export async function mountDetailPanel(
       panel.setStatus('这个 mod 没找到可下载的图片', 'error');
       return;
     }
-    const directory = await ensureRoot();
-    if (!directory) {
-      panel.setStatus('需要先选一次归档目录才能批量存图', 'error');
+    const root = await ensureRoot();
+    if (!root.handle) {
+      panel.setStatus(
+        root.reason === 'never'
+          ? '批量存图前需要先选一次归档目录（点工具条的「选目录」）'
+          : '归档目录权限已失效，请点「选目录」重新授权',
+        'error',
+      );
       return;
     }
+    const directory = root.handle;
 
     const imagesFolder = `${folderPrefix}/images`;
     let saved = 0;

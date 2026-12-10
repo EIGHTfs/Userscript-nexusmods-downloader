@@ -163,8 +163,8 @@ export interface DetailFiles {
 /**
  * 详情页取文件列表：URL 里只有域名，接口却要 gameId，所以先换一次游戏 id。
  *
- * 旧实现曾在这里走了弯路：把「当前页面上下文」当成已经有 gameId，
- * 结果接口拿不到参数、下载地址为空。gameId 必须从接口取，不要假设页面上有。
+ * gameId 必须从接口取：URL 里只有域名，若假定页面上已有 gameId，
+ * 请求会带着空参数发出去，表现为「接口没有返回文件列表」。
  *
  * 游戏名与 mod 名一起取回来：归档目录是「游戏名/Mod名」，
  * 靠 URL 里的域名拼目录会得到 snowbreakcontainmentzone 这种机器名。

@@ -137,7 +137,7 @@ function mountDock(): void {
   const dock = document.createElement(tag('dock')) as DockElement;
   restoreDockPosition(dock);
   // 必须挂 <html> 而不是 <body>：N 网是 Next.js 应用，React 回退重渲染会把 body
-  // 下的内容整棵换掉（旧实现实测浮动坞 48ms 内就消失）；html 的直接子节点不在 React 管辖范围。
+  // 下的内容整棵换掉（实测浮动栏 48ms 内就会消失）；html 的直接子节点不在 React 管辖范围。
   document.documentElement.append(dock);
   persistDockPosition();
   const openSettings = bindSettingsPanel(dock);

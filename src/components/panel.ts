@@ -6,9 +6,8 @@ import './file-row';
 /**
  * 下载面板：头部（汇总 + 当前账号 + 设置）+ 工具条 + 文件列表。
  *
- * 为什么头部要有账号与工具条：旧版把「刷新文件列表 / 按 mod 建文件夹 / 下载图片 /
- * 图片→aria2 / 重新授权」摊成两行文字按钮，既挤掉了文件列表的空间，也让人分不清
- * 哪个是「一次性动作」、哪个是「状态」。现在拆成两类：
+ * 为什么头部要有账号与工具条：把「刷新 / 建文件夹 / 下载图片 / 重新授权」摊成两行文字按钮，
+ * 既挤掉了文件列表的空间，也让人分不清哪个是「一次性动作」、哪个是「状态」。现在拆成两类：
  *   - 顶部：状态（登录账号、目录是否已授权）—— 只显示，不可点
  *   - 工具条：动作（刷新、图片、图片→aria2、选目录）—— 图标 + title
  *
@@ -134,6 +133,39 @@ PANEL_TEMPLATE.innerHTML = `
     .status[data-tone="error"] { color: ${ref('danger')}; }
     .status[data-tone="ok"] { color: ${ref('success')}; }
 
+    /* 总进度：多个文件同时下载时看整体，行内进度各自报自己的 */
+    .total {
+      display: grid;
+      gap: 4px;
+      padding: 8px ${ref('pad')};
+      border-bottom: 1px solid ${ref('border')};
+      background: ${ref('bg-row')};
+    }
+    .total[hidden] { display: none; }
+    .total-bar {
+      height: 6px;
+      border-radius: 999px;
+      background: ${ref('bg-raised')};
+      overflow: hidden;
+    }
+    .total-bar > i {
+      display: block;
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      /* 渐变条：进度越长越亮，比单色更容易一眼看出在推进 */
+      background: linear-gradient(90deg, ${ref('accent')}, ${ref('accent-hover')});
+      transition: width 0.3s ease;
+    }
+    .total-text {
+      display: flex;
+      gap: ${ref('gap')};
+      font-size: ${ref('font-size-xs')};
+      color: ${ref('text-muted')};
+      font-variant-numeric: tabular-nums;
+    }
+    .total-text .speed { color: ${ref('accent-hover')}; }
+
     .list {
       flex: 1;
       min-height: 0;
@@ -194,6 +226,14 @@ PANEL_TEMPLATE.innerHTML = `
   </div>
 
   <div class="status" part="status"></div>
+  <div class="total" part="total" hidden>
+    <div class="total-bar"><i></i></div>
+    <div class="total-text">
+      <span class="loaded"></span>
+      <span class="speed"></span>
+      <span class="source"></span>
+    </div>
+  </div>
   <div class="list" part="list"></div>
   <p class="empty" hidden>这个 mod 没有可下载的文件</p>
 `;

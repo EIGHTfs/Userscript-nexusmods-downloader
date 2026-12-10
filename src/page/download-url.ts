@@ -12,7 +12,7 @@
  * 上层据此给用户不同指引，而不是统一显示「下载失败」。
  *
  * 注意错误用 code 字段判别，不要用 instanceof —— 跨 realm（页面上下文与沙箱）
- * 时 instanceof 会失效，旧实现因此漏判过。
+ * 时 instanceof 会失效，这类错误会被漏判成别的类型。
  */
 
 export type DownloadUrlErrorCode =

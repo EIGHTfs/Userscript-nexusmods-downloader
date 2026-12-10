@@ -1,10 +1,10 @@
-import { effectiveSegmentBytes, nextRange, rangeHeader, resolveStall, shouldFlushSegment, STALL_TIMEOUT_MS } from '../core/segment';
+import { effectiveSegmentBytes, nextRange, rangeHeader, shouldFlushSegment, STALL_CHECK_MS, STALL_TIMEOUT_MS } from '../core/segment';
 import { waitWhileHidden } from './pause-policy';
 
 /**
  * 浏览器通道：用 File System Access 把文件直接写进「游戏名/Mod名」目录。
  *
- * 两条必须遵守的规则（旧实现踩过，重写不重踩）：
+ * 两条必须遵守的规则：
  *
  * 1. **写入句柄只有 close() 才真正落盘**。中途取消或刷新页面，文件可能是 0 字节。
  *    所以按段下载，每段写完立刻 close —— 最长丢失量是一段，而不是整个文件。
@@ -68,7 +68,7 @@ async function fetchSegment(url: string, range: ReturnType<typeof nextRange>, si
   const response = await fetch(url, {
     method: 'GET',
     // 鉴权信息在查询串里，不需要页面 cookie；
-    // 旧实现带 credentials 去请求 CDN，被跨域策略挡下来过
+    // 带凭据去请求 CDN 会被跨域策略挡下（CDN 返回 `*` 时不允许带凭据的请求）
     credentials: 'omit',
     headers: header ? { Range: header } : {},
     signal,
@@ -91,7 +91,12 @@ async function openWritable(
   return writable;
 }
 
-/** 把一段响应体写进文件句柄的指定偏移，按「体积或时间」双阈值落盘 */
+/**
+ * 把一段响应体写进文件句柄的指定偏移，按「体积或时间」双阈值落盘。
+ *
+ * 看门狗（watchdog）在这里而不是调用方：它必须独立于读循环，
+ * 否则 `read()` 挂起时永远判不出来。停滞时调用 onStall 去掐断底层请求。
+ */
 async function writeSegment(
   fileHandle: FileSystemFileHandle,
   startOffset: number,
@@ -99,6 +104,7 @@ async function writeSegment(
   hooks: DownloadHooks,
   alreadyWritten: number,
   totalBytes: number,
+  onStall: () => void,
 ): Promise<number> {
   if (!body) return 0;
 
@@ -112,7 +118,28 @@ async function writeSegment(
   let sinceClose = 0;
   let lastCloseAt = Date.now();
   let lastAdvanceAt = Date.now();
-  let previousProgress = alreadyWritten;
+  const stallMs = hooks.stallMs ?? STALL_TIMEOUT_MS;
+  let stalled = false;
+
+  const watchdog = setInterval(() => {
+    if (stalled || Date.now() - lastAdvanceAt < stallMs) return;
+    // 先核实磁盘再判死：读流按服务器分块返回，块内到达的字节在内存计数里看不到
+    void fileHandle
+      .getFile()
+      .then((file) => {
+        const onDisk = Number(file.size) || 0;
+        if (onDisk > alreadyWritten + segmentBytes) {
+          lastAdvanceAt = Date.now();
+          return;
+        }
+        stalled = true;
+        onStall();
+      })
+      .catch(() => {
+        stalled = true;
+        onStall();
+      });
+  }, STALL_CHECK_MS);
 
   try {
     for (;;) {
@@ -132,6 +159,7 @@ async function writeSegment(
       await writable.write(value as unknown as FileSystemWriteChunkType);
       segmentBytes += value.byteLength;
       sinceClose += value.byteLength;
+      lastAdvanceAt = Date.now();
 
       if (shouldFlushSegment(sinceClose, lastCloseAt, Date.now(), targetSegmentBytes)) {
         // 落盘后立刻把偏移交出去，外层据此更新断点；下一块数据到了再重开句柄
@@ -140,35 +168,23 @@ async function writeSegment(
         hooks.onSegmentDone?.(alreadyWritten + segmentBytes);
       }
 
-      const inMemory = alreadyWritten + segmentBytes;
-      let stall = resolveStall(previousProgress, inMemory, 0, lastAdvanceAt, Date.now(), hooks.stallMs ?? STALL_TIMEOUT_MS);
-      if (stall.stalled) {
-        // 内存看着没动，但磁盘可能还在涨：read() 按服务器分块返回，块内到达的字节感知不到。
-        // 判死之前必须核实一次磁盘，否则会把正常慢速下载误杀（旧实现踩过这个坑）。
-        const onDisk = (await fileHandle.getFile()).size;
-        stall = resolveStall(
-          previousProgress,
-          inMemory,
-          onDisk,
-          lastAdvanceAt,
-          Date.now(),
-          hooks.stallMs ?? STALL_TIMEOUT_MS,
-        );
-      }
-      previousProgress = stall.progress;
-      lastAdvanceAt = stall.lastAdvanceAt;
-      if (stall.stalled) {
-        throw new Error('下载中断：长时间没有数据（已落盘的部分会保留）');
-      }
-      hooks.onProgress?.(inMemory, totalBytes);
+      hooks.onProgress?.(alreadyWritten + segmentBytes, totalBytes);
     }
   } finally {
+    clearInterval(watchdog);
     // 无论成功、取消还是抛错都 close：已写进去的字节必须先落盘，
     // 否则文件停在 0 字节，下次续传也无从下手
-    if (writable) await writable.close();
+    if (writable) {
+      try {
+        await writable.close();
+      } catch {
+        // close 失败（配额/权限）不该掩盖真正的错误原因，交给上层按原错误处理
+      }
+    }
     reader.releaseLock();
   }
 
+  if (stalled) throw new Error('下载中断：长时间没有数据（已落盘的部分会保留）');
   return segmentBytes;
 }
 
@@ -181,12 +197,24 @@ export async function downloadToFolder(
   const directory = await ensureDirectory(root, plan.directoryPath);
   const fileHandle = await directory.getFileHandle(plan.fileName, { create: true });
 
-  /** 响应头里的总长度优先于接口值：接口可能过时（mod 更新后文件大小变了） */
+  /**
+   * 响应里的**可信**总长度。
+   *
+   * 关键区分：206（分段）响应的 `content-length` 是**本段长度**，不是文件总长——
+   * 拿它当总长会把 15.9MB 的文件算成 4MB，于是下完第一段就判「100% 完成」。
+   * 只有 `content-range: bytes 0-4194303/15872000` 末尾那段才是总长；
+   * 整取（200）时 `content-length` 才等于总长。
+   */
   const totalFromResponse = (response: Response): number => {
-    const range = /bytes\s+\d+-\d+\/(\d+)/i.exec(response.headers.get('content-range') ?? '');
-    if (range) return Number.parseInt(range[1], 10) || 0;
-    const length = Number.parseInt(response.headers.get('content-length') ?? '', 10);
-    return Number.isFinite(length) ? length : 0;
+    const contentRange = response.headers.get('content-range') ?? '';
+    const rangeTotal = /bytes\s+\d+-\d+\/(\d+)/i.exec(contentRange);
+    if (rangeTotal) return Number.parseInt(rangeTotal[1], 10) || 0;
+    if (response.status === 200) {
+      const length = Number.parseInt(response.headers.get('content-length') ?? '', 10);
+      return Number.isFinite(length) ? length : 0;
+    }
+    // 206 且没有 content-range：总长未知，宁可不覆盖调用方给的接口值
+    return 0;
   };
 
   /**
@@ -210,15 +238,17 @@ export async function downloadToFolder(
   // 拿不到总大小时不分段：Range 需要终点，未知长度只能一次连续请求
   const planTotal = plan.totalBytes && plan.totalBytes > 0 ? plan.totalBytes : 0;
   if (!planTotal) {
-    const response = await fetchSegment(plan.url, null, hooks.signal);
+    const controller = new AbortController();
+    const signal = hooks.signal ? AbortSignal.any([hooks.signal, controller.signal]) : controller.signal;
+    const response = await fetchSegment(plan.url, null, signal);
     if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
     const total = totalFromResponse(response);
-    const written = await writeSegment(fileHandle, 0, response.body, hooks, 0, total);
+    const written = await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort());
     return finalize(written, total, 1);
   }
 
   const segmentBytes = effectiveSegmentBytes(planTotal);
-  // 续传起点以磁盘实际大小为准（旧实现 resolveResumeState 的做法）：
+  // 续传起点以磁盘实际大小为准：
   // 记录可能落后于磁盘，磁盘大小不会骗人；文件不存在时 getFile() 抛错，按 0 处理
   const existingFile = await fileHandle.getFile().catch(() => null);
   let written = Math.min(existingFile?.size ?? 0, planTotal);
@@ -226,6 +256,8 @@ export async function downloadToFolder(
   // 先报一次起点：续传时从已有进度开始，新下载从 0 开始
   hooks.onProgress?.(written, totalBytes);
   let segments = 0;
+  /** 首次响应的 ETag：中途变化说明文件已被替换，拼下去只会得到一个坏包 */
+  let expectedEtag = '';
 
   for (;;) {
     hooks.signal?.throwIfAborted();
@@ -234,22 +266,48 @@ export async function downloadToFolder(
     const range = nextRange(written, totalBytes, segmentBytes);
     if (!range) break;
 
-    const response = await fetchSegment(plan.url, range, hooks.signal);
+    // 每段一个可掐断的请求：看门狗判定停滞时用它主动断开卡住的连接
+    const controller = new AbortController();
+    const signal = hooks.signal ? AbortSignal.any([hooks.signal, controller.signal]) : controller.signal;
+
+    const response = await fetchSegment(plan.url, range, signal);
     if (response.status !== 206) {
       // 服务器不理 Range：这条 URL 只能整取，退化成一次连续下载
       if (response.status === 200) {
         const total = totalFromResponse(response);
-        const whole = await writeSegment(fileHandle, 0, response.body, hooks, 0, total);
+        const whole = await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort());
         return finalize(whole, total, 1);
       }
       throw new Error(`下载失败：HTTP ${response.status}`);
+    }
+
+    // 起点校验：服务器给的起点与请求不符时必须中止，否则会把字节写到错误位置，
+    // 拼出一个能解压一半、后半个包损坏的文件——宁可重下也不能拼错
+    const contentRange = response.headers.get('content-range') ?? '';
+    const serverStart = /bytes\s+(\d+)-\d+\//i.exec(contentRange);
+    if (serverStart && Number(serverStart[1]) !== range.start) {
+      throw new Error(`服务器返回的起点（${serverStart[1]}）与请求（${range.start}）不一致，已中止`);
+    }
+
+    const etag = response.headers.get('etag') ?? '';
+    if (etag) {
+      if (!expectedEtag) expectedEtag = etag;
+      else if (etag !== expectedEtag) throw new Error('远端文件已更新（ETag 变化），请重新开始下载');
     }
 
     // 服务器给的总长更可信：接口值可能过时，以它为准重算分段
     const serverTotal = totalFromResponse(response);
     if (serverTotal > 0 && serverTotal !== totalBytes) totalBytes = serverTotal;
 
-    const got = await writeSegment(fileHandle, range.start, response.body, hooks, written, totalBytes);
+    const got = await writeSegment(
+      fileHandle,
+      range.start,
+      response.body,
+      hooks,
+      written,
+      totalBytes,
+      () => controller.abort(),
+    );
     if (got === 0) break;
     written += got;
     segments += 1;

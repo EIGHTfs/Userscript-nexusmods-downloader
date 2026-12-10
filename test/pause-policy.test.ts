@@ -8,40 +8,46 @@ import {
 } from '../src/channel/pause-policy';
 
 describe('切后台策略', () => {
-  it('默认是「暂停但不放弃」，不彻底中止', () => {
-    expect(PAUSE_WHEN_HIDDEN).toBe(true);
+  it('默认不干预：不暂停、也不中止', () => {
+    // 桌面浏览器切标签页时页面不冻结，主动暂停会让用户回来发现「一点没动」
+    expect(PAUSE_WHEN_HIDDEN).toBe(false);
     expect(ABORT_WHEN_HIDDEN).toBe(false);
   });
 
-  it('页面在前台时立即返回，不额外等一次事件', async () => {
+  it('关闭暂停时，即使页面在后台也立即返回', async () => {
+    const hidden = vi.fn(() => true);
+    await expect(waitWhileHidden(undefined, hidden, false)).resolves.toBeUndefined();
+    // 关闭时不该去问可见性，连一次都不查更省事
+    expect(hidden).toHaveBeenCalledTimes(0);
+  });
+
+  it('页面在前台时立即返回', async () => {
     const hidden = vi.fn(() => false);
-    await expect(waitWhileHidden(undefined, hidden)).resolves.toBeUndefined();
+    await expect(waitWhileHidden(undefined, hidden, true)).resolves.toBeUndefined();
     expect(hidden).toHaveBeenCalledTimes(1);
   });
 
-  it('在后台时等到回到前台才继续', async () => {
+  it('打开暂停且页面在后台时，等到回到前台才继续', async () => {
     let isHidden = true;
     const hidden = (): boolean => isHidden;
 
-    let waited = false;
-    const pending = waitWhileHidden(undefined, hidden).then(() => {
-      waited = true;
+    let finished = false;
+    const pending = waitWhileHidden(undefined, hidden, true).then(() => {
+      finished = true;
     });
 
-    // 还在后台：不应结束
     await Promise.resolve();
-    expect(waited).toBe(false);
+    expect(finished).toBe(false);
 
-    // 回到前台：发一次可见性事件，等待结束
     isHidden = false;
     document.dispatchEvent(new Event('visibilitychange'));
     await pending;
-    expect(waited).toBe(true);
+    expect(finished).toBe(true);
   });
 
-  it('中止信号能打断等待（不会卡在永远等不到的可见事件上）', async () => {
+  it('打开暂停时，中止信号能打断等待（不会卡在等不到的可见事件上）', async () => {
     const controller = new AbortController();
-    const pending = waitWhileHidden(controller.signal, () => true);
+    const pending = waitWhileHidden(controller.signal, () => true, true);
 
     controller.abort();
     await expect(pending).rejects.toThrow();
