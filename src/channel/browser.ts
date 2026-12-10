@@ -1,4 +1,4 @@
-import { effectiveSegmentBytes, nextRange, rangeHeader, resolveStall, STALL_TIMEOUT_MS } from '../core/segment';
+import { effectiveSegmentBytes, nextRange, rangeHeader, resolveStall, shouldFlushSegment, STALL_TIMEOUT_MS } from '../core/segment';
 import { waitWhileHidden } from './pause-policy';
 
 /**
@@ -25,6 +25,8 @@ export interface DownloadPlan {
 export interface DownloadHooks {
   /** done/total 都以字节为单位；total 可能未知（0） */
   onProgress?: (done: number, total: number) => void;
+  /** 每次落盘后回调累计已写字节数：外层据此更新断点，不必自己推算 */
+  onSegmentDone?: (writtenBytes: number) => void;
   signal?: AbortSignal;
   /** 判定卡死的静默时长，测试里可以缩短 */
   stallMs?: number;
@@ -67,7 +69,22 @@ async function fetchSegment(url: string, range: ReturnType<typeof nextRange>, si
   return response;
 }
 
-/** 把一段响应体写进文件句柄的指定偏移，写完立刻 close 落盘 */
+/**
+ * 打开写入句柄并定位到偏移。
+ *
+ * `keepExistingData` 只在续写时开：从头写时不开它，可以让平台直接截断旧内容，
+ * 省掉一次「先读旧数据再覆盖」的代价。
+ */
+async function openWritable(
+  fileHandle: FileSystemFileHandle,
+  offset: number,
+): Promise<FileSystemWritableFileStream> {
+  const writable = await fileHandle.createWritable({ keepExistingData: offset > 0 });
+  if (offset > 0) await writable.seek(offset);
+  return writable;
+}
+
+/** 把一段响应体写进文件句柄的指定偏移，按「体积或时间」双阈值落盘 */
 async function writeSegment(
   fileHandle: FileSystemFileHandle,
   startOffset: number,
@@ -78,11 +95,15 @@ async function writeSegment(
 ): Promise<number> {
   if (!body) return 0;
 
-  const writable = await fileHandle.createWritable({ keepExistingData: true });
-  await writable.seek(startOffset);
+  // 段内可能多次「落盘再重开」：体积攒满一段要落，慢速下等够时间也要落。
+  // 句柄按需重开：落盘后若后面没有数据了，不该白开一个再关掉。
+  const targetSegmentBytes = effectiveSegmentBytes(totalBytes || 0);
+  let writable: FileSystemWritableFileStream | null = await openWritable(fileHandle, startOffset);
 
   const reader = body.getReader();
   let segmentBytes = 0;
+  let sinceClose = 0;
+  let lastCloseAt = Date.now();
   let lastAdvanceAt = Date.now();
   let previousProgress = alreadyWritten;
 
@@ -93,14 +114,40 @@ async function writeSegment(
       if (done) break;
       if (!value) continue;
 
+      if (!writable) {
+        writable = await openWritable(fileHandle, startOffset + segmentBytes);
+        sinceClose = 0;
+        lastCloseAt = Date.now();
+      }
+
       // 类型层面：TS 认为 Uint8Array 的 buffer 可能是 SharedArrayBuffer，
       // 而写入句柄只接受 ArrayBuffer 支持的视图；运行时这里就是普通 Uint8Array
       await writable.write(value as unknown as FileSystemWriteChunkType);
       segmentBytes += value.byteLength;
+      sinceClose += value.byteLength;
+
+      if (shouldFlushSegment(sinceClose, lastCloseAt, Date.now(), targetSegmentBytes)) {
+        // 落盘后立刻把偏移交出去，外层据此更新断点；下一块数据到了再重开句柄
+        await writable.close();
+        writable = null;
+        hooks.onSegmentDone?.(alreadyWritten + segmentBytes);
+      }
 
       const inMemory = alreadyWritten + segmentBytes;
-      // 磁盘大小作为第二个来源：段内其实还没 close，所以这里通常靠内存计数
-      const stall = resolveStall(previousProgress, inMemory, inMemory, lastAdvanceAt, Date.now(), hooks.stallMs ?? STALL_TIMEOUT_MS);
+      let stall = resolveStall(previousProgress, inMemory, 0, lastAdvanceAt, Date.now(), hooks.stallMs ?? STALL_TIMEOUT_MS);
+      if (stall.stalled) {
+        // 内存看着没动，但磁盘可能还在涨：read() 按服务器分块返回，块内到达的字节感知不到。
+        // 判死之前必须核实一次磁盘，否则会把正常慢速下载误杀（旧实现踩过这个坑）。
+        const onDisk = (await fileHandle.getFile()).size;
+        stall = resolveStall(
+          previousProgress,
+          inMemory,
+          onDisk,
+          lastAdvanceAt,
+          Date.now(),
+          hooks.stallMs ?? STALL_TIMEOUT_MS,
+        );
+      }
       previousProgress = stall.progress;
       lastAdvanceAt = stall.lastAdvanceAt;
       if (stall.stalled) {
@@ -111,7 +158,7 @@ async function writeSegment(
   } finally {
     // 无论成功、取消还是抛错都 close：已写进去的字节必须先落盘，
     // 否则文件停在 0 字节，下次续传也无从下手
-    await writable.close();
+    if (writable) await writable.close();
     reader.releaseLock();
   }
 
@@ -137,7 +184,11 @@ export async function downloadToFolder(
   }
 
   const segmentBytes = effectiveSegmentBytes(totalBytes);
-  let written = 0;
+  // 续传起点以磁盘实际大小为准（旧实现 resolveResumeState 的做法）：
+  // 记录可能落后于磁盘，磁盘大小不会骗人；文件不存在时 getFile() 抛错，按 0 处理
+  const existingFile = await fileHandle.getFile().catch(() => null);
+  let written = Math.min(existingFile?.size ?? 0, totalBytes);
+  if (written > 0) hooks.onProgress?.(written, totalBytes);
   let segments = 0;
 
   hooks.onProgress?.(0, totalBytes);

@@ -385,6 +385,71 @@
 		}
 	};
 	if (!customElements.get(tag("dock"))) customElements.define(tag("dock"), DockElement);
+	var TOKEN_PREFIX = "token:";
+	var nextRequestId = 1;
+	var RPC_TIMEOUT_MS = 15e3;
+	function buildRequestBody(method, params, token) {
+		const finalParams = token ? [`${TOKEN_PREFIX}${token}`, ...params] : params;
+		const requestId = String(nextRequestId);
+		nextRequestId += 1;
+		return JSON.stringify({
+			jsonrpc: "2.0",
+			id: requestId,
+			method,
+			params: finalParams
+		});
+	}
+	function parseRpcResponse(raw) {
+		const text = String(raw ?? "").trim();
+		if (!text) throw new Error("aria2 返回了空响应");
+		let envelope;
+		try {
+			envelope = JSON.parse(text);
+		} catch {
+			throw new Error("aria2 返回的不是 JSON（地址填错？端口上是别的服务？）");
+		}
+		if (envelope.error) {
+			const code = envelope.error.code ?? 0;
+			const message = envelope.error.message ?? "未知错误";
+			throw new Error(`aria2 拒绝请求（${code}）：${message}`);
+		}
+		return envelope.result;
+	}
+	async function callRpc(post, config, method, params = []) {
+		if (!config.url) throw new Error("未配置 aria2 地址");
+		const body = buildRequestBody(method, params, config.token);
+		return parseRpcResponse(await post(config.url, body));
+	}
+	function createGmPost() {
+		return (url, body) => new Promise((resolve, reject) => {
+			GM_xmlhttpRequest({
+				method: "POST",
+				url,
+				data: body,
+				headers: { "Content-Type": "application/json" },
+				timeout: RPC_TIMEOUT_MS,
+				onload: (response) => {
+					if (response.status >= 200 && response.status < 300) resolve(response.responseText);
+					else reject(new Error(`aria2 连接失败：HTTP ${response.status}`));
+				},
+				onerror: () => reject(new Error("连不上 aria2（地址或端口不对？）")),
+				ontimeout: () => reject(new Error("aria2 请求超时"))
+			});
+		});
+	}
+	function fileNameFromUrl(url) {
+		try {
+			const segments = new URL(url).pathname.split("/").filter(Boolean);
+			const last = segments[segments.length - 1] ?? "";
+			return decodeURIComponent(last);
+		} catch {
+			return "";
+		}
+	}
+	async function ping(post, config) {
+		const result = await callRpc(post, config, "aria2.getVersion");
+		return String(result?.version ?? "unknown");
+	}
 	var memory = new Map();
 	function hasGm() {
 		return typeof GM_getValue === "function" && typeof GM_setValue === "function";
@@ -459,8 +524,7 @@
     :host {
       display: flex;
       flex-direction: column;
-      gap: ${ref("gap")};
-      padding: ${ref("pad")};
+      min-height: 0;
       font: ${ref("font-body")};
       color: ${ref("text")};
       background: ${ref("bg-panel")};
@@ -473,74 +537,201 @@
       align-items: center;
       justify-content: space-between;
       gap: ${ref("gap")};
+      padding: 12px ${ref("pad")};
+      border-bottom: 1px solid ${ref("border")};
+      background: linear-gradient(180deg, ${ref("bg-raised")}, ${ref("bg-panel")});
     }
-    .title { font-size: ${ref("font-size-sm")}; color: ${ref("text")}; font-weight: 600; }
+    .title {
+      font-size: ${ref("font-size-sm")};
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+    .close {
+      padding: 3px 10px;
+      border-radius: ${ref("radius-sm")};
+      border: 1px solid ${ref("border-strong")};
+      background: transparent;
+      color: ${ref("text-muted")};
+      font: inherit;
+      font-size: ${ref("font-size-xs")};
+      cursor: pointer;
+    }
+    .close:hover { color: ${ref("text")}; border-color: ${ref("accent")}; }
 
-    label { display: grid; gap: 4px; font-size: ${ref("font-size-sm")}; color: ${ref("text-muted")}; }
+    form {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: ${ref("pad")};
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    form::-webkit-scrollbar { width: 8px; }
+    form::-webkit-scrollbar-thumb { background: ${ref("border-strong")}; border-radius: 999px; }
+
+    /* 分组：贴一条左边线比加边框更轻，也不会和输入框边框打架 */
+    fieldset {
+      margin: 0;
+      padding: 0 0 0 12px;
+      border: none;
+      border-left: 2px solid ${ref("border")};
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    legend {
+      padding: 0 0 0 2px;
+      margin-left: -14px;
+      font-size: ${ref("font-size-xs")};
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: ${ref("accent")};
+    }
+
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+    }
     input {
-      padding: 6px 8px;
-      border-radius: ${ref("radius-sm")};
+      width: 100%;
+      box-sizing: border-box;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: ${ref("radius-md")};
       border: 1px solid ${ref("border-strong")};
-      background: ${ref("bg-raised")};
+      background: ${ref("bg-base")};
       color: ${ref("text")};
       font: inherit;
       font-size: ${ref("font-size-sm")};
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
     }
-    input:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
-    .row { display: grid; grid-template-columns: 1fr 1fr; gap: ${ref("gap")}; }
-    .hint { font-size: ${ref("font-size-xs")}; color: ${ref("text-dim")}; }
+    input:hover { border-color: ${ref("text-dim")}; }
+    input:focus {
+      outline: none;
+      border-color: ${ref("accent")};
+      box-shadow: 0 0 0 2px ${ref("accent-soft")};
+    }
+    input::placeholder { color: ${ref("text-dim")}; }
 
-    .actions { display: flex; gap: ${ref("gap-sm")}; justify-content: flex-end; }
-    button {
-      padding: 5px 12px;
-      border-radius: ${ref("radius-sm")};
+    .hint {
+      margin: 0;
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-dim")};
+      line-height: 1.5;
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: ${ref("pad")};
+    }
+
+    .token-line {
+      display: flex;
+      align-items: flex-end;
+      gap: ${ref("gap")};
+    }
+    .token-line label { flex: 1; min-width: 0; }
+    .test {
+      flex: none;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: ${ref("radius-md")};
       border: 1px solid ${ref("border-strong")};
       background: ${ref("bg-raised")};
       color: ${ref("text")};
       font: inherit;
-      font-size: ${ref("font-size-sm")};
+      font-size: ${ref("font-size-xs")};
       white-space: nowrap;
       cursor: pointer;
     }
-    button:hover { background: ${ref("bg-hover")}; border-color: ${ref("accent")}; }
-    button:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
-    button.primary {
-      color: ${ref("accent-hover")};
-      background: ${ref("accent-soft")};
-      border-color: ${ref("accent")};
+    .test:hover:not(:disabled) { border-color: ${ref("accent")}; }
+    .test:disabled { opacity: 0.5; cursor: progress; }
+
+    .test-result {
+      margin: 0;
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+      min-height: 16px;
     }
-    button.primary:hover { background: ${ref("accent")}; color: ${ref("on-accent")}; }
+    .test-result[data-tone="ok"] { color: ${ref("success")}; }
+    .test-result[data-tone="error"] { color: ${ref("danger")}; }
+
+    .actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: ${ref("gap-sm")};
+      padding: 12px ${ref("pad")};
+      border-top: 1px solid ${ref("border")};
+      background: ${ref("bg-raised")};
+    }
+    .actions button {
+      height: 32px;
+      padding: 0 16px;
+      border-radius: ${ref("radius-md")};
+      border: 1px solid ${ref("border-strong")};
+      background: ${ref("bg-panel")};
+      color: ${ref("text")};
+      font: inherit;
+      font-size: ${ref("font-size-sm")};
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .actions button:hover { border-color: ${ref("accent")}; }
+    .actions .save {
+      background: ${ref("accent")};
+      border-color: ${ref("accent")};
+      color: ${ref("on-accent")};
+      font-weight: 600;
+    }
+    .actions .save:hover { background: ${ref("accent-hover")}; border-color: ${ref("accent-hover")}; }
   </style>
+
   <div class="head">
     <span class="title">设置</span>
-    <button class="close" type="button" title="关闭设置">关闭</button>
+    <button class="close" type="button">关闭</button>
   </div>
 
-  <label>
-    aria2 RPC 地址
-    <input class="aria2-url" type="url" placeholder="http://192.168.1.10:6800/jsonrpc" autocomplete="off" />
-  </label>
-  <p class="hint">留空则不显示「→ aria2」按钮。局域网地址必须写全，端口一般是 6800。</p>
+  <form part="form">
+    <fieldset>
+      <legend>aria2</legend>
 
-  <label>
-    aria2 Token
-    <input class="aria2-token" type="password" placeholder="与 aria2 --rpc-secret 一致，没设就留空" autocomplete="off" />
-  </label>
+      <label>
+        RPC 地址
+        <input class="aria2-url" type="url" placeholder="http://192.168.1.10:6800/jsonrpc" autocomplete="off" />
+      </label>
+      <p class="hint">留空则不显示「→ aria2」按钮。局域网地址要写全，端口一般是 6800。</p>
 
-  <div class="row">
-    <label>
-      单任务连接数
-      <input class="connections" type="number" min="1" max="16" step="1" />
-    </label>
-    <label>
-      图片批量上限
-      <input class="image-limit" type="number" min="1" max="50" step="1" />
-    </label>
-  </div>
+      <div class="token-line">
+        <label>
+          Token
+          <input class="aria2-token" type="password" placeholder="没设 rpc-secret 就留空" autocomplete="off" />
+        </label>
+        <button class="test" type="button">测试连接</button>
+      </div>
+      <p class="test-result"></p>
+
+      <div class="row">
+        <label>
+          单任务连接数
+          <input class="connections" type="number" min="1" max="16" step="1" inputmode="numeric" />
+        </label>
+        <label>
+          图片批量上限
+          <input class="image-limit" type="number" min="1" max="50" step="1" inputmode="numeric" />
+        </label>
+      </div>
+    </fieldset>
+  </form>
 
   <div class="actions">
     <button class="reset" type="button">恢复默认</button>
-    <button class="save primary" type="button">保存</button>
+    <button class="save" type="button">保存</button>
   </div>
 `;
 	var SettingsElement = class extends HTMLElement {
@@ -549,6 +740,8 @@
 		#token = null;
 		#connections = null;
 		#imageLimit = null;
+		#testButton = null;
+		#testResult = null;
 		#handleSave = () => {
 			this.dispatchEvent(new CustomEvent(eventName("settings-save"), {
 				bubbles: true,
@@ -569,6 +762,14 @@
 				aria2Connections: 8,
 				imageBatchLimit: 20
 			});
+			this.setTestResult("");
+		};
+		#handleTest = () => {
+			this.dispatchEvent(new CustomEvent(eventName("settings-test"), {
+				bubbles: true,
+				composed: true,
+				detail: this.readDraft()
+			}));
 		};
 		constructor() {
 			super();
@@ -578,16 +779,20 @@
 			this.#token = root.querySelector(".aria2-token");
 			this.#connections = root.querySelector(".connections");
 			this.#imageLimit = root.querySelector(".image-limit");
+			this.#testButton = root.querySelector(".test");
+			this.#testResult = root.querySelector(".test-result");
 		}
 		connectedCallback() {
 			this.shadowRoot?.querySelector(".save")?.addEventListener("click", this.#handleSave);
 			this.shadowRoot?.querySelector(".close")?.addEventListener("click", this.#handleClose);
 			this.shadowRoot?.querySelector(".reset")?.addEventListener("click", this.#handleReset);
+			this.#testButton?.addEventListener("click", this.#handleTest);
 		}
 		disconnectedCallback() {
 			this.shadowRoot?.querySelector(".save")?.removeEventListener("click", this.#handleSave);
 			this.shadowRoot?.querySelector(".close")?.removeEventListener("click", this.#handleClose);
 			this.shadowRoot?.querySelector(".reset")?.removeEventListener("click", this.#handleReset);
+			this.#testButton?.removeEventListener("click", this.#handleTest);
 		}
 		fill(values) {
 			if (this.#url) this.#url.value = values.aria2Url ?? "";
@@ -602,6 +807,17 @@
 				aria2Connections: Number(this.#connections?.value || 0),
 				imageBatchLimit: Number(this.#imageLimit?.value || 0)
 			};
+		}
+		setTestResult(text, tone = "info") {
+			if (!this.#testResult) return;
+			this.#testResult.textContent = text;
+			if (tone === "info") this.#testResult.removeAttribute("data-tone");
+			else this.#testResult.setAttribute("data-tone", tone);
+		}
+		setTesting(testing) {
+			if (!this.#testButton) return;
+			this.#testButton.disabled = testing;
+			this.#testButton.textContent = testing ? "测试中…" : "测试连接";
 		}
 	};
 	if (!customElements.get(tag("settings"))) customElements.define(tag("settings"), SettingsElement);
@@ -691,74 +907,16 @@
 		const ratio = done / total * 100;
 		return Math.min(100, Math.max(0, Math.floor(ratio)));
 	}
-	var TOKEN_PREFIX = "token:";
-	var nextRequestId = 1;
-	var RPC_TIMEOUT_MS = 15e3;
-	function buildRequestBody(method, params, token) {
-		const finalParams = token ? [`${TOKEN_PREFIX}${token}`, ...params] : params;
-		const requestId = String(nextRequestId);
-		nextRequestId += 1;
-		return JSON.stringify({
-			jsonrpc: "2.0",
-			id: requestId,
-			method,
-			params: finalParams
-		});
-	}
-	function parseRpcResponse(raw) {
-		const text = String(raw ?? "").trim();
-		if (!text) throw new Error("aria2 返回了空响应");
-		let envelope;
-		try {
-			envelope = JSON.parse(text);
-		} catch {
-			throw new Error("aria2 返回的不是 JSON（地址填错？端口上是别的服务？）");
-		}
-		if (envelope.error) {
-			const code = envelope.error.code ?? 0;
-			const message = envelope.error.message ?? "未知错误";
-			throw new Error(`aria2 拒绝请求（${code}）：${message}`);
-		}
-		return envelope.result;
-	}
-	async function callRpc(post, config, method, params = []) {
-		if (!config.url) throw new Error("未配置 aria2 地址");
-		const body = buildRequestBody(method, params, config.token);
-		return parseRpcResponse(await post(config.url, body));
-	}
-	function createGmPost() {
-		return (url, body) => new Promise((resolve, reject) => {
-			GM_xmlhttpRequest({
-				method: "POST",
-				url,
-				data: body,
-				headers: { "Content-Type": "application/json" },
-				timeout: RPC_TIMEOUT_MS,
-				onload: (response) => {
-					if (response.status >= 200 && response.status < 300) resolve(response.responseText);
-					else reject(new Error(`aria2 连接失败：HTTP ${response.status}`));
-				},
-				onerror: () => reject(new Error("连不上 aria2（地址或端口不对？）")),
-				ontimeout: () => reject(new Error("aria2 请求超时"))
-			});
-		});
-	}
-	function fileNameFromUrl(url) {
-		try {
-			const segments = new URL(url).pathname.split("/").filter(Boolean);
-			const last = segments[segments.length - 1] ?? "";
-			return decodeURIComponent(last);
-		} catch {
-			return "";
-		}
-	}
-	async function ping(post, config) {
-		const result = await callRpc(post, config, "aria2.getVersion");
-		return String(result?.version ?? "unknown");
-	}
 	var DEFAULT_SEGMENT_BYTES = 4194304;
 	var MIN_SEGMENT_BYTES = 1048576;
 	var STALL_TIMEOUT_MS = 3e4;
+	var SEGMENT_TIME_MS = 18e4;
+	function shouldFlushSegment(sinceCloseBytes, lastCloseAt, now, segmentBytes = DEFAULT_SEGMENT_BYTES) {
+		const since = Math.max(0, sinceCloseBytes);
+		if (since >= Math.max(1048576, segmentBytes)) return true;
+		if (since < 1048576) return false;
+		return now - lastCloseAt >= SEGMENT_TIME_MS;
+	}
 	function nextRange(doneBytes, totalBytes, segmentBytes) {
 		if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
 		const done = Math.max(0, Math.trunc(Number.isFinite(doneBytes) ? doneBytes : 0));
@@ -823,12 +981,19 @@
 			signal
 		});
 	}
+	async function openWritable(fileHandle, offset) {
+		const writable = await fileHandle.createWritable({ keepExistingData: offset > 0 });
+		if (offset > 0) await writable.seek(offset);
+		return writable;
+	}
 	async function writeSegment(fileHandle, startOffset, body, hooks, alreadyWritten, totalBytes) {
 		if (!body) return 0;
-		const writable = await fileHandle.createWritable({ keepExistingData: true });
-		await writable.seek(startOffset);
+		const targetSegmentBytes = effectiveSegmentBytes(totalBytes || 0);
+		let writable = await openWritable(fileHandle, startOffset);
 		const reader = body.getReader();
 		let segmentBytes = 0;
+		let sinceClose = 0;
+		let lastCloseAt = Date.now();
 		let lastAdvanceAt = Date.now();
 		let previousProgress = alreadyWritten;
 		try {
@@ -837,17 +1002,32 @@
 				const { done, value } = await reader.read();
 				if (done) break;
 				if (!value) continue;
+				if (!writable) {
+					writable = await openWritable(fileHandle, startOffset + segmentBytes);
+					sinceClose = 0;
+					lastCloseAt = Date.now();
+				}
 				await writable.write(value);
 				segmentBytes += value.byteLength;
+				sinceClose += value.byteLength;
+				if (shouldFlushSegment(sinceClose, lastCloseAt, Date.now(), targetSegmentBytes)) {
+					await writable.close();
+					writable = null;
+					hooks.onSegmentDone?.(alreadyWritten + segmentBytes);
+				}
 				const inMemory = alreadyWritten + segmentBytes;
-				const stall = resolveStall(previousProgress, inMemory, inMemory, lastAdvanceAt, Date.now(), hooks.stallMs ?? 3e4);
+				let stall = resolveStall(previousProgress, inMemory, 0, lastAdvanceAt, Date.now(), hooks.stallMs ?? 3e4);
+				if (stall.stalled) {
+					const onDisk = (await fileHandle.getFile()).size;
+					stall = resolveStall(previousProgress, inMemory, onDisk, lastAdvanceAt, Date.now(), hooks.stallMs ?? 3e4);
+				}
 				previousProgress = stall.progress;
 				lastAdvanceAt = stall.lastAdvanceAt;
 				if (stall.stalled) throw new Error("下载中断：长时间没有数据（已落盘的部分会保留）");
 				hooks.onProgress?.(inMemory, totalBytes);
 			}
 		} finally {
-			await writable.close();
+			if (writable) await writable.close();
 			reader.releaseLock();
 		}
 		return segmentBytes;
@@ -866,7 +1046,9 @@
 			};
 		}
 		const segmentBytes = effectiveSegmentBytes(totalBytes);
-		let written = 0;
+		const existingFile = await fileHandle.getFile().catch(() => null);
+		let written = Math.min(existingFile?.size ?? 0, totalBytes);
+		if (written > 0) hooks.onProgress?.(written, totalBytes);
 		let segments = 0;
 		hooks.onProgress?.(0, totalBytes);
 		for (;;) {
@@ -2116,6 +2298,24 @@
 			dock.open();
 		};
 		dock.addEventListener(eventName("settings-close"), () => showSettings(false));
+		dock.addEventListener(eventName("settings-test"), (event) => {
+			const draft = normalizeDraft(event.detail);
+			const element = settingsElement;
+			if (!element) return;
+			if (!draft.aria2Url) {
+				element.setTestResult("先填 RPC 地址", "error");
+				return;
+			}
+			element.setTesting(true);
+			element.setTestResult("正在连接…");
+			ping(createGmPost(), {
+				url: draft.aria2Url,
+				token: draft.aria2Token
+			}).then((version) => element.setTestResult(`连接成功，aria2 ${version}`, "ok")).catch((error) => {
+				const message = error?.message ?? String(error);
+				element.setTestResult(message || "连接失败", "error");
+			}).finally(() => element.setTesting(false));
+		});
 		dock.addEventListener(eventName("settings-save"), (event) => {
 			saveSettings(normalizeDraft(event.detail));
 			showSettings(false);
@@ -2134,7 +2334,7 @@
 		if (document.querySelector(tag("dock"))) return;
 		const dock = document.createElement(tag("dock"));
 		restoreDockPosition(dock);
-		document.body.append(dock);
+		document.documentElement.append(dock);
 		persistDockPosition();
 		const openSettings = bindSettingsPanel(dock);
 		dock.addEventListener(eventName("toolbar"), (event) => {

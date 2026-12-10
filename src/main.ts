@@ -5,6 +5,8 @@
  * 下载通道与业务逻辑由后续批次接进来；这里刻意保持极薄，避免它变成第二个大杂烩。
  */
 import './components/dock';
+import { createGmPost } from './channel/aria2-rpc';
+import { ping } from './channel/aria2-tasks';
 import { eventName, rootAttr, tag } from './core/brand';
 import { DEFAULT_SETTINGS, loadSettings, normalizeInteger, saveSettings } from './core/settings';
 import { readJson, writeJson } from './core/storage';
@@ -84,6 +86,27 @@ function bindSettingsPanel(dock: DockElement): () => void {
   };
 
   dock.addEventListener(eventName('settings-close'), () => showSettings(false));
+
+  // 测试连接：只在设置面板里点，用的是表单里当前填的值（不必先保存）
+  dock.addEventListener(eventName('settings-test'), (event) => {
+    const draft = normalizeDraft((event as CustomEvent<SettingsDraft>).detail);
+    const element = settingsElement;
+    if (!element) return;
+    if (!draft.aria2Url) {
+      element.setTestResult('先填 RPC 地址', 'error');
+      return;
+    }
+    element.setTesting(true);
+    element.setTestResult('正在连接…');
+    void ping(createGmPost(), { url: draft.aria2Url, token: draft.aria2Token })
+      .then((version) => element.setTestResult(`连接成功，aria2 ${version}`, 'ok'))
+      .catch((error: unknown) => {
+        const message = (error as Error | null)?.message ?? String(error);
+        element.setTestResult(message || '连接失败', 'error');
+      })
+      .finally(() => element.setTesting(false));
+  });
+
   dock.addEventListener(eventName('settings-save'), (event) => {
     const draft = normalizeDraft((event as CustomEvent<SettingsDraft>).detail);
     saveSettings(draft);
@@ -107,7 +130,9 @@ function mountDock(): void {
 
   const dock = document.createElement(tag('dock')) as DockElement;
   restoreDockPosition(dock);
-  document.body.append(dock);
+  // 必须挂 <html> 而不是 <body>：N 网是 Next.js 应用，React 回退重渲染会把 body
+  // 下的内容整棵换掉（旧实现实测浮动坞 48ms 内就消失）；html 的直接子节点不在 React 管辖范围。
+  document.documentElement.append(dock);
   persistDockPosition();
   const openSettings = bindSettingsPanel(dock);
   // 面板工具条上的设置入口会冒泡到悬浮球这一层，这里统一处理，

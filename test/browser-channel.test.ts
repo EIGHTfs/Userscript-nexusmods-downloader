@@ -30,9 +30,10 @@ function makeStream(chunks: number[]): ReadableStream<Uint8Array> {
   });
 }
 
-function makeStubs(options: { status: number; chunks: number[] }) {
+function makeStubs(options: { status: number; chunks: number[]; initialSize?: number }) {
   const calls: StubCalls = { fetches: [], seeks: [], writes: [], closes: 0, directories: [] };
   let fetchIndex = 0;
+  const diskSize = options.initialSize ?? 0;
 
   const writable = {
     seek: async (offset: number) => {
@@ -48,6 +49,8 @@ function makeStubs(options: { status: number; chunks: number[] }) {
 
   const fileHandle = {
     createWritable: async () => writable,
+    // 续传起点以磁盘大小为准，所以桩必须能报「文件里已经有多少」
+    getFile: async () => ({ size: diskSize }),
   };
 
   const directory: FileSystemDirectoryHandle = {
@@ -138,7 +141,23 @@ describe('分段下载', () => {
       fileName: 'a.zip',
       totalBytes: segment * 2,
     });
-    expect(calls.seeks).toEqual([0, segment]);
+    // 第一段从偏移 0 写，不需要 seek；第二段必须定位到段尾接着写
+    expect(calls.seeks).toEqual([segment]);
+  });
+
+  it('续传：起点以磁盘已有大小为准，不从头重下', async () => {
+    // 磁盘上已经有 1024 字节（上一次中断留下的），本次应该从 1024 开始请求
+    const { directory, calls } = makeStubs({ status: 206, chunks: [1024], initialSize: 1024 });
+    const result = await downloadToFolder(directory, {
+      url: 'https://files.nexus-cdn.com/1/2/a.zip',
+      directoryPath: '',
+      fileName: 'a.zip',
+      totalBytes: 2048,
+    });
+
+    expect(calls.fetches[0].range).toBe('bytes=1024-2047');
+    expect(calls.seeks[0]).toBe(1024);
+    expect(result.bytesWritten).toBe(2048);
   });
 
   it('进度回调从 0 开始并单调递增到总大小', async () => {

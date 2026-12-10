@@ -19,6 +19,34 @@ export const MIN_SEGMENT_BYTES = 1 * 1024 * 1024;
 /** 判定卡死的静默时长：慢速链路上 15 秒很容易误判，给到 30 秒 */
 export const STALL_TIMEOUT_MS = 30_000;
 
+/**
+ * 时间阈值：距上次落盘超过这么久，就算没攒满一段也要落一次。
+ *
+ * 为什么需要它：4MB 在慢速链路（比如 15KB/s）要几分钟才凑满，
+ * 只按体积分段的话，一次中断就会丢掉几分钟的进度。
+ */
+export const SEGMENT_TIME_MS = 180_000;
+
+/**
+ * 该不该把已写的内容落一次盘（close + 重开）。
+ *
+ * 三条规则照旧实现的实测结论：
+ *   - 攒满一段 → 立刻落（快网速下主要靠这条，减少 close 次数）
+ *   - 没攒够下限 → 不落（每次 close 都要 fsync，还要重开句柄，攒太少纯亏）
+ *   - 攒够下限但已经等了足够久 → 落（慢网速下靠这条把中断损失压到几分钟以内）
+ */
+export function shouldFlushSegment(
+  sinceCloseBytes: number,
+  lastCloseAt: number,
+  now: number,
+  segmentBytes = DEFAULT_SEGMENT_BYTES,
+): boolean {
+  const since = Math.max(0, sinceCloseBytes);
+  if (since >= Math.max(MIN_SEGMENT_BYTES, segmentBytes)) return true;
+  if (since < MIN_SEGMENT_BYTES) return false;
+  return now - lastCloseAt >= SEGMENT_TIME_MS;
+}
+
 /** HTTP Range 是闭区间（end 也包含），所以 end = start + 长度 - 1 */
 export interface ByteRange {
   start: number;

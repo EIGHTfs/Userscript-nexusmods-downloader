@@ -5,11 +5,14 @@ import { type Settings } from '../core/settings';
 /**
  * 设置面板（自定义元素，标签名由 tag() 生成）。
  *
- * 表单用原生 input 而不是自造控件：原生元素自带键盘操作、输入法、无障碍语义，
+ * 分两组：aria2（外部下载器）与下载（本地行为）。分组用原生 fieldset/legend ——
+ * 一是语义化、读屏软件能念出组名，二是不必自己造「组标题」的样式与结构。
+ *
+ * 表单控件全用原生 input：键盘操作、输入法、自动填充、无障碍语义都现成，
  * 自己重做一个「好看的输入框」通常只会丢掉这些。
  *
- * 组件只做两件事：填值、把值抛出去。写存储、探测 aria2 连通性都在外层，
- * 这样它不依赖 GM_* 也能在预览页里单独看效果。
+ * 组件只做三件事：回填、读值、把动作抛出去（保存 / 关闭 / 测试连接）。
+ * 写存储与探测连通性都在外层，这样它不依赖 GM_* 也能在预览页里单独看效果。
  */
 
 const SETTINGS_TEMPLATE = document.createElement('template');
@@ -18,8 +21,7 @@ SETTINGS_TEMPLATE.innerHTML = `
     :host {
       display: flex;
       flex-direction: column;
-      gap: ${ref('gap')};
-      padding: ${ref('pad')};
+      min-height: 0;
       font: ${ref('font-body')};
       color: ${ref('text')};
       background: ${ref('bg-panel')};
@@ -32,74 +34,201 @@ SETTINGS_TEMPLATE.innerHTML = `
       align-items: center;
       justify-content: space-between;
       gap: ${ref('gap')};
+      padding: 12px ${ref('pad')};
+      border-bottom: 1px solid ${ref('border')};
+      background: linear-gradient(180deg, ${ref('bg-raised')}, ${ref('bg-panel')});
     }
-    .title { font-size: ${ref('font-size-sm')}; color: ${ref('text')}; font-weight: 600; }
+    .title {
+      font-size: ${ref('font-size-sm')};
+      font-weight: 600;
+      letter-spacing: 0.02em;
+    }
+    .close {
+      padding: 3px 10px;
+      border-radius: ${ref('radius-sm')};
+      border: 1px solid ${ref('border-strong')};
+      background: transparent;
+      color: ${ref('text-muted')};
+      font: inherit;
+      font-size: ${ref('font-size-xs')};
+      cursor: pointer;
+    }
+    .close:hover { color: ${ref('text')}; border-color: ${ref('accent')}; }
 
-    label { display: grid; gap: 4px; font-size: ${ref('font-size-sm')}; color: ${ref('text-muted')}; }
+    form {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      padding: ${ref('pad')};
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    form::-webkit-scrollbar { width: 8px; }
+    form::-webkit-scrollbar-thumb { background: ${ref('border-strong')}; border-radius: 999px; }
+
+    /* 分组：贴一条左边线比加边框更轻，也不会和输入框边框打架 */
+    fieldset {
+      margin: 0;
+      padding: 0 0 0 12px;
+      border: none;
+      border-left: 2px solid ${ref('border')};
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    legend {
+      padding: 0 0 0 2px;
+      margin-left: -14px;
+      font-size: ${ref('font-size-xs')};
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: ${ref('accent')};
+    }
+
+    label {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      font-size: ${ref('font-size-xs')};
+      color: ${ref('text-muted')};
+    }
     input {
-      padding: 6px 8px;
-      border-radius: ${ref('radius-sm')};
+      width: 100%;
+      box-sizing: border-box;
+      height: 34px;
+      padding: 0 10px;
+      border-radius: ${ref('radius-md')};
       border: 1px solid ${ref('border-strong')};
-      background: ${ref('bg-raised')};
+      background: ${ref('bg-base')};
       color: ${ref('text')};
       font: inherit;
       font-size: ${ref('font-size-sm')};
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
     }
-    input:focus-visible { outline: 2px solid ${ref('accent')}; outline-offset: 1px; }
-    .row { display: grid; grid-template-columns: 1fr 1fr; gap: ${ref('gap')}; }
-    .hint { font-size: ${ref('font-size-xs')}; color: ${ref('text-dim')}; }
+    input:hover { border-color: ${ref('text-dim')}; }
+    input:focus {
+      outline: none;
+      border-color: ${ref('accent')};
+      box-shadow: 0 0 0 2px ${ref('accent-soft')};
+    }
+    input::placeholder { color: ${ref('text-dim')}; }
 
-    .actions { display: flex; gap: ${ref('gap-sm')}; justify-content: flex-end; }
-    button {
-      padding: 5px 12px;
-      border-radius: ${ref('radius-sm')};
+    .hint {
+      margin: 0;
+      font-size: ${ref('font-size-xs')};
+      color: ${ref('text-dim')};
+      line-height: 1.5;
+    }
+
+    .row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: ${ref('pad')};
+    }
+
+    .token-line {
+      display: flex;
+      align-items: flex-end;
+      gap: ${ref('gap')};
+    }
+    .token-line label { flex: 1; min-width: 0; }
+    .test {
+      flex: none;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: ${ref('radius-md')};
       border: 1px solid ${ref('border-strong')};
       background: ${ref('bg-raised')};
       color: ${ref('text')};
       font: inherit;
-      font-size: ${ref('font-size-sm')};
+      font-size: ${ref('font-size-xs')};
       white-space: nowrap;
       cursor: pointer;
     }
-    button:hover { background: ${ref('bg-hover')}; border-color: ${ref('accent')}; }
-    button:focus-visible { outline: 2px solid ${ref('accent')}; outline-offset: 1px; }
-    button.primary {
-      color: ${ref('accent-hover')};
-      background: ${ref('accent-soft')};
-      border-color: ${ref('accent')};
+    .test:hover:not(:disabled) { border-color: ${ref('accent')}; }
+    .test:disabled { opacity: 0.5; cursor: progress; }
+
+    .test-result {
+      margin: 0;
+      font-size: ${ref('font-size-xs')};
+      color: ${ref('text-muted')};
+      min-height: 16px;
     }
-    button.primary:hover { background: ${ref('accent')}; color: ${ref('on-accent')}; }
+    .test-result[data-tone="ok"] { color: ${ref('success')}; }
+    .test-result[data-tone="error"] { color: ${ref('danger')}; }
+
+    .actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: ${ref('gap-sm')};
+      padding: 12px ${ref('pad')};
+      border-top: 1px solid ${ref('border')};
+      background: ${ref('bg-raised')};
+    }
+    .actions button {
+      height: 32px;
+      padding: 0 16px;
+      border-radius: ${ref('radius-md')};
+      border: 1px solid ${ref('border-strong')};
+      background: ${ref('bg-panel')};
+      color: ${ref('text')};
+      font: inherit;
+      font-size: ${ref('font-size-sm')};
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .actions button:hover { border-color: ${ref('accent')}; }
+    .actions .save {
+      background: ${ref('accent')};
+      border-color: ${ref('accent')};
+      color: ${ref('on-accent')};
+      font-weight: 600;
+    }
+    .actions .save:hover { background: ${ref('accent-hover')}; border-color: ${ref('accent-hover')}; }
   </style>
+
   <div class="head">
     <span class="title">设置</span>
-    <button class="close" type="button" title="关闭设置">关闭</button>
+    <button class="close" type="button">关闭</button>
   </div>
 
-  <label>
-    aria2 RPC 地址
-    <input class="aria2-url" type="url" placeholder="http://192.168.1.10:6800/jsonrpc" autocomplete="off" />
-  </label>
-  <p class="hint">留空则不显示「→ aria2」按钮。局域网地址必须写全，端口一般是 6800。</p>
+  <form part="form">
+    <fieldset>
+      <legend>aria2</legend>
 
-  <label>
-    aria2 Token
-    <input class="aria2-token" type="password" placeholder="与 aria2 --rpc-secret 一致，没设就留空" autocomplete="off" />
-  </label>
+      <label>
+        RPC 地址
+        <input class="aria2-url" type="url" placeholder="http://192.168.1.10:6800/jsonrpc" autocomplete="off" />
+      </label>
+      <p class="hint">留空则不显示「→ aria2」按钮。局域网地址要写全，端口一般是 6800。</p>
 
-  <div class="row">
-    <label>
-      单任务连接数
-      <input class="connections" type="number" min="1" max="16" step="1" />
-    </label>
-    <label>
-      图片批量上限
-      <input class="image-limit" type="number" min="1" max="50" step="1" />
-    </label>
-  </div>
+      <div class="token-line">
+        <label>
+          Token
+          <input class="aria2-token" type="password" placeholder="没设 rpc-secret 就留空" autocomplete="off" />
+        </label>
+        <button class="test" type="button">测试连接</button>
+      </div>
+      <p class="test-result"></p>
+
+      <div class="row">
+        <label>
+          单任务连接数
+          <input class="connections" type="number" min="1" max="16" step="1" inputmode="numeric" />
+        </label>
+        <label>
+          图片批量上限
+          <input class="image-limit" type="number" min="1" max="50" step="1" inputmode="numeric" />
+        </label>
+      </div>
+    </fieldset>
+  </form>
 
   <div class="actions">
     <button class="reset" type="button">恢复默认</button>
-    <button class="save primary" type="button">保存</button>
+    <button class="save" type="button">保存</button>
   </div>
 `;
 
@@ -113,6 +242,8 @@ export class SettingsElement extends HTMLElement {
   #token: HTMLInputElement | null = null;
   #connections: HTMLInputElement | null = null;
   #imageLimit: HTMLInputElement | null = null;
+  #testButton: HTMLButtonElement | null = null;
+  #testResult: HTMLElement | null = null;
 
   #handleSave = (): void => {
     this.dispatchEvent(
@@ -130,6 +261,17 @@ export class SettingsElement extends HTMLElement {
 
   #handleReset = (): void => {
     this.fill({ aria2Url: '', aria2Token: '', aria2Connections: 8, imageBatchLimit: 20 });
+    this.setTestResult('');
+  };
+
+  #handleTest = (): void => {
+    this.dispatchEvent(
+      new CustomEvent<SettingsDraft>(eventName('settings-test'), {
+        bubbles: true,
+        composed: true,
+        detail: this.readDraft(),
+      }),
+    );
   };
 
   constructor() {
@@ -140,18 +282,22 @@ export class SettingsElement extends HTMLElement {
     this.#token = root.querySelector('.aria2-token');
     this.#connections = root.querySelector('.connections');
     this.#imageLimit = root.querySelector('.image-limit');
+    this.#testButton = root.querySelector('.test');
+    this.#testResult = root.querySelector('.test-result');
   }
 
   connectedCallback(): void {
     this.shadowRoot?.querySelector('.save')?.addEventListener('click', this.#handleSave);
     this.shadowRoot?.querySelector('.close')?.addEventListener('click', this.#handleClose);
     this.shadowRoot?.querySelector('.reset')?.addEventListener('click', this.#handleReset);
+    this.#testButton?.addEventListener('click', this.#handleTest);
   }
 
   disconnectedCallback(): void {
     this.shadowRoot?.querySelector('.save')?.removeEventListener('click', this.#handleSave);
     this.shadowRoot?.querySelector('.close')?.removeEventListener('click', this.#handleClose);
     this.shadowRoot?.querySelector('.reset')?.removeEventListener('click', this.#handleReset);
+    this.#testButton?.removeEventListener('click', this.#handleTest);
   }
 
   /** 用现有配置回填表单；值一律转成字符串，number 输入框也吃字符串 */
@@ -162,7 +308,7 @@ export class SettingsElement extends HTMLElement {
     if (this.#imageLimit) this.#imageLimit.value = String(values.imageBatchLimit ?? '');
   }
 
-  /** 读表单；数值字段在这里只做「空则回退默认」，范围夹逼交给外层 normalizeInteger */
+  /** 读表单；数值字段只做「空则回退默认」，范围夹逼交给外层 normalizeInteger */
   readDraft(): SettingsDraft {
     return {
       aria2Url: (this.#url?.value ?? '').trim(),
@@ -170,6 +316,21 @@ export class SettingsElement extends HTMLElement {
       aria2Connections: Number(this.#connections?.value || 0),
       imageBatchLimit: Number(this.#imageLimit?.value || 0),
     };
+  }
+
+  /** 测试连接的结果由外层回填；tone 只影响颜色，不参与逻辑 */
+  setTestResult(text: string, tone: 'info' | 'ok' | 'error' = 'info'): void {
+    if (!this.#testResult) return;
+    this.#testResult.textContent = text;
+    if (tone === 'info') this.#testResult.removeAttribute('data-tone');
+    else this.#testResult.setAttribute('data-tone', tone);
+  }
+
+  /** 测试期间禁用按钮，避免连点排队 */
+  setTesting(testing: boolean): void {
+    if (!this.#testButton) return;
+    this.#testButton.disabled = testing;
+    this.#testButton.textContent = testing ? '测试中…' : '测试连接';
   }
 }
 
