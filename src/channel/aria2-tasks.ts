@@ -1,0 +1,174 @@
+import { type Aria2Config, type HttpPost, callRpc } from './aria2-rpc';
+import { fileNameFromUrl } from '../core/url';
+
+/**
+ * aria2 业务层：发送、查询、取消。
+ *
+ * 三条从旧实现继承下来的硬规则，每条都对应一次踩坑：
+ *
+ * 1. **dir 必须是绝对路径**。传相对路径时 aria2 会按它自己的进程工作目录落盘，
+ *    结果文件跑到意料之外的目录里，而且没有任何报错。
+ * 2. **out 只在文件名带扩展名时才传**。旧版把接口里的「显示标题」当文件名传过去，
+ *    下出来的文件没有扩展名，本地播放器/解压工具全都不认。
+ * 3. **tellStopped 的 offset 0 是最早那条**，要最近的一批得用负 offset。
+ *    历史超过上限时，从 0 取会恰好漏掉最新完成的任务。
+ */
+
+/** 只取用得上的字段：响应体积能小一截，跨局域网时差别明显 */
+export const TASK_KEYS = ['gid', 'status', 'files', 'completedLength', 'totalLength', 'downloadSpeed', 'errorCode', 'errorMessage'];
+
+/** 已结束任务只要状态与文件 */
+export const STOPPED_KEYS = ['gid', 'status', 'files'];
+
+export interface Aria2FileRef {
+  /** aria2 实际落盘路径（绝对路径） */
+  path: string;
+  /** 请求用的地址，可能一个文件有多条（多源） */
+  uri: string;
+  length?: string;
+}
+
+export interface Aria2Task {
+  gid: string;
+  status: string;
+  completedLength: number;
+  totalLength: number;
+  downloadSpeed: number;
+  files: Aria2FileRef[];
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+function toNumber(value: unknown): number {
+  const parsed = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/** 把 RPC 返回的一条任务归一化；字段缺失或被塞成字符串都能兜住 */
+export function parseTask(raw: unknown): Aria2Task | null {
+  const record = raw as Record<string, unknown> | null;
+  if (!record || typeof record.gid !== 'string') return null;
+
+  const filesRaw = Array.isArray(record.files) ? record.files : [];
+  const files: Aria2FileRef[] = filesRaw.map((entry) => {
+    const file = (entry ?? {}) as Record<string, unknown>;
+    const uris = Array.isArray(file.uris) ? file.uris : [];
+    const firstUri = (uris[0] ?? {}) as Record<string, unknown>;
+    return {
+      path: String(file.path ?? ''),
+      uri: String(firstUri.uri ?? ''),
+      length: file.length === undefined ? undefined : String(file.length),
+    };
+  });
+
+  return {
+    gid: record.gid,
+    status: String(record.status ?? ''),
+    completedLength: toNumber(record.completedLength),
+    totalLength: toNumber(record.totalLength),
+    downloadSpeed: toNumber(record.downloadSpeed),
+    files,
+    errorCode: record.errorCode === undefined ? undefined : String(record.errorCode),
+    errorMessage: record.errorMessage === undefined ? undefined : String(record.errorMessage),
+  };
+}
+
+/**
+ * 任务对应的 URL 末段。
+ *
+ * 用来和文件列表对上号：**不能靠 aria2 落盘的文件名判断是哪个文件**，
+ * 因为 out 可能没传（aria2 自己从 URL 推导），名字未必等于接口里的文件名。
+ */
+export function taskUriLeaf(task: Aria2Task): string {
+  const first = task.files.find((file) => file.uri);
+  return first ? fileNameFromUrl(first.uri) : '';
+}
+
+export interface SendOptions {
+  url: string;
+  /** 归档目录：必须是绝对路径，否则会落到 aria2 进程的工作目录 */
+  dir?: string;
+  /** 期望的磁盘文件名；不带扩展名时不要传，交给 aria2 从 URL 推导 */
+  out?: string;
+  /** 单任务连接数 */
+  connections?: number;
+}
+
+/** 只保留带扩展名的 out：没有扩展名会让下出来的文件不认类型 */
+export function normalizeOut(out: string | undefined): string | undefined {
+  const name = String(out ?? '').trim();
+  if (!name) return undefined;
+  return /\.[A-Za-z0-9]{1,8}$/.test(name) ? name : undefined;
+}
+
+/** 绝对路径判断：POSIX 的 / 开头，或 Windows 的盘符开头 */
+export function isAbsolutePath(input: string): boolean {
+  const path = String(input ?? '').trim();
+  if (!path) return false;
+  return path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(path);
+}
+
+/** 组装 addUri 的第二个参数（aria2 的 per-task options） */
+export function buildSendOptions(options: SendOptions): Record<string, string> {
+  const aria2Options: Record<string, string> = {};
+
+  // 相对路径不能传：aria2 会按它自己的进程工作目录落盘，文件跑到意料之外的地方且不报错
+  const dir = String(options.dir ?? '').trim();
+  if (dir && isAbsolutePath(dir)) aria2Options.dir = dir.replace(/\/+$/, '');
+
+  const out = normalizeOut(options.out);
+  if (out) aria2Options.out = out;
+
+  const connections = Number(options.connections);
+  if (Number.isFinite(connections) && connections >= 1) {
+    aria2Options['max-connection-per-server'] = String(Math.trunc(connections));
+  }
+  return aria2Options;
+}
+
+export async function addUri(post: HttpPost, config: Aria2Config, options: SendOptions): Promise<string> {
+  if (!options.url) throw new Error('没有可下载的地址');
+  const result = await callRpc(post, config, 'aria2.addUri', [[options.url], buildSendOptions(options)]);
+  const gid = typeof result === 'string' ? result : '';
+  if (!gid) throw new Error('aria2 没有返回任务 id');
+  return gid;
+}
+
+export async function tellStatus(post: HttpPost, config: Aria2Config, gid: string): Promise<Aria2Task | null> {
+  try {
+    const result = await callRpc(post, config, 'aria2.tellStatus', [gid, TASK_KEYS]);
+    return parseTask(result);
+  } catch {
+    // 任务被删、aria2 重启后历史清空都会让 gid 失效，这不是异常情况，交给调用方按「查不到」处理
+    return null;
+  }
+}
+
+export async function listActive(post: HttpPost, config: Aria2Config): Promise<Aria2Task[]> {
+  const result = await callRpc(post, config, 'aria2.tellActive', [TASK_KEYS]);
+  const list = Array.isArray(result) ? result : [];
+  return list.map(parseTask).filter((task): task is Aria2Task => task !== null);
+}
+
+/**
+ * 取最近结束的一批任务。
+ *
+ * offset 用负数：实测 tellStopped(0, 20) 拿到的是**最老**的 20 条，
+ * 要最近的就必须从末尾倒数。
+ */
+export async function listStopped(post: HttpPost, config: Aria2Config, limit = 100): Promise<Aria2Task[]> {
+  const size = Math.max(1, Math.trunc(limit));
+  const result = await callRpc(post, config, 'aria2.tellStopped', [-size, size, STOPPED_KEYS]);
+  const list = Array.isArray(result) ? result : [];
+  return list.map(parseTask).filter((task): task is Aria2Task => task !== null);
+}
+
+export async function removeTask(post: HttpPost, config: Aria2Config, gid: string): Promise<void> {
+  await callRpc(post, config, 'aria2.remove', [gid]);
+}
+
+/** 连通性测试：返回版本号，顺手验证 token 是否正确 */
+export async function ping(post: HttpPost, config: Aria2Config): Promise<string> {
+  const result = (await callRpc(post, config, 'aria2.getVersion')) as { version?: string } | null;
+  return String(result?.version ?? 'unknown');
+}
