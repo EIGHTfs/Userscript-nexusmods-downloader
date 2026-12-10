@@ -135,6 +135,18 @@ export async function mountDetailPanel(
   const panel = document.createElement(tag('panel')) as PanelElement;
   container.append(panel);
 
+  /**
+   * 横竖屏由外层判断后写进属性，组件只按属性切 CSS。
+   * 放到组件里自己读 innerWidth 会让「同一份组件」在不同容器里表现不一致，
+   * 也没法在预览页里直接摆出横屏效果。
+   */
+  function applyLayout(): void {
+    panel.setLayout(window.innerWidth > window.innerHeight ? 'landscape' : 'portrait');
+  }
+  applyLayout();
+  window.addEventListener('resize', applyLayout);
+  window.addEventListener('orientationchange', applyLayout);
+
   let currentFiles: ModFileEntry[] = [];
   let gameId = '';
   let folderPrefix = '';

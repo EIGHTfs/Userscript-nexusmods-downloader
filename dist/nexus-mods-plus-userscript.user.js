@@ -2403,6 +2403,12 @@
 		const archiveChannel = canPickDirectory() ? "fsa" : hasGmDownloadApi() ? "gm" : "none";
 		const panel = document.createElement(tag("panel"));
 		container.append(panel);
+		function applyLayout() {
+			panel.setLayout(window.innerWidth > window.innerHeight ? "landscape" : "portrait");
+		}
+		applyLayout();
+		window.addEventListener("resize", applyLayout);
+		window.addEventListener("orientationchange", applyLayout);
 		let currentFiles = [];
 		let gameId = "";
 		let folderPrefix = "";
