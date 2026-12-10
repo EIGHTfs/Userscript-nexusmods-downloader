@@ -120,7 +120,9 @@ function shadowQuery<T extends Element>(host: HTMLElement, selector: string): T 
 
 /** 模拟指针事件：happy-dom 没有完整的 PointerEvent，用普通事件补上组件要读的字段 */
 function firePointer(target: Element, type: string, init: { clientX: number; clientY: number; pointerId?: number }): void {
-  const event = new Event(type, { bubbles: true, cancelable: true }) as Event & Record<string, unknown>;
+  // composed 必须为真：真实 pointer 事件是 composed 的，能穿出 shadow 到 host；
+  // 少了它，监听在 host 上的拖动逻辑永远收不到
+  const event = new Event(type, { bubbles: true, cancelable: true, composed: true }) as Event & Record<string, unknown>;
   event.clientX = init.clientX;
   event.clientY = init.clientY;
   event.pointerId = init.pointerId ?? 1;

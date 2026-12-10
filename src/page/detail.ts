@@ -180,6 +180,11 @@ export async function mountDetailPanel(
   const totalMeter = new SpeedMeter();
   let lastTotalAt = 0;
 
+  /** 容器的可选能力：悬浮球能显示「环形进度 + 总速度」，普通容器没有就跳过 */
+  const dockLike = container as unknown as {
+    setDownloadState?: (state: { active: boolean; percent: number; speedLabel: string }) => void;
+  };
+
   /**
    * 汇总总进度。
    *
@@ -203,12 +208,20 @@ export async function mountDetailPanel(
     }
     const active = activeTasks.size > 0;
     const speed = active ? totalMeter.push(loaded) : 0;
+    const speedLabel = active ? formatSpeed(speed) : '';
     panel.setTotal({
       active,
       loaded,
       total,
-      speedLabel: active ? formatSpeed(speed) : '',
+      speedLabel,
       sourceLabel: formatSourceLabel(browserCount, aria2Count),
+    });
+
+    // 悬浮球同步显示整体进度：有任务时变环形进度，结束后回到图标
+    dockLike.setDownloadState?.({
+      active,
+      percent: total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0,
+      speedLabel,
     });
   }
 

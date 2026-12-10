@@ -45,15 +45,29 @@ ROW_TEMPLATE.innerHTML = `
       white-space: nowrap;
       font-weight: 500;
     }
+    /* 分类标签（MAIN / OPTIONAL / ARCHIVED）：方角小标签，弱化存在感，
+       只用来快速区分「主文件/可选/归档」 */
+    .category {
+      flex: none;
+      padding: 0 5px;
+      border-radius: 3px;
+      border: 1px solid ${ref('border-strong')};
+      font-size: 10px;
+      line-height: 15px;
+      letter-spacing: 0.04em;
+      color: ${ref('text-dim')};
+      text-transform: uppercase;
+    }
+    /* 已下载：圆角矩形（不是全圆胶囊），与分类标签同一视觉体系 */
     .badge {
       flex: none;
       display: inline-flex;
       align-items: center;
       gap: 3px;
-      padding: 1px 7px;
-      border-radius: 999px;
+      padding: 0 6px;
+      border-radius: 4px;
       font-size: ${ref('font-size-xs')};
-      line-height: 16px;
+      line-height: 17px;
       letter-spacing: 0.02em;
       color: ${ref('on-accent')};
       background: ${ref('accent')};
@@ -131,7 +145,7 @@ ROW_TEMPLATE.innerHTML = `
     .download:hover:not(:disabled) { background: ${ref('accent')}; color: ${ref('on-accent')}; }
   </style>
   <div part="main">
-    <div class="title"><span class="name"></span><span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span></div>
+    <div class="title"><span class="name"></span><span class="category" hidden></span><span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span></div>
     <div class="meta"><span class="version"></span><span class="size"></span></div>
   </div>
   <div class="actions" part="actions">
@@ -171,10 +185,12 @@ export interface FileRowInfo {
   sizeLabel?: string;
   downloaded?: boolean;
   aria2State?: Aria2State;
+  /** 站点给的文件分类：MAIN / OPTIONAL / ARCHIVED / OLD_VERSION 等，空则不显示 */
+  category?: string;
 }
 
 export class FileRowElement extends HTMLElement {
-  static readonly observedAttributes = ['state', 'name', 'version', 'size', 'aria2-state'];
+  static readonly observedAttributes = ['state', 'name', 'version', 'size', 'aria2-state', 'category'];
 
   #name: HTMLElement | null = null;
   #version: HTMLElement | null = null;

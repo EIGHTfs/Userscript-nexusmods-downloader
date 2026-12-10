@@ -5,16 +5,21 @@ import { type FileRowElement, type FileRowInfo } from './file-row';
 import './file-row';
 
 /**
- * 下载面板：头部（汇总 + 当前账号 + 设置）+ 工具条 + 文件列表。
+ * 下载面板。
  *
- * 为什么头部要有账号与工具条：把「刷新 / 建文件夹 / 下载图片 / 重新授权」摊成两行文字按钮，
- * 既挤掉了文件列表的空间，也让人分不清哪个是「一次性动作」、哪个是「状态」。现在拆成两类：
- *   - 顶部：状态（登录账号、目录是否已授权）—— 只显示，不可点
- *   - 工具条：动作（刷新、图片、图片→aria2、选目录）—— 图标 + title
+ * 布局由**外部**通过 `layout` 属性决定，组件内部不判断窗口尺寸、不用媒体查询、
+ * 不监听 resize：同一份组件在横竖屏下只靠 CSS 选择器切换结构，改布局不需要重渲染。
  *
- * 组件仍是纯消费者：所有动作只派发工具条事件（事件名由 eventName 生成，注释里不写死），
- * 具体做什么由外层决定。
+ *   layout="portrait"（默认）  纵向：头部 → 工具条 → 状态 → 总进度 → 文件列表
+ *   layout="landscape"         横向：左侧信息栏（头部/工具条/状态/总进度）+ 右侧文件列表
+ *
+ * 组件是纯消费者：只负责显示与派发事件，下载、存储、权限都在外层。
  */
+
+/** 组件接受的属性；目前只有布局，后续新增也集中在这里 */
+export interface PanelProps {
+  layout?: 'portrait' | 'landscape';
+}
 
 export interface PanelFile extends FileRowInfo {
   fileId: string;
@@ -22,18 +27,70 @@ export interface PanelFile extends FileRowInfo {
 
 export type ToolAction = 'refresh' | 'images' | 'images-aria2' | 'pair';
 
+/** 面板对外抛出的事件载荷 */
+export interface PanelDownloadDetail {
+  fileId: string;
+  channel: 'browser' | 'aria2';
+  row?: FileRowElement;
+}
+
+export interface PanelToolbarDetail {
+  tool: ToolAction | 'settings';
+}
+
+export interface PanelStatusDetail {
+  text: string;
+  tone?: 'info' | 'ok' | 'error';
+}
+
+export interface TotalProgressState {
+  /** 有没有正在下的任务；没有时整块隐藏 */
+  active: boolean;
+  loaded: number;
+  total: number;
+  speedLabel: string;
+  sourceLabel: string;
+}
+
 const PANEL_TEMPLATE = document.createElement('template');
 PANEL_TEMPLATE.innerHTML = `
   <style>
     :host {
-      display: flex;
-      flex-direction: column;
+      display: block;
       min-height: 0;
       font: ${ref('font-body')};
       color: ${ref('text')};
     }
     :host([hidden]) { display: none; }
     [hidden] { display: none !important; }
+
+    /* 竖屏（默认）：一路纵向排下来 */
+    .layout {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      min-height: 0;
+    }
+    .side { display: flex; flex-direction: column; }
+    .main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+    /* 横屏：左侧固定宽度的信息栏 + 右侧文件列表。
+       只切结构，不复制一份模板——所以不会出现两套 DOM 同步问题 */
+    :host([layout="landscape"]) .layout {
+      display: grid;
+      grid-template-columns: 232px 1fr;
+      align-items: stretch;
+    }
+    :host([layout="landscape"]) .side {
+      border-right: 1px solid ${ref('border')};
+      overflow: auto;
+      min-width: 0;
+    }
+    :host([layout="landscape"]) .side::-webkit-scrollbar { width: 6px; }
+    :host([layout="landscape"]) .side::-webkit-scrollbar-thumb {
+      background: ${ref('border-strong')};
+      border-radius: 999px;
+    }
 
     .head {
       display: flex;
@@ -51,12 +108,12 @@ PANEL_TEMPLATE.innerHTML = `
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    /* 账号胶囊：只是个状态显示，不做成按钮，避免被当成可点 */
+    /* 账号胶囊：只是状态显示，不做成按钮，避免被当成可点 */
     .account {
       flex: none;
       max-width: 140px;
       padding: 1px 8px;
-      border-radius: 999px;
+      border-radius: 4px;
       font-size: ${ref('font-size-xs')};
       color: ${ref('text-muted')};
       border: 1px solid ${ref('border')};
@@ -90,6 +147,7 @@ PANEL_TEMPLATE.innerHTML = `
       padding: 0 ${ref('pad')} 8px;
       border-bottom: 1px solid ${ref('border')};
       background: ${ref('bg-panel')};
+      flex-wrap: wrap;
     }
     .toolbar button {
       display: inline-flex;
@@ -110,7 +168,7 @@ PANEL_TEMPLATE.innerHTML = `
     .toolbar button:disabled { opacity: 0.4; cursor: not-allowed; }
     .toolbar svg { width: 13px; height: 13px; flex: none; }
 
-    /* 目录授权状态：和动作分开摆，右侧收尾 */
+    /* 目录授权状态：竖屏靠右收尾，横屏独占一行（栏太窄放不下） */
     .auth {
       margin-left: auto;
       font-size: ${ref('font-size-xs')};
@@ -118,8 +176,14 @@ PANEL_TEMPLATE.innerHTML = `
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      min-width: 0;
     }
     .auth[data-ok="yes"] { color: ${ref('success')}; }
+    :host([layout="landscape"]) .auth {
+      margin-left: 0;
+      width: 100%;
+      padding-bottom: 6px;
+    }
 
     .status {
       padding: 4px ${ref('pad')};
@@ -154,18 +218,23 @@ PANEL_TEMPLATE.innerHTML = `
       height: 100%;
       width: 0%;
       border-radius: 999px;
-      /* 渐变条：进度越长越亮，比单色更容易一眼看出在推进 */
-      background: linear-gradient(90deg, ${ref('accent')}, ${ref('accent-hover')});
       transition: width 0.3s ease;
     }
     .total-text {
       display: flex;
-      gap: ${ref('gap')};
+      flex-wrap: wrap;
+      gap: ${ref('gap-sm')};
       font-size: ${ref('font-size-xs')};
       color: ${ref('text-muted')};
       font-variant-numeric: tabular-nums;
+      overflow: hidden;
     }
     .total-text .speed { color: ${ref('accent-hover')}; }
+    .total-text > span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
 
     .list {
       flex: 1;
@@ -187,60 +256,71 @@ PANEL_TEMPLATE.innerHTML = `
     .empty[hidden] { display: none; }
   </style>
 
-  <div class="head" part="head">
-    <span class="summary"></span>
-    <span class="account" part="account">未登录</span>
-    <button class="gear" type="button" title="设置">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="3" />
-        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6 1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.14.5.55.86 1.06 1H21a2 2 0 1 1 0 4h-.09c-.51.14-.92.5-1.06 1Z" />
-      </svg>
-    </button>
-  </div>
+  <div class="layout">
+    <div class="side">
+      <div class="head" part="head">
+        <span class="summary"></span>
+        <span class="account" part="account">未登录</span>
+        <button class="gear" type="button" title="设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6 1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.14.5.55.86 1.06 1H21a2 2 0 1 1 0 4h-.09c-.51.14-.92.5-1.06 1Z" />
+          </svg>
+        </button>
+      </div>
 
-  <div class="toolbar" part="toolbar">
-    <button type="button" data-tool="refresh" title="刷新文件列表">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-      </svg>
-      刷新
-    </button>
-    <button type="button" data-tool="images" title="下载图片到 mod 目录">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
-      </svg>
-      图片
-    </button>
-    <button type="button" data-tool="images-aria2" title="图片整批交给 aria2" disabled>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" />
-      </svg>
-      图片→aria2
-    </button>
-    <button type="button" data-tool="pair" title="选择或重新授权归档目录">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-      </svg>
-      选目录
-    </button>
-    <span class="auth" part="auth">未授权目录</span>
-  </div>
+      <div class="toolbar" part="toolbar">
+        <button type="button" data-tool="refresh" title="刷新文件列表">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+          </svg>
+          刷新
+        </button>
+        <button type="button" data-tool="images" title="下载图片到 mod 目录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
+          </svg>
+          图片
+        </button>
+        <button type="button" data-tool="images-aria2" title="图片整批交给 aria2" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" />
+          </svg>
+          图片→aria2
+        </button>
+        <button type="button" data-tool="pair" title="选择或重新授权归档目录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+          </svg>
+          选目录
+        </button>
+        <span class="auth" part="auth">未授权目录</span>
+      </div>
 
-  <div class="status" part="status"></div>
-  <div class="total" part="total" hidden>
-    <div class="total-bar"><i></i></div>
-    <div class="total-text">
-      <span class="loaded"></span>
-      <span class="speed"></span>
-      <span class="source"></span>
+      <div class="status" part="status"></div>
+
+      <div class="total" part="total" hidden>
+        <div class="total-bar"><i></i></div>
+        <div class="total-text">
+          <span class="loaded"></span>
+          <span class="speed"></span>
+          <span class="source"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="main">
+      <div class="list" part="list"></div>
+      <p class="empty" hidden>这个 mod 没有可下载的文件</p>
     </div>
   </div>
-  <div class="list" part="list"></div>
-  <p class="empty" hidden>这个 mod 没有可下载的文件</p>
 `;
 
 export class PanelElement extends HTMLElement {
-  /** 目前没有需要反射成属性的状态，但显式声明空数组可以防止以后误加钩子被静默忽略 */
+  /**
+   * 布局不在这里监听：`layout` 只由外部设置，切换完全走 CSS。
+   * 这样改布局不会触发任何 JS 重渲染。
+   */
   static readonly observedAttributes: string[] = [];
 
   #list: HTMLElement | null = null;
@@ -258,11 +338,11 @@ export class PanelElement extends HTMLElement {
 
   /** 行事件统一在面板这一层接住：行自己不知道 fileId，面板知道 */
   #handleRowDownload = (event: Event): void => {
-    const detail = (event as CustomEvent<{ channel: 'browser' | 'aria2'; row: FileRowElement }>).detail;
+    const detail = (event as CustomEvent<PanelDownloadDetail>).detail;
     const fileId = detail?.row?.getAttribute('file-id') ?? '';
     event.stopPropagation();
     this.dispatchEvent(
-      new CustomEvent(eventName('download'), {
+      new CustomEvent<PanelDownloadDetail>(eventName('download'), {
         bubbles: true,
         composed: true,
         detail: { fileId, channel: detail?.channel ?? 'browser', row: detail?.row },
@@ -272,7 +352,7 @@ export class PanelElement extends HTMLElement {
 
   /** 外部（例如保存设置后）想往状态行写一句话时走这里，不必持有面板实例 */
   #handleStatus = (event: Event): void => {
-    const detail = (event as CustomEvent<{ text?: string; tone?: 'info' | 'ok' | 'error' }>).detail;
+    const detail = (event as CustomEvent<PanelStatusDetail>).detail;
     if (!detail?.text) return;
     this.setStatus(detail.text, detail.tone ?? 'info');
   };
@@ -283,43 +363,62 @@ export class PanelElement extends HTMLElement {
     const tool = target?.getAttribute('data-tool') as ToolAction | null;
     if (!tool) return;
     this.dispatchEvent(
-      new CustomEvent(eventName('toolbar'), { bubbles: true, composed: true, detail: { tool } }),
+      new CustomEvent<PanelToolbarDetail>(eventName('toolbar'), {
+        bubbles: true,
+        composed: true,
+        detail: { tool },
+      }),
     );
   };
 
   #handleGearClick = (): void => {
-    this.dispatchEvent(new CustomEvent(eventName('toolbar'), { bubbles: true, composed: true, detail: { tool: 'settings' } }));
+    this.dispatchEvent(
+      new CustomEvent<PanelToolbarDetail>(eventName('toolbar'), {
+        bubbles: true,
+        composed: true,
+        detail: { tool: 'settings' },
+      }),
+    );
   };
 
   constructor() {
     super();
     const root = this.attachShadow({ mode: 'open' });
     root.append(PANEL_TEMPLATE.content.cloneNode(true));
-    this.#list = root.querySelector('.list');
-    this.#empty = root.querySelector('.empty');
-    this.#summary = root.querySelector('.summary');
-    this.#status = root.querySelector('.status');
-    this.#account = root.querySelector('.account');
-    this.#auth = root.querySelector('.auth');
-    this.#imagesAria2Button = root.querySelector('button[data-tool="images-aria2"]');
-    this.#total = root.querySelector('.total');
-    this.#totalBar = root.querySelector('.total-bar > i');
-    this.#totalLoaded = root.querySelector('.total-text .loaded');
-    this.#totalSpeed = root.querySelector('.total-text .speed');
+    this.#list = root.querySelector('.list') as HTMLElement | null;
+    this.#empty = root.querySelector('.empty') as HTMLElement | null;
+    this.#summary = root.querySelector('.summary') as HTMLElement | null;
+    this.#status = root.querySelector('.status') as HTMLElement | null;
+    this.#account = root.querySelector('.account') as HTMLElement | null;
+    this.#auth = root.querySelector('.auth') as HTMLElement | null;
+    this.#imagesAria2Button = root.querySelector('button[data-tool="images-aria2"]') as HTMLButtonElement | null;
+    this.#total = root.querySelector('.total') as HTMLElement | null;
+    this.#totalBar = root.querySelector('.total-bar > i') as HTMLElement | null;
+    this.#totalLoaded = root.querySelector('.total-text .loaded') as HTMLElement | null;
+    this.#totalSpeed = root.querySelector('.total-text .speed') as HTMLElement | null;
   }
 
   connectedCallback(): void {
     this.addEventListener(eventName('file-download'), this.#handleRowDownload);
     this.addEventListener(eventName('status'), this.#handleStatus);
-    this.shadowRoot?.querySelector('.toolbar')?.addEventListener('click', this.#handleToolbarClick);
-    this.shadowRoot?.querySelector('.gear')?.addEventListener('click', this.#handleGearClick);
+    (this.shadowRoot?.querySelector('.toolbar') as HTMLElement | null)?.addEventListener('click', this.#handleToolbarClick);
+    (this.shadowRoot?.querySelector('.gear') as HTMLButtonElement | null)?.addEventListener('click', this.#handleGearClick);
   }
 
   disconnectedCallback(): void {
     this.removeEventListener(eventName('file-download'), this.#handleRowDownload);
     this.removeEventListener(eventName('status'), this.#handleStatus);
-    this.shadowRoot?.querySelector('.toolbar')?.removeEventListener('click', this.#handleToolbarClick);
-    this.shadowRoot?.querySelector('.gear')?.removeEventListener('click', this.#handleGearClick);
+    (this.shadowRoot?.querySelector('.toolbar') as HTMLElement | null)?.removeEventListener('click', this.#handleToolbarClick);
+    (this.shadowRoot?.querySelector('.gear') as HTMLButtonElement | null)?.removeEventListener('click', this.#handleGearClick);
+  }
+
+  /** 布局由外部设置；这里只做属性写入，不触发任何重渲染 */
+  setLayout(layout: NonNullable<PanelProps['layout']>): void {
+    this.setAttribute('layout', layout);
+  }
+
+  get layout(): NonNullable<PanelProps['layout']> {
+    return this.getAttribute('layout') === 'landscape' ? 'landscape' : 'portrait';
   }
 
   /** 汇总行文案由外层给：这里不知道「浏览器几个、aria2 几个」这类业务口径 */
@@ -362,7 +461,7 @@ export class PanelElement extends HTMLElement {
     const channel = state.channel ?? 'fsa';
 
     if (channel === 'none') {
-      this.#auth.textContent = '此浏览器不支持归档目录';
+      this.#auth.textContent = '此环境不支持归档目录';
       this.#auth.removeAttribute('data-ok');
       return;
     }
@@ -377,7 +476,6 @@ export class PanelElement extends HTMLElement {
       return;
     }
     if (state.expired) {
-      // 句柄还在、权限过期：点一次轻确认就能恢复，不必重选目录
       this.#auth.textContent = state.folder ? `需重新授权：${state.folder}` : '需重新授权目录';
       this.#auth.removeAttribute('data-ok');
       return;
@@ -391,19 +489,8 @@ export class PanelElement extends HTMLElement {
     if (this.#imagesAria2Button) this.#imagesAria2Button.disabled = !ready;
   }
 
-  /**
-   * 总进度：多个文件同时下时看整体。
-   *
-   * 没有进行中的任务时整块隐藏——空着一条进度条比不显示更让人困惑。
-   * 来源标注只在两种来源并存时才分开写，否则直接说那一种。
-   */
-  setTotal(state: {
-    active: boolean;
-    loaded: number;
-    total: number;
-    speedLabel: string;
-    sourceLabel: string;
-  }): void {
+  /** 总进度：多个文件同时下时看整体；没有进行中的任务时整块隐藏 */
+  setTotal(state: TotalProgressState): void {
     if (!this.#total) return;
     this.#total.hidden = !state.active;
     if (!state.active) return;
@@ -411,12 +498,11 @@ export class PanelElement extends HTMLElement {
     const percent = state.total > 0 ? Math.min(100, (state.loaded / state.total) * 100) : 0;
     if (this.#totalBar) {
       this.#totalBar.style.width = `${percent}%`;
-      // 与行内进度同一套配色：红→黄→绿
       this.#totalBar.style.background = progressGradient(percent);
     }
     if (this.#totalLoaded) {
       const size = state.total > 0 ? `${formatBytes(state.loaded)} / ${formatBytes(state.total)}` : formatBytes(state.loaded);
-      this.#totalLoaded.textContent = `${state.sourceLabel ? `${state.sourceLabel} · ` : ''}${size}`;
+      this.#totalLoaded.textContent = state.sourceLabel ? `${state.sourceLabel} · ${size}` : size;
     }
     if (this.#totalSpeed) this.#totalSpeed.textContent = state.speedLabel;
   }

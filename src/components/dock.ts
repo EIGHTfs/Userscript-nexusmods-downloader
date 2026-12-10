@@ -201,6 +201,15 @@ export class DockElement extends HTMLElement {
 
   #handlePointerDown = (event: PointerEvent): void => {
     if (event.button !== 0) return;
+    // composedPath 的第一个元素是事件真正发生的位置（穿透 shadow 边界），
+    // 直接用 event.target 会被 retarget 成 host，分不清按的是球还是面板空白区
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    const target = (path[0] ?? event.target) as HTMLElement | null;
+    // 表单控件与需要滚动的列表不参与拖动；
+    // 面板内的按钮不拖（否则按不住），但悬浮球本身仍是按钮——它必须能拖
+    if (target?.closest?.('input, select, textarea, a, .list')) return;
+    if (target?.closest?.('button') && !target.closest('#fab')) return;
+
     const rect = this.getBoundingClientRect();
     this.#drag = {
       active: true,
@@ -211,8 +220,21 @@ export class DockElement extends HTMLElement {
       originLeft: rect.left,
       originTop: rect.top,
     };
-    // 有些宿主（含测试环境的 DOM 实现）没有指针捕获，拿不到就不捕获，拖动仍然靠事件冒泡工作
-    this.#fab?.setPointerCapture?.(event.pointerId);
+    // 拖的是整个悬浮球容器（含面板），所以捕获设在 host 上
+    this.setPointerCapture?.(event.pointerId);
+  };
+
+  /**
+   * 视口尺寸变化后把悬浮球夹回屏幕内。
+   *
+   * 横屏拖到右侧、切回竖屏时右侧坐标会超出屏幕，球就跑到看不见的地方——
+   * 用户视角就是「悬浮球不见了」。只有拖动过（有 left/top）才需要处理。
+   */
+  #handleViewportChange = (): void => {
+    if (!this.style.left || !this.style.top) return;
+    const left = Number.parseFloat(this.style.left) || 0;
+    const top = Number.parseFloat(this.style.top) || 0;
+    this.setPosition(left, top);
   };
 
   #handlePointerMove = (event: PointerEvent): void => {
@@ -228,7 +250,7 @@ export class DockElement extends HTMLElement {
     if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
     const moved = this.#drag.moved;
     this.#drag.active = false;
-    this.#fab?.releasePointerCapture?.(event.pointerId);
+    this.releasePointerCapture?.(event.pointerId);
     if (!moved) return;
 
     this.#suppressClick = true;
@@ -257,19 +279,24 @@ export class DockElement extends HTMLElement {
 
   connectedCallback(): void {
     this.#fab?.addEventListener('click', this.#handleClick);
-    this.#fab?.addEventListener('pointerdown', this.#handlePointerDown);
-    this.#fab?.addEventListener('pointermove', this.#handlePointerMove);
-    this.#fab?.addEventListener('pointerup', this.#handlePointerUp);
-    this.#fab?.addEventListener('pointercancel', this.#handlePointerUp);
+    // pointerdown 也挂在 host 上：统一用 composedPath 判别按在哪里
+    this.addEventListener('pointerdown', this.#handlePointerDown as EventListener);
+    this.addEventListener('pointermove', this.#handlePointerMove as EventListener);
+    this.addEventListener('pointerup', this.#handlePointerUp as EventListener);
+    this.addEventListener('pointercancel', this.#handlePointerUp as EventListener);
+    window.addEventListener('resize', this.#handleViewportChange);
+    window.addEventListener('orientationchange', this.#handleViewportChange);
     this.#sync();
   }
 
   disconnectedCallback(): void {
     this.#fab?.removeEventListener('click', this.#handleClick);
-    this.#fab?.removeEventListener('pointerdown', this.#handlePointerDown);
-    this.#fab?.removeEventListener('pointermove', this.#handlePointerMove);
-    this.#fab?.removeEventListener('pointerup', this.#handlePointerUp);
-    this.#fab?.removeEventListener('pointercancel', this.#handlePointerUp);
+    this.removeEventListener('pointerdown', this.#handlePointerDown as EventListener);
+    this.removeEventListener('pointermove', this.#handlePointerMove as EventListener);
+    this.removeEventListener('pointerup', this.#handlePointerUp as EventListener);
+    this.removeEventListener('pointercancel', this.#handlePointerUp as EventListener);
+    window.removeEventListener('resize', this.#handleViewportChange);
+    window.removeEventListener('orientationchange', this.#handleViewportChange);
   }
 
   attributeChangedCallback(): void {
@@ -306,12 +333,16 @@ export class DockElement extends HTMLElement {
     this.setAttribute('speed', state.active ? (state.speedLabel ?? '') : '');
   }
 
-  /** 拖到指定位置；超出视口时会被夹回来，避免把球拖丢 */
+  /** 拖到指定位置；连同上方的面板一起夹在屏幕内，避免面板溢出左/上边界 */
   setPosition(left: number, top: number): void {
-    const size = this.offsetWidth || Number.parseInt(getComputedStyle(this).width, 10) || 0;
-    const maxLeft = Math.max(0, window.innerWidth - size);
-    const maxTop = Math.max(0, window.innerHeight - size);
-    const clampedLeft = Math.min(maxLeft, Math.max(0, Math.round(left)));
+    const fabSize = this.#fab?.offsetWidth || 48;
+    // 面板是「右边缘对齐球」向左侧展开的：球太靠左时面板会溢出屏幕左边
+    const panelWidth = this.#panel && !this.#panel.hidden ? this.#panel.offsetWidth || 0 : 0;
+    const minLeft = Math.max(0, panelWidth - fabSize);
+    const maxLeft = Math.max(minLeft, window.innerWidth - fabSize);
+    const maxTop = Math.max(0, window.innerHeight - fabSize);
+
+    const clampedLeft = Math.min(maxLeft, Math.max(minLeft, Math.round(left)));
     const clampedTop = Math.min(maxTop, Math.max(0, Math.round(top)));
     this.style.left = `${clampedLeft}px`;
     this.style.top = `${clampedTop}px`;
@@ -362,6 +393,8 @@ export class DockElement extends HTMLElement {
     // 只在真的变化时通知外层：初始挂载与重复插入都会走这里，不该反复打扰消费者
     if (this.#lastNotified === isOpen) return;
     this.#lastNotified = isOpen;
+    // 面板开合后宽度变了，重新夹一次位置，避免展开时溢出屏幕左边界
+    this.#handleViewportChange();
     this.dispatchEvent(
       new CustomEvent(eventName('dock-toggle'), {
         bubbles: true,

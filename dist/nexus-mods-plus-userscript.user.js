@@ -252,6 +252,9 @@
 		};
 		#handlePointerDown = (event) => {
 			if (event.button !== 0) return;
+			const target = (typeof event.composedPath === "function" ? event.composedPath() : [])[0] ?? event.target;
+			if (target?.closest?.("input, select, textarea, a, .list")) return;
+			if (target?.closest?.("button") && !target.closest("#fab")) return;
 			const rect = this.getBoundingClientRect();
 			this.#drag = {
 				active: true,
@@ -262,7 +265,13 @@
 				originLeft: rect.left,
 				originTop: rect.top
 			};
-			this.#fab?.setPointerCapture?.(event.pointerId);
+			this.setPointerCapture?.(event.pointerId);
+		};
+		#handleViewportChange = () => {
+			if (!this.style.left || !this.style.top) return;
+			const left = Number.parseFloat(this.style.left) || 0;
+			const top = Number.parseFloat(this.style.top) || 0;
+			this.setPosition(left, top);
 		};
 		#handlePointerMove = (event) => {
 			if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
@@ -276,7 +285,7 @@
 			if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
 			const moved = this.#drag.moved;
 			this.#drag.active = false;
-			this.#fab?.releasePointerCapture?.(event.pointerId);
+			this.releasePointerCapture?.(event.pointerId);
 			if (!moved) return;
 			this.#suppressClick = true;
 			const rect = this.getBoundingClientRect();
@@ -303,18 +312,22 @@
 		}
 		connectedCallback() {
 			this.#fab?.addEventListener("click", this.#handleClick);
-			this.#fab?.addEventListener("pointerdown", this.#handlePointerDown);
-			this.#fab?.addEventListener("pointermove", this.#handlePointerMove);
-			this.#fab?.addEventListener("pointerup", this.#handlePointerUp);
-			this.#fab?.addEventListener("pointercancel", this.#handlePointerUp);
+			this.addEventListener("pointerdown", this.#handlePointerDown);
+			this.addEventListener("pointermove", this.#handlePointerMove);
+			this.addEventListener("pointerup", this.#handlePointerUp);
+			this.addEventListener("pointercancel", this.#handlePointerUp);
+			window.addEventListener("resize", this.#handleViewportChange);
+			window.addEventListener("orientationchange", this.#handleViewportChange);
 			this.#sync();
 		}
 		disconnectedCallback() {
 			this.#fab?.removeEventListener("click", this.#handleClick);
-			this.#fab?.removeEventListener("pointerdown", this.#handlePointerDown);
-			this.#fab?.removeEventListener("pointermove", this.#handlePointerMove);
-			this.#fab?.removeEventListener("pointerup", this.#handlePointerUp);
-			this.#fab?.removeEventListener("pointercancel", this.#handlePointerUp);
+			this.removeEventListener("pointerdown", this.#handlePointerDown);
+			this.removeEventListener("pointermove", this.#handlePointerMove);
+			this.removeEventListener("pointerup", this.#handlePointerUp);
+			this.removeEventListener("pointercancel", this.#handlePointerUp);
+			window.removeEventListener("resize", this.#handleViewportChange);
+			window.removeEventListener("orientationchange", this.#handleViewportChange);
 		}
 		attributeChangedCallback() {
 			this.#sync();
@@ -340,10 +353,12 @@
 			this.setAttribute("speed", state.active ? state.speedLabel ?? "" : "");
 		}
 		setPosition(left, top) {
-			const size = this.offsetWidth || Number.parseInt(getComputedStyle(this).width, 10) || 0;
-			const maxLeft = Math.max(0, window.innerWidth - size);
-			const maxTop = Math.max(0, window.innerHeight - size);
-			const clampedLeft = Math.min(maxLeft, Math.max(0, Math.round(left)));
+			const fabSize = this.#fab?.offsetWidth || 48;
+			const panelWidth = this.#panel && !this.#panel.hidden ? this.#panel.offsetWidth || 0 : 0;
+			const minLeft = Math.max(0, panelWidth - fabSize);
+			const maxLeft = Math.max(minLeft, window.innerWidth - fabSize);
+			const maxTop = Math.max(0, window.innerHeight - fabSize);
+			const clampedLeft = Math.min(maxLeft, Math.max(minLeft, Math.round(left)));
 			const clampedTop = Math.min(maxTop, Math.max(0, Math.round(top)));
 			this.style.left = `${clampedLeft}px`;
 			this.style.top = `${clampedTop}px`;
@@ -377,6 +392,7 @@
 			if (this.#fab) this.#fab.setAttribute("aria-label", downloading ? `下载中 ${percent}%${speedLabel ? `，速度 ${speedLabel}` : ""}，点击查看详情` : "打开下载面板");
 			if (this.#lastNotified === isOpen) return;
 			this.#lastNotified = isOpen;
+			this.#handleViewportChange();
 			this.dispatchEvent(new CustomEvent(eventName("dock-toggle"), {
 				bubbles: true,
 				composed: true,
@@ -1391,15 +1407,29 @@
       white-space: nowrap;
       font-weight: 500;
     }
+    /* 分类标签（MAIN / OPTIONAL / ARCHIVED）：方角小标签，弱化存在感，
+       只用来快速区分「主文件/可选/归档」 */
+    .category {
+      flex: none;
+      padding: 0 5px;
+      border-radius: 3px;
+      border: 1px solid ${ref("border-strong")};
+      font-size: 10px;
+      line-height: 15px;
+      letter-spacing: 0.04em;
+      color: ${ref("text-dim")};
+      text-transform: uppercase;
+    }
+    /* 已下载：圆角矩形（不是全圆胶囊），与分类标签同一视觉体系 */
     .badge {
       flex: none;
       display: inline-flex;
       align-items: center;
       gap: 3px;
-      padding: 1px 7px;
-      border-radius: 999px;
+      padding: 0 6px;
+      border-radius: 4px;
       font-size: ${ref("font-size-xs")};
-      line-height: 16px;
+      line-height: 17px;
       letter-spacing: 0.02em;
       color: ${ref("on-accent")};
       background: ${ref("accent")};
@@ -1477,7 +1507,7 @@
     .download:hover:not(:disabled) { background: ${ref("accent")}; color: ${ref("on-accent")}; }
   </style>
   <div part="main">
-    <div class="title"><span class="name"></span><span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span></div>
+    <div class="title"><span class="name"></span><span class="category" hidden></span><span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span></div>
     <div class="meta"><span class="version"></span><span class="size"></span></div>
   </div>
   <div class="actions" part="actions">
@@ -1508,7 +1538,8 @@
 			"name",
 			"version",
 			"size",
-			"aria2-state"
+			"aria2-state",
+			"category"
 		];
 		#name = null;
 		#version = null;
@@ -1603,14 +1634,41 @@
 	PANEL_TEMPLATE.innerHTML = `
   <style>
     :host {
-      display: flex;
-      flex-direction: column;
+      display: block;
       min-height: 0;
       font: ${ref("font-body")};
       color: ${ref("text")};
     }
     :host([hidden]) { display: none; }
     [hidden] { display: none !important; }
+
+    /* 竖屏（默认）：一路纵向排下来 */
+    .layout {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      min-height: 0;
+    }
+    .side { display: flex; flex-direction: column; }
+    .main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+    /* 横屏：左侧固定宽度的信息栏 + 右侧文件列表。
+       只切结构，不复制一份模板——所以不会出现两套 DOM 同步问题 */
+    :host([layout="landscape"]) .layout {
+      display: grid;
+      grid-template-columns: 232px 1fr;
+      align-items: stretch;
+    }
+    :host([layout="landscape"]) .side {
+      border-right: 1px solid ${ref("border")};
+      overflow: auto;
+      min-width: 0;
+    }
+    :host([layout="landscape"]) .side::-webkit-scrollbar { width: 6px; }
+    :host([layout="landscape"]) .side::-webkit-scrollbar-thumb {
+      background: ${ref("border-strong")};
+      border-radius: 999px;
+    }
 
     .head {
       display: flex;
@@ -1628,12 +1686,12 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    /* 账号胶囊：只是个状态显示，不做成按钮，避免被当成可点 */
+    /* 账号胶囊：只是状态显示，不做成按钮，避免被当成可点 */
     .account {
       flex: none;
       max-width: 140px;
       padding: 1px 8px;
-      border-radius: 999px;
+      border-radius: 4px;
       font-size: ${ref("font-size-xs")};
       color: ${ref("text-muted")};
       border: 1px solid ${ref("border")};
@@ -1667,6 +1725,7 @@
       padding: 0 ${ref("pad")} 8px;
       border-bottom: 1px solid ${ref("border")};
       background: ${ref("bg-panel")};
+      flex-wrap: wrap;
     }
     .toolbar button {
       display: inline-flex;
@@ -1687,7 +1746,7 @@
     .toolbar button:disabled { opacity: 0.4; cursor: not-allowed; }
     .toolbar svg { width: 13px; height: 13px; flex: none; }
 
-    /* 目录授权状态：和动作分开摆，右侧收尾 */
+    /* 目录授权状态：竖屏靠右收尾，横屏独占一行（栏太窄放不下） */
     .auth {
       margin-left: auto;
       font-size: ${ref("font-size-xs")};
@@ -1695,8 +1754,14 @@
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      min-width: 0;
     }
     .auth[data-ok="yes"] { color: ${ref("success")}; }
+    :host([layout="landscape"]) .auth {
+      margin-left: 0;
+      width: 100%;
+      padding-bottom: 6px;
+    }
 
     .status {
       padding: 4px ${ref("pad")};
@@ -1731,18 +1796,23 @@
       height: 100%;
       width: 0%;
       border-radius: 999px;
-      /* 渐变条：进度越长越亮，比单色更容易一眼看出在推进 */
-      background: linear-gradient(90deg, ${ref("accent")}, ${ref("accent-hover")});
       transition: width 0.3s ease;
     }
     .total-text {
       display: flex;
-      gap: ${ref("gap")};
+      flex-wrap: wrap;
+      gap: ${ref("gap-sm")};
       font-size: ${ref("font-size-xs")};
       color: ${ref("text-muted")};
       font-variant-numeric: tabular-nums;
+      overflow: hidden;
     }
     .total-text .speed { color: ${ref("accent-hover")}; }
+    .total-text > span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
 
     .list {
       flex: 1;
@@ -1764,56 +1834,64 @@
     .empty[hidden] { display: none; }
   </style>
 
-  <div class="head" part="head">
-    <span class="summary"></span>
-    <span class="account" part="account">未登录</span>
-    <button class="gear" type="button" title="设置">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="3" />
-        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6 1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.14.5.55.86 1.06 1H21a2 2 0 1 1 0 4h-.09c-.51.14-.92.5-1.06 1Z" />
-      </svg>
-    </button>
-  </div>
+  <div class="layout">
+    <div class="side">
+      <div class="head" part="head">
+        <span class="summary"></span>
+        <span class="account" part="account">未登录</span>
+        <button class="gear" type="button" title="设置">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.6 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.6 1.65 1.65 0 0 0 10 3.09V3a2 2 0 1 1 4 0v.09A1.65 1.65 0 0 0 15 4.6a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9c.14.5.55.86 1.06 1H21a2 2 0 1 1 0 4h-.09c-.51.14-.92.5-1.06 1Z" />
+          </svg>
+        </button>
+      </div>
 
-  <div class="toolbar" part="toolbar">
-    <button type="button" data-tool="refresh" title="刷新文件列表">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-      </svg>
-      刷新
-    </button>
-    <button type="button" data-tool="images" title="下载图片到 mod 目录">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
-      </svg>
-      图片
-    </button>
-    <button type="button" data-tool="images-aria2" title="图片整批交给 aria2" disabled>
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" />
-      </svg>
-      图片→aria2
-    </button>
-    <button type="button" data-tool="pair" title="选择或重新授权归档目录">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-      </svg>
-      选目录
-    </button>
-    <span class="auth" part="auth">未授权目录</span>
-  </div>
+      <div class="toolbar" part="toolbar">
+        <button type="button" data-tool="refresh" title="刷新文件列表">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10" /><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+          </svg>
+          刷新
+        </button>
+        <button type="button" data-tool="images" title="下载图片到 mod 目录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
+          </svg>
+          图片
+        </button>
+        <button type="button" data-tool="images-aria2" title="图片整批交给 aria2" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" />
+          </svg>
+          图片→aria2
+        </button>
+        <button type="button" data-tool="pair" title="选择或重新授权归档目录">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+          </svg>
+          选目录
+        </button>
+        <span class="auth" part="auth">未授权目录</span>
+      </div>
 
-  <div class="status" part="status"></div>
-  <div class="total" part="total" hidden>
-    <div class="total-bar"><i></i></div>
-    <div class="total-text">
-      <span class="loaded"></span>
-      <span class="speed"></span>
-      <span class="source"></span>
+      <div class="status" part="status"></div>
+
+      <div class="total" part="total" hidden>
+        <div class="total-bar"><i></i></div>
+        <div class="total-text">
+          <span class="loaded"></span>
+          <span class="speed"></span>
+          <span class="source"></span>
+        </div>
+      </div>
+    </div>
+
+    <div class="main">
+      <div class="list" part="list"></div>
+      <p class="empty" hidden>这个 mod 没有可下载的文件</p>
     </div>
   </div>
-  <div class="list" part="list"></div>
-  <p class="empty" hidden>这个 mod 没有可下载的文件</p>
 `;
 	var PanelElement = class extends HTMLElement {
 		static observedAttributes = [];
@@ -1883,14 +1961,20 @@
 		connectedCallback() {
 			this.addEventListener(eventName("file-download"), this.#handleRowDownload);
 			this.addEventListener(eventName("status"), this.#handleStatus);
-			this.shadowRoot?.querySelector(".toolbar")?.addEventListener("click", this.#handleToolbarClick);
-			this.shadowRoot?.querySelector(".gear")?.addEventListener("click", this.#handleGearClick);
+			(this.shadowRoot?.querySelector(".toolbar"))?.addEventListener("click", this.#handleToolbarClick);
+			(this.shadowRoot?.querySelector(".gear"))?.addEventListener("click", this.#handleGearClick);
 		}
 		disconnectedCallback() {
 			this.removeEventListener(eventName("file-download"), this.#handleRowDownload);
 			this.removeEventListener(eventName("status"), this.#handleStatus);
-			this.shadowRoot?.querySelector(".toolbar")?.removeEventListener("click", this.#handleToolbarClick);
-			this.shadowRoot?.querySelector(".gear")?.removeEventListener("click", this.#handleGearClick);
+			(this.shadowRoot?.querySelector(".toolbar"))?.removeEventListener("click", this.#handleToolbarClick);
+			(this.shadowRoot?.querySelector(".gear"))?.removeEventListener("click", this.#handleGearClick);
+		}
+		setLayout(layout) {
+			this.setAttribute("layout", layout);
+		}
+		get layout() {
+			return this.getAttribute("layout") === "landscape" ? "landscape" : "portrait";
 		}
 		setSummary(text) {
 			if (this.#summary) this.#summary.textContent = text;
@@ -1912,7 +1996,7 @@
 			if (!this.#auth) return;
 			const channel = state.channel ?? "fsa";
 			if (channel === "none") {
-				this.#auth.textContent = "此浏览器不支持归档目录";
+				this.#auth.textContent = "此环境不支持归档目录";
 				this.#auth.removeAttribute("data-ok");
 				return;
 			}
@@ -1948,7 +2032,7 @@
 			}
 			if (this.#totalLoaded) {
 				const size = state.total > 0 ? `${formatBytes(state.loaded)} / ${formatBytes(state.total)}` : formatBytes(state.loaded);
-				this.#totalLoaded.textContent = `${state.sourceLabel ? `${state.sourceLabel} · ` : ""}${size}`;
+				this.#totalLoaded.textContent = state.sourceLabel ? `${state.sourceLabel} · ${size}` : size;
 			}
 			if (this.#totalSpeed) this.#totalSpeed.textContent = state.speedLabel;
 		}
@@ -2349,6 +2433,7 @@
 		const activeTasks = new Map();
 		const totalMeter = new SpeedMeter();
 		let lastTotalAt = 0;
+		const dockLike = container;
 		function refreshTotal(force = false) {
 			const now = Date.now();
 			if (!force && now - lastTotalAt < 500) return;
@@ -2365,12 +2450,18 @@
 			}
 			const active = activeTasks.size > 0;
 			const speed = active ? totalMeter.push(loaded) : 0;
+			const speedLabel = active ? formatSpeed(speed) : "";
 			panel.setTotal({
 				active,
 				loaded,
 				total,
-				speedLabel: active ? formatSpeed(speed) : "",
+				speedLabel,
 				sourceLabel: formatSourceLabel(browserCount, aria2Count)
+			});
+			dockLike.setDownloadState?.({
+				active,
+				percent: total > 0 ? Math.min(100, Math.round(loaded / total * 100)) : 0,
+				speedLabel
 			});
 		}
 		function trackTask(fileId, loaded, total, source = "browser") {
