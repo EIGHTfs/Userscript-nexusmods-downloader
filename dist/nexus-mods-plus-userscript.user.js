@@ -25,6 +25,52 @@
 	function rootAttr(name) {
 		return `data-nmd-${name}`;
 	}
+	var TOKENS = {
+		"bg-base": "#14141a",
+		"bg-panel": "#1a1a22",
+		"bg-row": "#1e1e27",
+		"bg-raised": "#262631",
+		"bg-hover": "#2b2b38",
+		border: "#2e2e39",
+		"border-strong": "#3d3d4b",
+		text: "#e9e7e4",
+		"text-muted": "#8d8d9a",
+		"text-dim": "#6d6d79",
+		accent: "#d98b3a",
+		"accent-hover": "#e8a350",
+		"accent-soft": "rgba(217, 139, 58, 0.16)",
+		"on-accent": "#1a1206",
+		success: "#52b788",
+		warn: "#e5a54b",
+		danger: "#e57373",
+		"radius-sm": "6px",
+		"radius-md": "10px",
+		"radius-lg": "14px",
+		gap: "8px",
+		"gap-sm": "6px",
+		"pad": "12px",
+		"panel-width": "440px",
+		"panel-max-height": "72vh",
+		"fab-size": "48px",
+		"shadow-panel": "0 18px 44px rgba(0, 0, 0, 0.58)",
+		"shadow-fab": "0 6px 18px rgba(0, 0, 0, 0.45)",
+		"shadow-fab-hover": "0 10px 26px rgba(0, 0, 0, 0.55)",
+		"font-body": "13px/1.5 system-ui, -apple-system, \"Segoe UI\", \"Noto Sans SC\", sans-serif",
+		"font-size-sm": "12px",
+		"font-size-xs": "11px"
+	};
+	function cssVarName(name) {
+		return `--nmd-${name}`;
+	}
+	function ref(name) {
+		return `var(${cssVarName(name)}, ${TOKENS[name]})`;
+	}
+	function installTokens() {
+		const declarations = Object.keys(TOKENS).map((name) => `${cssVarName(name)}: ${TOKENS[name]};`).join("\n  ");
+		const styleElement = document.createElement("style");
+		styleElement.textContent = `:root {\n  ${declarations}\n}`;
+		document.head.append(styleElement);
+	}
 	var DOCK_TEMPLATE = document.createElement("template");
 	DOCK_TEMPLATE.innerHTML = `
   <style>
@@ -33,50 +79,85 @@
       right: 24px;
       bottom: 24px;
       z-index: 2147483000;
-      font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
-      /* 宿主页面主题穿透 shadow 边界，跟随站点色；拿不到就用默认值 */
-      color: var(--nmd-text, #e8e6e3);
+      font: ${ref("font-body")};
+      color: ${ref("text")};
     }
     /* 组件内部给 :host 设了 display 的话，必须补这条，否则 hidden 属性会失效 */
     :host([hidden]) { display: none; }
 
     #fab {
-      width: 48px;
-      height: 48px;
+      width: ${ref("fab-size")};
+      height: ${ref("fab-size")};
+      padding: 0;
       border-radius: 50%;
-      border: 1px solid var(--nmd-border, #3a3a42);
-      background: var(--nmd-surface, #1b1b20);
+      border: 1px solid ${ref("border-strong")};
+      background: linear-gradient(150deg, ${ref("bg-raised")}, ${ref("bg-panel")} 70%);
+      box-shadow: ${ref("shadow-fab")};
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
-      transition: transform 0.15s ease, background 0.15s ease;
+      transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
     }
-    #fab:hover { transform: translateY(-1px); }
-    #fab:focus-visible { outline: 2px solid var(--nmd-accent, #da8e35); outline-offset: 2px; }
-    #fab span {
+    #fab:hover {
+      transform: translateY(-2px);
+      box-shadow: ${ref("shadow-fab-hover")};
+      border-color: ${ref("accent")};
+    }
+    #fab:active { transform: translateY(0); }
+    #fab:focus-visible {
+      outline: 2px solid ${ref("accent")};
+      outline-offset: 3px;
+    }
+
+    /* 图标用纯 CSS 画，省掉一份 svg 资源；两个圆点暗示「下载」的双向箭头 */
+    .glyph {
       width: 18px;
       height: 18px;
-      border-radius: 4px;
-      background: var(--nmd-accent, #da8e35);
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, ${ref("accent-hover")}, ${ref("accent")} 70%);
+      box-shadow: inset 0 -2px 4px rgba(0, 0, 0, 0.35);
+    }
+    :host([open]) #fab { border-color: ${ref("accent")}; }
+    :host([open]) .glyph {
+      background: radial-gradient(circle at 35% 30%, ${ref("bg-raised")}, ${ref("bg-panel")} 70%);
+      box-shadow: inset 0 0 0 2px ${ref("accent")};
     }
 
     #panel {
       position: absolute;
       right: 0;
-      bottom: 60px;
-      width: var(--nmd-panel-width, 360px);
-      max-height: var(--nmd-panel-max-height, 70vh);
-      overflow: auto;
-      border-radius: 12px;
-      border: 1px solid var(--nmd-border, #3a3a42);
-      background: var(--nmd-surface, #1b1b20);
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+      bottom: calc(${ref("fab-size")} + 12px);
+      width: ${ref("panel-width")};
+      max-height: ${ref("panel-max-height")};
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border-radius: ${ref("radius-lg")};
+      border: 1px solid ${ref("border-strong")};
+      background: ${ref("bg-panel")};
+      box-shadow: ${ref("shadow-panel")};
+      /* 面板自己淡入一下，避免「啪」地出现；keyframes 名在 shadow 内是局部的，不会和页面撞 */
+      animation: panel-in 0.14s ease-out;
     }
+    #panel[hidden] { display: none; }
+    @keyframes panel-in {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* shadow 内的滚动条也得自己管，否则在深色页面上是一条扎眼的白条 */
+    #panel::-webkit-scrollbar { width: 8px; }
+    #panel::-webkit-scrollbar-thumb {
+      background: ${ref("border-strong")};
+      border-radius: 4px;
+    }
+    #panel::-webkit-scrollbar-track { background: transparent; }
+
+    :host([open]) #panel { display: flex; }
   </style>
   <button id="fab" part="fab" type="button" aria-expanded="false" aria-controls="panel" aria-label="打开下载面板">
-    <span aria-hidden="true"></span>
+    <span class="glyph" aria-hidden="true"></span>
   </button>
   <div id="panel" part="panel" role="region" aria-label="下载面板" hidden>
     <slot></slot>
@@ -162,6 +243,7 @@
 		document.documentElement.setAttribute(rootAttr("booted"), "1");
 	}
 	function boot() {
+		installTokens();
 		installGuardStyle();
 		mountDock();
 	}

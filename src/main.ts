@@ -7,6 +7,7 @@
 import './components/dock';
 import { rootAttr, tag } from './core/brand';
 import { installGuardStyle } from './ui/guard-style';
+import { installTokens } from './ui/tokens';
 
 /** 页面类型：暂时只看是不是 N 网站点内，后续按视图（详情/列表）再细分 */
 function isNexusModsPage(): boolean {
@@ -23,6 +24,7 @@ function mountDock(): void {
 }
 
 function boot(): void {
+  installTokens();
   installGuardStyle();
   mountDock();
 }

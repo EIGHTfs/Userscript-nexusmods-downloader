@@ -1,4 +1,5 @@
 import { eventName, tag } from '../core/brand';
+import { ref } from '../ui/tokens';
 
 /**
  * `<nmp-dock>`：悬浮球 + 面板容器。
@@ -9,6 +10,8 @@ import { eventName, tag } from '../core/brand';
  *
  * 状态放在**属性**上而不是私有字段：`open` 需要能被外部脚本和 CSS 看到
  * （`:host([open])` 直接控制样式），也便于刷新后由外层恢复。
+ *
+ * 颜色尺寸全部走设计令牌，外部覆盖 :root 上的同名 CSS 变量即可换主题。
  */
 
 /** 结构一次性建好，之后只改属性，不重建 shadow 树（重建会把焦点丢掉） */
@@ -20,50 +23,85 @@ DOCK_TEMPLATE.innerHTML = `
       right: 24px;
       bottom: 24px;
       z-index: 2147483000;
-      font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
-      /* 宿主页面主题穿透 shadow 边界，跟随站点色；拿不到就用默认值 */
-      color: var(--nmd-text, #e8e6e3);
+      font: ${ref('font-body')};
+      color: ${ref('text')};
     }
     /* 组件内部给 :host 设了 display 的话，必须补这条，否则 hidden 属性会失效 */
     :host([hidden]) { display: none; }
 
     #fab {
-      width: 48px;
-      height: 48px;
+      width: ${ref('fab-size')};
+      height: ${ref('fab-size')};
+      padding: 0;
       border-radius: 50%;
-      border: 1px solid var(--nmd-border, #3a3a42);
-      background: var(--nmd-surface, #1b1b20);
+      border: 1px solid ${ref('border-strong')};
+      background: linear-gradient(150deg, ${ref('bg-raised')}, ${ref('bg-panel')} 70%);
+      box-shadow: ${ref('shadow-fab')};
       cursor: pointer;
       display: flex;
       align-items: center;
       justify-content: center;
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
-      transition: transform 0.15s ease, background 0.15s ease;
+      transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
     }
-    #fab:hover { transform: translateY(-1px); }
-    #fab:focus-visible { outline: 2px solid var(--nmd-accent, #da8e35); outline-offset: 2px; }
-    #fab span {
+    #fab:hover {
+      transform: translateY(-2px);
+      box-shadow: ${ref('shadow-fab-hover')};
+      border-color: ${ref('accent')};
+    }
+    #fab:active { transform: translateY(0); }
+    #fab:focus-visible {
+      outline: 2px solid ${ref('accent')};
+      outline-offset: 3px;
+    }
+
+    /* 图标用纯 CSS 画，省掉一份 svg 资源；两个圆点暗示「下载」的双向箭头 */
+    .glyph {
       width: 18px;
       height: 18px;
-      border-radius: 4px;
-      background: var(--nmd-accent, #da8e35);
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, ${ref('accent-hover')}, ${ref('accent')} 70%);
+      box-shadow: inset 0 -2px 4px rgba(0, 0, 0, 0.35);
+    }
+    :host([open]) #fab { border-color: ${ref('accent')}; }
+    :host([open]) .glyph {
+      background: radial-gradient(circle at 35% 30%, ${ref('bg-raised')}, ${ref('bg-panel')} 70%);
+      box-shadow: inset 0 0 0 2px ${ref('accent')};
     }
 
     #panel {
       position: absolute;
       right: 0;
-      bottom: 60px;
-      width: var(--nmd-panel-width, 360px);
-      max-height: var(--nmd-panel-max-height, 70vh);
-      overflow: auto;
-      border-radius: 12px;
-      border: 1px solid var(--nmd-border, #3a3a42);
-      background: var(--nmd-surface, #1b1b20);
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+      bottom: calc(${ref('fab-size')} + 12px);
+      width: ${ref('panel-width')};
+      max-height: ${ref('panel-max-height')};
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      border-radius: ${ref('radius-lg')};
+      border: 1px solid ${ref('border-strong')};
+      background: ${ref('bg-panel')};
+      box-shadow: ${ref('shadow-panel')};
+      /* 面板自己淡入一下，避免「啪」地出现；keyframes 名在 shadow 内是局部的，不会和页面撞 */
+      animation: panel-in 0.14s ease-out;
     }
+    #panel[hidden] { display: none; }
+    @keyframes panel-in {
+      from { opacity: 0; transform: translateY(6px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+
+    /* shadow 内的滚动条也得自己管，否则在深色页面上是一条扎眼的白条 */
+    #panel::-webkit-scrollbar { width: 8px; }
+    #panel::-webkit-scrollbar-thumb {
+      background: ${ref('border-strong')};
+      border-radius: 4px;
+    }
+    #panel::-webkit-scrollbar-track { background: transparent; }
+
+    :host([open]) #panel { display: flex; }
   </style>
   <button id="fab" part="fab" type="button" aria-expanded="false" aria-controls="panel" aria-label="打开下载面板">
-    <span aria-hidden="true"></span>
+    <span class="glyph" aria-hidden="true"></span>
   </button>
   <div id="panel" part="panel" role="region" aria-label="下载面板" hidden>
     <slot></slot>

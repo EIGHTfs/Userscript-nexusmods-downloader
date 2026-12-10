@@ -22,17 +22,15 @@ describe('前缀集中在一处', () => {
     expect(rootAttr('booted')).toBe(`data-${PREFIX}-booted`);
   });
 
-  it('除 brand.ts 外，源码里没有硬编码的前缀字面量', () => {
+  it('除 brand.ts 外，源码里没有硬编码的前缀字面量（注释也算）', () => {
     // 这条守的是「改前缀只改一处」这个承诺。旧版把前缀散在几十个选择器里，
-    // 换前缀得全仓替换、漏一处就和别的脚本撞；现在只要有人写了 `'nmd-…'`
-    // 这种字面量，这里立刻红。
+    // 换前缀得全仓替换、漏一处就和别的脚本撞。注释也一并查：
+    // 注释里写死的示例不会跟着常量改，留着就是将来的错误文档。
     const offenders: string[] = [];
     for (const file of listSourceFiles(SOURCE_ROOT)) {
       if (file.endsWith('brand.ts')) continue;
       const text = readFileSync(file, 'utf8');
-      // 前缀紧跟着 - 或 . 才算硬编码；单独出现（比如注释里提一句）不算
-      const hardcoded = new RegExp(`['"\`]${PREFIX}[-.]`);
-      if (hardcoded.test(text)) offenders.push(file.slice(SOURCE_ROOT.length));
+      if (new RegExp(`${PREFIX}[-.]`).test(text)) offenders.push(file.slice(SOURCE_ROOT.length));
     }
     expect(offenders).toEqual([]);
   });
