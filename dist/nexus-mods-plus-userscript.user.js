@@ -1033,24 +1033,41 @@
 		return segmentBytes;
 	}
 	async function downloadToFolder(root, plan, hooks = {}) {
-		const fileHandle = await (await ensureDirectory(root, plan.directoryPath)).getFileHandle(plan.fileName, { create: true });
-		const totalBytes = plan.totalBytes && plan.totalBytes > 0 ? plan.totalBytes : 0;
-		if (!totalBytes) {
-			const response = await fetchSegment(plan.url, null, hooks.signal);
-			if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
-			const written = await writeSegment(fileHandle, 0, response.body, hooks, 0, 0);
+		const directory = await ensureDirectory(root, plan.directoryPath);
+		const fileHandle = await directory.getFileHandle(plan.fileName, { create: true });
+		const totalFromResponse = (response) => {
+			const range = /bytes\s+\d+-\d+\/(\d+)/i.exec(response.headers.get("content-range") ?? "");
+			if (range) return Number.parseInt(range[1], 10) || 0;
+			const length = Number.parseInt(response.headers.get("content-length") ?? "", 10);
+			return Number.isFinite(length) ? length : 0;
+		};
+		const finalize = async (writtenBytes, total, segmentCount) => {
+			if (writtenBytes <= 0) {
+				await directory.removeEntry(plan.fileName).catch(() => void 0);
+				throw new Error("下载内容为空（0 字节），已删除空文件");
+			}
+			const complete = total > 0 ? writtenBytes >= total : true;
+			if (!complete) throw new Error(`下载不完整（${writtenBytes} / ${total} 字节），可重试续传`);
 			return {
 				fileName: plan.fileName,
-				bytesWritten: written,
-				segments: 1
+				bytesWritten: writtenBytes,
+				segments: segmentCount,
+				complete
 			};
+		};
+		const planTotal = plan.totalBytes && plan.totalBytes > 0 ? plan.totalBytes : 0;
+		if (!planTotal) {
+			const response = await fetchSegment(plan.url, null, hooks.signal);
+			if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
+			const total = totalFromResponse(response);
+			return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total), total, 1);
 		}
-		const segmentBytes = effectiveSegmentBytes(totalBytes);
+		const segmentBytes = effectiveSegmentBytes(planTotal);
 		const existingFile = await fileHandle.getFile().catch(() => null);
-		let written = Math.min(existingFile?.size ?? 0, totalBytes);
-		if (written > 0) hooks.onProgress?.(written, totalBytes);
+		let written = Math.min(existingFile?.size ?? 0, planTotal);
+		let totalBytes = planTotal;
+		hooks.onProgress?.(written, totalBytes);
 		let segments = 0;
-		hooks.onProgress?.(0, totalBytes);
 		for (;;) {
 			hooks.signal?.throwIfAborted();
 			await waitWhileHidden(hooks.signal);
@@ -1059,29 +1076,20 @@
 			const response = await fetchSegment(plan.url, range, hooks.signal);
 			if (response.status !== 206) {
 				if (response.status === 200) {
-					const whole = await writeSegment(fileHandle, 0, response.body, hooks, 0, totalBytes);
-					return {
-						fileName: plan.fileName,
-						bytesWritten: whole,
-						segments: 1
-					};
+					const total = totalFromResponse(response);
+					return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total), total, 1);
 				}
 				throw new Error(`下载失败：HTTP ${response.status}`);
 			}
+			const serverTotal = totalFromResponse(response);
+			if (serverTotal > 0 && serverTotal !== totalBytes) totalBytes = serverTotal;
 			const got = await writeSegment(fileHandle, range.start, response.body, hooks, written, totalBytes);
 			if (got === 0) break;
 			written += got;
 			segments += 1;
 			hooks.onProgress?.(written, totalBytes);
 		}
-		return {
-			fileName: plan.fileName,
-			bytesWritten: written,
-			segments
-		};
-	}
-	function canUseFileSystemAccess(view = window) {
-		return typeof view.showDirectoryPicker === "function";
+		return finalize(written, totalBytes, segments);
 	}
 	async function downloadWithoutArchive(url, fileName) {
 		if (!url) return {
@@ -1171,6 +1179,98 @@
 			};
 			GM_download(request);
 		});
+	}
+	function realWindow() {
+		if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
+		return window;
+	}
+	function canPickDirectory(view = realWindow()) {
+		return typeof view.showDirectoryPicker === "function";
+	}
+	function pickerApi(view = realWindow()) {
+		const candidate = view.showDirectoryPicker;
+		if (typeof candidate !== "function") return null;
+		return candidate.bind(view);
+	}
+	var DB_NAME = "archive";
+	var DB_VERSION = 1;
+	var STORE = "handles";
+	var KEY = "root";
+	function openDatabase() {
+		const indexedDb = realWindow().indexedDB;
+		if (!indexedDb) return Promise.resolve(null);
+		return new Promise((resolve) => {
+			let request;
+			try {
+				request = indexedDb.open(DB_NAME, DB_VERSION);
+			} catch {
+				resolve(null);
+				return;
+			}
+			const openRequest = request;
+			openRequest.onupgradeneeded = () => {
+				const database = openRequest.result;
+				if (!database.objectStoreNames?.contains?.(STORE)) database.createObjectStore(STORE);
+			};
+			openRequest.onsuccess = () => resolve(openRequest.result);
+			openRequest.onerror = () => resolve(null);
+		});
+	}
+	async function saveRootHandle(handle) {
+		const database = await openDatabase();
+		if (!database) return false;
+		try {
+			await new Promise((resolve, reject) => {
+				const transaction = database.transaction(STORE, "readwrite");
+				const request = transaction.objectStore(STORE).put(handle, KEY);
+				request.onsuccess = () => void 0;
+				transaction.oncomplete = () => resolve();
+				transaction.onerror = () => reject(new Error("写入目录句柄失败"));
+			});
+			return true;
+		} catch {
+			return false;
+		} finally {
+			database.close();
+		}
+	}
+	async function loadRootHandle() {
+		const database = await openDatabase();
+		if (!database) return null;
+		try {
+			return await new Promise((resolve) => {
+				const request = database.transaction(STORE, "readonly").objectStore(STORE).get(KEY);
+				request.onsuccess = () => resolve(request.result ?? null);
+				request.onerror = () => resolve(null);
+			});
+		} catch {
+			return null;
+		} finally {
+			database.close();
+		}
+	}
+	async function clearRootHandle() {
+		const database = await openDatabase();
+		if (!database) return;
+		try {
+			await new Promise((resolve) => {
+				const transaction = database.transaction(STORE, "readwrite");
+				const request = transaction.objectStore(STORE).delete(KEY);
+				request.onsuccess = () => void 0;
+				transaction.oncomplete = () => resolve();
+				transaction.onerror = () => resolve();
+			});
+		} finally {
+			database.close();
+		}
+	}
+	async function hasRootPermission(handle) {
+		try {
+			if (typeof handle.queryPermission !== "function") return false;
+			return await handle.queryPermission({ mode: "readwrite" }) === "granted";
+		} catch {
+			return false;
+		}
 	}
 	var ROW_TEMPLATE = document.createElement("template");
 	ROW_TEMPLATE.innerHTML = `
@@ -2002,10 +2102,6 @@
 		return title || text;
 	}
 	var cachedDirectory = null;
-	function realWindow() {
-		if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
-		return window;
-	}
 	function describeError(error) {
 		if (error instanceof DownloadUrlError) return error.message;
 		const code = error?.code;
@@ -2033,11 +2129,15 @@
 		const context = parsed;
 		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
 		const downloadFile = deps.downloadFile ?? downloadToFolder;
-		const pickDirectory = deps.pickDirectory ?? (() => realWindow().showDirectoryPicker({
-			id: scopedId("archive"),
-			mode: "readwrite"
-		}));
-		const archiveChannel = canUseFileSystemAccess(realWindow()) ? "fsa" : hasGmDownloadApi() ? "gm" : "none";
+		const pickDirectory = deps.pickDirectory ?? (() => {
+			const picker = pickerApi();
+			if (!picker) throw new Error("此浏览器不支持选择目录");
+			return picker({
+				id: scopedId("archive"),
+				mode: "readwrite"
+			});
+		});
+		const archiveChannel = canPickDirectory() ? "fsa" : hasGmDownloadApi() ? "gm" : "none";
 		const panel = document.createElement(tag("panel"));
 		container.append(panel);
 		let currentFiles = [];
@@ -2096,11 +2196,22 @@
 				panel.setStatus(describeError(error), "error");
 			}
 		}
+		async function restoreDirectory() {
+			if (archiveChannel !== "fsa" || cachedDirectory) return;
+			const handle = await loadRootHandle();
+			if (!handle) return;
+			if (await hasRootPermission(handle)) {
+				cachedDirectory = handle;
+				syncAuthState();
+			}
+		}
 		async function ensureDirectory() {
 			if (cachedDirectory) return true;
-			panel.setStatus("请选择归档目录（只需授权一次，刷新后需重新选择）");
+			panel.setStatus("请选择归档目录（只需授权一次，之后自动复用）");
 			try {
-				cachedDirectory = await pickDirectory();
+				const handle = await pickDirectory();
+				cachedDirectory = handle;
+				saveRootHandle(handle);
 				syncAuthState();
 				return true;
 			} catch (error) {
@@ -2130,7 +2241,8 @@
 					const result = await downloadFile(cachedDirectory, {
 						url,
 						directoryPath: folderPrefix,
-						fileName
+						fileName,
+						totalBytes: file.sizeInBytes || void 0
 					}, { onProgress: (done, total) => {
 						const percent = percentOf(done, total);
 						row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
@@ -2203,6 +2315,7 @@
 					return;
 				case "pair":
 					cachedDirectory = null;
+					await clearRootHandle();
 					syncAuthState();
 					await ensureDirectory();
 					return;
@@ -2228,6 +2341,7 @@
 			if (tool) handleTool(tool);
 		});
 		await reload();
+		restoreDirectory();
 		syncAuthState();
 		return {
 			reload,

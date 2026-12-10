@@ -7,8 +7,10 @@ import { imageBatchLimit, loadSettings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
 import { ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadToFolder } from '../channel/browser';
-import { canUseFileSystemAccess, downloadWithoutArchive } from '../channel/fallback';
+import { downloadWithoutArchive } from '../channel/fallback';
 import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
+import { clearRootHandle, hasRootPermission, loadRootHandle, saveRootHandle } from '../channel/handle-store';
+import { canPickDirectory, pickerApi } from '../core/safe-window';
 // 副作用导入：只写 `import type` 会被编译器擦掉，自定义元素就永远不会注册，
 // 于是 createElement 拿到的是 HTMLUnknownElement，调它的方法直接抛错。
 import '../components/panel';
@@ -49,20 +51,6 @@ export interface DetailController {
 
 /** 目录句柄只在本次会话内有效：FSA 句柄不能序列化进存储，刷新后需要重新授权 */
 let cachedDirectory: FileSystemDirectoryHandle | null = null;
-
-/**
- * 页面真实的 window。
- *
- * 油猴在 @grant 非 none 时把脚本跑在隔离环境里，那里的 window 是个代理对象，
- * File System Access 这类页面级 API 拿不到（表现为调用 undefined 或静默失败）。
- * unsafeWindow 才是页面自己的 window，FSA 操作必须从它取。
- */
-function realWindow(): Window & typeof globalThis {
-  if (typeof unsafeWindow !== 'undefined' && unsafeWindow) {
-    return unsafeWindow as unknown as Window & typeof globalThis;
-  }
-  return window;
-}
 
 /** 错误码 → 用户能照着做的提示 */
 function describeError(error: unknown): string {
@@ -107,8 +95,12 @@ export async function mountDetailPanel(
   const downloadFile = deps.downloadFile ?? downloadToFolder;
   const pickDirectory =
     deps.pickDirectory ??
-    // 必须从页面真实 window 取：沙箱里的 window 上拿不到 FSA（旧实现踩过这个坑）
-    (() => realWindow().showDirectoryPicker({ id: scopedId('archive'), mode: 'readwrite' }));
+    // 必须用绑定过真实 window 的选择器：直接调会抛 Illegal invocation
+    (() => {
+      const picker = pickerApi();
+      if (!picker) throw new Error('此浏览器不支持选择目录');
+      return picker({ id: scopedId('archive'), mode: 'readwrite' });
+    });
 
   /**
    * 三档归档能力，判定顺序不能变：
@@ -116,7 +108,7 @@ export async function mountDetailPanel(
    *   gm   —— 手机与 Firefox 唯一可行：靠 GM_download 的 name 带子目录
    *   none —— 两条都没有：只能普通下载，界面上必须如实说明
    */
-  const archiveChannel: 'fsa' | 'gm' | 'none' = canUseFileSystemAccess(realWindow())
+  const archiveChannel: 'fsa' | 'gm' | 'none' = canPickDirectory()
     ? 'fsa'
     : hasGmDownloadApi()
       ? 'gm'
@@ -196,12 +188,34 @@ export async function mountDetailPanel(
     }
   }
 
+  /**
+   * 启动时恢复上次授权的目录。
+   *
+   * 只用 queryPermission（不弹窗）：刷新后用户不一定还处在手势里，
+   * requestPermission 在这里调用必失败。权限失效就保持「未授权」，等他点一次。
+   */
+  async function restoreDirectory(): Promise<void> {
+    if (archiveChannel !== 'fsa' || cachedDirectory) return;
+    const handle = await loadRootHandle();
+    if (!handle) return;
+    if (await hasRootPermission(handle)) {
+      cachedDirectory = handle;
+      syncAuthState();
+    }
+  }
+
   /** 首次下载或换目录都要走这里；用户主动取消不算失败 */
   async function ensureDirectory(): Promise<boolean> {
+    // 已有的句柄在启动时已确认过权限，这里不再重复查询——
+    // 查询虽不弹窗但要 await，多一次就会多消耗一点用户手势的窗口期
     if (cachedDirectory) return true;
-    panel.setStatus('请选择归档目录（只需授权一次，刷新后需重新选择）');
+
+    panel.setStatus('请选择归档目录（只需授权一次，之后自动复用）');
     try {
-      cachedDirectory = await pickDirectory();
+      const handle = await pickDirectory();
+      cachedDirectory = handle;
+      // 落库失败不影响本次下载，只是刷新后要重选；所以不 await 也不报错
+      void saveRootHandle(handle);
       syncAuthState();
       return true;
     } catch (error) {
@@ -233,7 +247,13 @@ export async function mountDetailPanel(
         panel.setStatus('正在下载…');
         const result = await downloadFile(
           cachedDirectory as FileSystemDirectoryHandle,
-          { url, directoryPath: folderPrefix, fileName },
+          {
+            url,
+            directoryPath: folderPrefix,
+            fileName,
+            // 不传总大小的话通道只能「一次 GET 到底」：分段、续传、进度全部失效
+            totalBytes: file.sizeInBytes || undefined,
+          },
           {
             onProgress: (done, total) => {
               const percent = percentOf(done, total);
@@ -242,6 +262,7 @@ export async function mountDetailPanel(
             },
           },
         );
+        // 能走到这里说明通道已确认写满：0 字节与残缺都会在通道内抛错
         markDownloaded(file.fileId);
         row?.setAttribute('state', 'done');
         renderRows(currentFiles);
@@ -315,8 +336,9 @@ export async function mountDetailPanel(
         await downloadImages();
         return;
       case 'pair':
-        // 主动换目录：清掉旧句柄再选，用于「换盘 / 换机器」
+        // 主动换目录：清掉旧句柄与库里的记录再选，用于「换盘 / 换机器」
         cachedDirectory = null;
+        await clearRootHandle();
         syncAuthState();
         await ensureDirectory();
         return;
@@ -348,6 +370,8 @@ export async function mountDetailPanel(
   });
 
   await reload();
+  // 恢复上次授权的目录（不阻塞首屏：面板先显示文件列表，句柄在后台恢复）
+  void restoreDirectory();
   syncAuthState();
   return { reload, files: () => currentFiles, panel };
 }

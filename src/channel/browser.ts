@@ -37,6 +37,13 @@ export interface DownloadResult {
   bytesWritten: number;
   /** 实际切了几段，便于日志与排查 */
   segments: number;
+  /**
+   * 是否真的下完整了。
+   *
+   * 服务器提前断开时 written 会小于 total，此时**绝不能**让调用方当成成功：
+   * 半截 zip 被标成已下载，用户解压才发现损坏，而且不会再下第二次。
+   */
+  complete: boolean;
 }
 
 /** 逐级取（必要时建）目录；路径里的空段会被忽略，所以 "a//b/" 与 "a/b" 等价 */
@@ -174,24 +181,52 @@ export async function downloadToFolder(
   const directory = await ensureDirectory(root, plan.directoryPath);
   const fileHandle = await directory.getFileHandle(plan.fileName, { create: true });
 
+  /** 响应头里的总长度优先于接口值：接口可能过时（mod 更新后文件大小变了） */
+  const totalFromResponse = (response: Response): number => {
+    const range = /bytes\s+\d+-\d+\/(\d+)/i.exec(response.headers.get('content-range') ?? '');
+    if (range) return Number.parseInt(range[1], 10) || 0;
+    const length = Number.parseInt(response.headers.get('content-length') ?? '', 10);
+    return Number.isFinite(length) ? length : 0;
+  };
+
+  /**
+   * 收尾：0 字节必须删掉、残缺必须报错。
+   *
+   * 服务器提前断开时如果照常返回，半截 zip 会被当成已下载，
+   * 用户解压才发现损坏、而且不会再下第二次 —— 这条判断是数据正确性的底线。
+   */
+  const finalize = async (writtenBytes: number, total: number, segmentCount: number): Promise<DownloadResult> => {
+    if (writtenBytes <= 0) {
+      await directory.removeEntry(plan.fileName).catch(() => undefined);
+      throw new Error('下载内容为空（0 字节），已删除空文件');
+    }
+    const complete = total > 0 ? writtenBytes >= total : true;
+    if (!complete) {
+      throw new Error(`下载不完整（${writtenBytes} / ${total} 字节），可重试续传`);
+    }
+    return { fileName: plan.fileName, bytesWritten: writtenBytes, segments: segmentCount, complete };
+  };
+
   // 拿不到总大小时不分段：Range 需要终点，未知长度只能一次连续请求
-  const totalBytes = plan.totalBytes && plan.totalBytes > 0 ? plan.totalBytes : 0;
-  if (!totalBytes) {
+  const planTotal = plan.totalBytes && plan.totalBytes > 0 ? plan.totalBytes : 0;
+  if (!planTotal) {
     const response = await fetchSegment(plan.url, null, hooks.signal);
     if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
-    const written = await writeSegment(fileHandle, 0, response.body, hooks, 0, 0);
-    return { fileName: plan.fileName, bytesWritten: written, segments: 1 };
+    const total = totalFromResponse(response);
+    const written = await writeSegment(fileHandle, 0, response.body, hooks, 0, total);
+    return finalize(written, total, 1);
   }
 
-  const segmentBytes = effectiveSegmentBytes(totalBytes);
+  const segmentBytes = effectiveSegmentBytes(planTotal);
   // 续传起点以磁盘实际大小为准（旧实现 resolveResumeState 的做法）：
   // 记录可能落后于磁盘，磁盘大小不会骗人；文件不存在时 getFile() 抛错，按 0 处理
   const existingFile = await fileHandle.getFile().catch(() => null);
-  let written = Math.min(existingFile?.size ?? 0, totalBytes);
-  if (written > 0) hooks.onProgress?.(written, totalBytes);
+  let written = Math.min(existingFile?.size ?? 0, planTotal);
+  let totalBytes = planTotal;
+  // 先报一次起点：续传时从已有进度开始，新下载从 0 开始
+  hooks.onProgress?.(written, totalBytes);
   let segments = 0;
 
-  hooks.onProgress?.(0, totalBytes);
   for (;;) {
     hooks.signal?.throwIfAborted();
     // 切到后台就等回前台再继续：段边界是最安全的暂停点（当前段已落盘，进度不丢）
@@ -203,11 +238,16 @@ export async function downloadToFolder(
     if (response.status !== 206) {
       // 服务器不理 Range：这条 URL 只能整取，退化成一次连续下载
       if (response.status === 200) {
-        const whole = await writeSegment(fileHandle, 0, response.body, hooks, 0, totalBytes);
-        return { fileName: plan.fileName, bytesWritten: whole, segments: 1 };
+        const total = totalFromResponse(response);
+        const whole = await writeSegment(fileHandle, 0, response.body, hooks, 0, total);
+        return finalize(whole, total, 1);
       }
       throw new Error(`下载失败：HTTP ${response.status}`);
     }
+
+    // 服务器给的总长更可信：接口值可能过时，以它为准重算分段
+    const serverTotal = totalFromResponse(response);
+    if (serverTotal > 0 && serverTotal !== totalBytes) totalBytes = serverTotal;
 
     const got = await writeSegment(fileHandle, range.start, response.body, hooks, written, totalBytes);
     if (got === 0) break;
@@ -216,5 +256,5 @@ export async function downloadToFolder(
     hooks.onProgress?.(written, totalBytes);
   }
 
-  return { fileName: plan.fileName, bytesWritten: written, segments };
+  return finalize(written, totalBytes, segments);
 }

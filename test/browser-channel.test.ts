@@ -30,7 +30,7 @@ function makeStream(chunks: number[]): ReadableStream<Uint8Array> {
   });
 }
 
-function makeStubs(options: { status: number; chunks: number[]; initialSize?: number }) {
+function makeStubs(options: { status: number; chunks: number[]; initialSize?: number; headers?: Record<string, string> }) {
   const calls: StubCalls = { fetches: [], seeks: [], writes: [], closes: 0, directories: [] };
   let fetchIndex = 0;
   const diskSize = options.initialSize ?? 0;
@@ -72,6 +72,8 @@ function makeStubs(options: { status: number; chunks: number[]; initialSize?: nu
     return {
       ok: options.status === 200 || options.status === 206,
       status: options.status,
+      // 通道会从响应头校正总长，桩也得给出 headers
+      headers: new Headers(options.headers ?? {}),
       body: makeStream(size > 0 ? [size] : []),
     };
   });
