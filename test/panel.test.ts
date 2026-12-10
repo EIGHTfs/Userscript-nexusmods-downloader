@@ -36,7 +36,7 @@ beforeEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('nmp-file-row 组件', () => {
+describe('file-row 组件', () => {
   it('已注册且标签名合法', () => {
     expect(ROW_TAG).toContain('-');
     expect(customElements.get(ROW_TAG)).toBeDefined();
@@ -115,7 +115,7 @@ describe('nmp-file-row 组件', () => {
   });
 });
 
-describe('nmp-panel 组件', () => {
+describe('panel 组件', () => {
   it('按文件列表渲染对应行数', () => {
     const panel = createPanel(SAMPLE);
     expect(panel.shadowRoot?.querySelectorAll(ROW_TAG).length).toBe(2);

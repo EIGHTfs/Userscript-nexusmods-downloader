@@ -27,7 +27,7 @@ beforeEach(() => {
   document.body.innerHTML = '';
 });
 
-describe('nmp-dock 组件', () => {
+describe('dock 组件', () => {
   it('标签名是 kebab-case 且已注册', () => {
     expect(DOCK_TAG).toContain('-');
     expect(customElements.get(DOCK_TAG)).toBe(DockElement);

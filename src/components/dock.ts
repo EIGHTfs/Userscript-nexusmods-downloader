@@ -2,7 +2,7 @@ import { eventName, tag } from '../core/brand';
 import { ref } from '../ui/tokens';
 
 /**
- * `<nmp-dock>`：悬浮球 + 面板容器。
+ * 悬浮球 + 面板容器（自定义元素，标签名由 tag() 生成，注释里不写死具体名字）。
  *
  * 只负责「开合状态」，不碰任何业务数据 —— 面板内容由外层塞进 slot，
  * 点击只派发事件、改自己的 `open` 属性。这样它既能被这个脚本用，
@@ -28,6 +28,8 @@ DOCK_TEMPLATE.innerHTML = `
     }
     /* 组件内部给 :host 设了 display 的话，必须补这条，否则 hidden 属性会失效 */
     :host([hidden]) { display: none; }
+    /* 同上，作用于 shadow 内部元素：给了 display 的都得靠这条恢复 hidden 语义 */
+    [hidden] { display: none !important; }
 
     #fab {
       width: ${ref('fab-size')};
@@ -54,19 +56,17 @@ DOCK_TEMPLATE.innerHTML = `
       outline-offset: 3px;
     }
 
-    /* 图标用纯 CSS 画，省掉一份 svg 资源；两个圆点暗示「下载」的双向箭头 */
+    /* 图标用内联 svg：跨 shadow 引用不了外部 sprite，内联还能跟 currentColor 走 */
     .glyph {
-      width: 18px;
-      height: 18px;
-      border-radius: 50%;
-      background: radial-gradient(circle at 35% 30%, ${ref('accent-hover')}, ${ref('accent')} 70%);
-      box-shadow: inset 0 -2px 4px rgba(0, 0, 0, 0.35);
+      width: 20px;
+      height: 20px;
+      color: ${ref('accent')};
+      transition: color 0.18s ease, transform 0.18s ease;
     }
+    #fab:hover .glyph { color: ${ref('accent-hover')}; }
     :host([open]) #fab { border-color: ${ref('accent')}; }
-    :host([open]) .glyph {
-      background: radial-gradient(circle at 35% 30%, ${ref('bg-raised')}, ${ref('bg-panel')} 70%);
-      box-shadow: inset 0 0 0 2px ${ref('accent')};
-    }
+    /* 打开时图标收小一点，配合球体高亮表达「已展开」 */
+    :host([open]) .glyph { color: ${ref('accent-hover')}; transform: scale(0.86); }
 
     #panel {
       position: absolute;
@@ -101,7 +101,11 @@ DOCK_TEMPLATE.innerHTML = `
     :host([open]) #panel { display: flex; }
   </style>
   <button id="fab" part="fab" type="button" aria-expanded="false" aria-controls="panel" aria-label="打开下载面板">
-    <span class="glyph" aria-hidden="true"></span>
+    <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+      <polyline points="7 10 12 15 17 10" />
+      <line x1="12" y1="15" x2="12" y2="3" />
+    </svg>
   </button>
   <div id="panel" part="panel" role="region" aria-label="下载面板" hidden>
     <slot></slot>

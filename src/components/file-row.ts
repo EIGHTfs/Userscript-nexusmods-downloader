@@ -2,7 +2,8 @@ import { eventName, tag } from '../core/brand';
 import { ref } from '../ui/tokens';
 
 /**
- * `<nmp-file-row>`：单个文件一行 —— 标题、版本/体积、两个下载按钮、行内进度、已下载徽章。
+ * 单个文件一行：标题、版本/体积、两个下载按钮、行内进度、已下载徽章
+ * （自定义元素，标签名由 tag() 生成，注释里不写死具体名字）。
  *
  * 为什么不干脆在面板里拼字符串：进度是每秒都在变的东西，
  * 拼字符串就得整表重渲（还会丢焦点）；做成组件后只动自己这一行的一份 DOM。
@@ -28,6 +29,9 @@ ROW_TEMPLATE.innerHTML = `
       transition: background 0.14s ease;
     }
     :host([hidden]) { display: none; }
+    /* 组件里只要给元素设了 display（badge 是 inline-flex、progress 是 grid），
+       [hidden] 就不再隐藏它 —— 统一补一条兜底，以后新增元素也不用逐个记得 */
+    [hidden] { display: none !important; }
     :host(:hover) { background: ${ref('bg-row')}; }
     /* 已下载的整行压暗，扫一眼就知道不用再下 */
     :host([state="done"]) > div { opacity: 0.6; }
@@ -42,6 +46,9 @@ ROW_TEMPLATE.innerHTML = `
     }
     .badge {
       flex: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
       padding: 1px 7px;
       border-radius: 999px;
       font-size: ${ref('font-size-xs')};
@@ -85,6 +92,9 @@ ROW_TEMPLATE.innerHTML = `
 
     .actions { display: flex; gap: ${ref('gap-sm')}; align-items: center; }
     button {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
       padding: 5px 11px;
       border-radius: ${ref('radius-sm')};
       border: 1px solid ${ref('border-strong')};
@@ -96,6 +106,16 @@ ROW_TEMPLATE.innerHTML = `
       white-space: nowrap;
       cursor: pointer;
       transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    /* 图标跟着按钮文字色走：主按钮 hover 变深底时图标自动转成对比色 */
+    button svg {
+      flex: none;
+      width: 14px;
+      height: 14px;
+    }
+    .badge svg {
+      width: 11px;
+      height: 11px;
     }
     button:hover:not(:disabled) { background: ${ref('bg-hover')}; border-color: ${ref('accent')}; }
     button:focus-visible { outline: 2px solid ${ref('accent')}; outline-offset: 1px; }
@@ -110,12 +130,25 @@ ROW_TEMPLATE.innerHTML = `
     .download:hover:not(:disabled) { background: ${ref('accent')}; color: ${ref('on-accent')}; }
   </style>
   <div part="main">
-    <div class="title"><span class="name"></span><span class="badge" hidden>已下载</span></div>
+    <div class="title"><span class="name"></span><span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span></div>
     <div class="meta"><span class="version"></span><span class="size"></span></div>
   </div>
   <div class="actions" part="actions">
-    <button class="download" type="button">一键下载</button>
-    <button class="aria2" type="button">→ aria2</button>
+    <button class="download" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+        <polyline points="7 10 12 15 17 10" />
+        <line x1="12" y1="15" x2="12" y2="3" />
+      </svg>
+      <span>一键下载</span>
+    </button>
+    <button class="aria2" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="22" y1="2" x2="11" y2="13" />
+        <polygon points="22 2 15 22 11 13 2 9 22 2" />
+      </svg>
+      <span>aria2</span>
+    </button>
   </div>
   <div class="progress" part="progress" hidden>
     <div class="bar"><i></i></div>

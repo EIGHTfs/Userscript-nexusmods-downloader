@@ -10,6 +10,15 @@
  */
 export const PREFIX = 'nmd';
 
+/**
+ * 用过的旧前缀。
+ *
+ * 改名时把旧值追加进来，门禁会禁止它们再出现在代码与注释里。
+ * 为什么需要这份名单：门禁只能查「当前前缀」，而注释、测试标题、文档里
+ * 残留的旧前缀不会被任何自动替换改到 —— 它们会安静地变成错误的文档。
+ */
+export const RETIRED_PREFIXES = ['nmp'];
+
 /** 自定义元素标签名：必须 kebab-case 且含连字符 */
 export function tag(name: string): string {
   return `${PREFIX}-${name}`;

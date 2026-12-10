@@ -4,7 +4,7 @@ import { type FileRowElement, type FileRowInfo } from './file-row';
 import './file-row';
 
 /**
- * `<nmp-panel>`：下载面板 —— 顶部汇总 + 文件列表。
+ * 下载面板：顶部汇总 + 文件列表（自定义元素，标签名由 tag() 生成，注释里不写死具体名字）。
  *
  * 渲染策略：按 fileId 复用已有的行，只在文件集合真的变了时增删。
  * 整表重建会把正在动的进度条、焦点、滚动位置一起冲掉，而下载过程中
@@ -29,6 +29,8 @@ PANEL_TEMPLATE.innerHTML = `
       color: ${ref('text')};
     }
     :host([hidden]) { display: none; }
+    /* 同上：给了 display 的元素不补这条，hidden 属性会失效 */
+    [hidden] { display: none !important; }
 
     .head {
       display: flex;
