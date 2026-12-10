@@ -7,6 +7,9 @@ import { loadSettings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
 import { ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadToFolder } from '../channel/browser';
+// 副作用导入：只写 `import type` 会被编译器擦掉，自定义元素就永远不会注册，
+// 于是 createElement 拿到的是 HTMLUnknownElement，调它的方法直接抛错。
+import '../components/panel';
 import { type Aria2State, type FileRowElement } from '../components/file-row';
 import { type PanelElement } from '../components/panel';
 import { isModDetailPage, parsePageContext, type PageContext } from './context';

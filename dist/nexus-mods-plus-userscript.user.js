@@ -864,6 +864,386 @@
 			segments
 		};
 	}
+	var ROW_TEMPLATE = document.createElement("template");
+	ROW_TEMPLATE.innerHTML = `
+  <style>
+    :host {
+      display: grid;
+      grid-template-columns: 1fr auto;
+      gap: ${ref("gap-sm")} ${ref("pad")};
+      padding: 10px ${ref("pad")};
+      border-bottom: 1px solid ${ref("border")};
+      font: ${ref("font-body")};
+      color: ${ref("text")};
+      transition: background 0.14s ease;
+    }
+    :host([hidden]) { display: none; }
+    /* 组件里只要给元素设了 display（badge 是 inline-flex、progress 是 grid），
+       [hidden] 就不再隐藏它 —— 统一补一条兜底，以后新增元素也不用逐个记得 */
+    [hidden] { display: none !important; }
+    :host(:hover) { background: ${ref("bg-row")}; }
+    /* 已下载的整行压暗，扫一眼就知道不用再下 */
+    :host([state="done"]) > div { opacity: 0.6; }
+    :host([state="done"]:hover) { background: transparent; }
+
+    .title { display: flex; align-items: center; gap: ${ref("gap-sm")}; min-width: 0; }
+    .name {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 500;
+    }
+    .badge {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: ${ref("font-size-xs")};
+      line-height: 16px;
+      letter-spacing: 0.02em;
+      color: ${ref("on-accent")};
+      background: ${ref("accent")};
+    }
+    /* 版本与体积必须分开站：挤在一起会读成「v118.0MB」这种假版本号 */
+    .meta {
+      display: flex;
+      gap: ${ref("gap")};
+      color: ${ref("text-muted")};
+      font-size: ${ref("font-size-sm")};
+    }
+    .meta .version { color: ${ref("text-dim")}; }
+
+    .progress { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr auto; gap: ${ref("gap")}; align-items: center; }
+    .bar {
+      height: 5px;
+      border-radius: 999px;
+      background: ${ref("bg-raised")};
+      overflow: hidden;
+    }
+    .bar > i {
+      display: block;
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, ${ref("accent")}, ${ref("accent-hover")});
+      transition: width 0.3s ease;
+    }
+    :host([state="error"]) .bar > i { background: ${ref("danger")}; }
+    :host([state="done"]) .bar > i { background: ${ref("success")}; }
+    .pct {
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .actions { display: flex; gap: ${ref("gap-sm")}; align-items: center; }
+    button {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 11px;
+      border-radius: ${ref("radius-sm")};
+      border: 1px solid ${ref("border-strong")};
+      background: ${ref("bg-raised")};
+      color: ${ref("text")};
+      font: inherit;
+      font-size: ${ref("font-size-sm")};
+      /* 面板一变窄按钮就会折成两行，按钮文案不该换行 */
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    /* 图标跟着按钮文字色走：主按钮 hover 变深底时图标自动转成对比色 */
+    button svg {
+      flex: none;
+      width: 14px;
+      height: 14px;
+    }
+    .badge svg {
+      width: 11px;
+      height: 11px;
+    }
+    button:hover:not(:disabled) { background: ${ref("bg-hover")}; border-color: ${ref("accent")}; }
+    button:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+    /* 主按钮：橙色描边 + 淡橙底，和次要按钮拉开层级 */
+    .download:not(:disabled) {
+      color: ${ref("accent-hover")};
+      background: ${ref("accent-soft")};
+      border-color: ${ref("accent")};
+    }
+    .download:hover:not(:disabled) { background: ${ref("accent")}; color: ${ref("on-accent")}; }
+  </style>
+  <div part="main">
+    <div class="title"><span class="name"></span><span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span></div>
+    <div class="meta"><span class="version"></span><span class="size"></span></div>
+  </div>
+  <div class="actions" part="actions">
+    <button class="download" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+        <polyline points="7 10 12 15 17 10" />
+        <line x1="12" y1="15" x2="12" y2="3" />
+      </svg>
+      <span>一键下载</span>
+    </button>
+    <button class="aria2" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <line x1="22" y1="2" x2="11" y2="13" />
+        <polygon points="22 2 15 22 11 13 2 9 22 2" />
+      </svg>
+      <span>aria2</span>
+    </button>
+  </div>
+  <div class="progress" part="progress" hidden>
+    <div class="bar"><i></i></div>
+    <span class="pct"></span>
+  </div>
+`;
+	var FileRowElement = class extends HTMLElement {
+		static observedAttributes = [
+			"state",
+			"name",
+			"version",
+			"size",
+			"aria2-state"
+		];
+		#name = null;
+		#version = null;
+		#size = null;
+		#badge = null;
+		#progressBox = null;
+		#bar = null;
+		#percent = null;
+		#downloadButton = null;
+		#aria2Button = null;
+		#handleDownload = () => {
+			this.#emit("browser");
+		};
+		#handleAria2 = () => {
+			this.#emit("aria2");
+		};
+		constructor() {
+			super();
+			const root = this.attachShadow({ mode: "open" });
+			root.append(ROW_TEMPLATE.content.cloneNode(true));
+			this.#name = root.querySelector(".name");
+			this.#version = root.querySelector(".version");
+			this.#size = root.querySelector(".size");
+			this.#badge = root.querySelector(".badge");
+			this.#progressBox = root.querySelector(".progress");
+			this.#bar = root.querySelector(".bar > i");
+			this.#percent = root.querySelector(".pct");
+			this.#downloadButton = root.querySelector("button.download");
+			this.#aria2Button = root.querySelector("button.aria2");
+		}
+		connectedCallback() {
+			this.#downloadButton?.addEventListener("click", this.#handleDownload);
+			this.#aria2Button?.addEventListener("click", this.#handleAria2);
+			this.#render();
+		}
+		disconnectedCallback() {
+			this.#downloadButton?.removeEventListener("click", this.#handleDownload);
+			this.#aria2Button?.removeEventListener("click", this.#handleAria2);
+		}
+		attributeChangedCallback() {
+			this.#render();
+		}
+		setInfo(info) {
+			this.setAttribute("name", info.name);
+			this.setAttribute("version", info.version ?? "");
+			this.setAttribute("size", info.sizeLabel ?? "");
+			this.setAttribute("state", info.downloaded ? "done" : "idle");
+			this.setAttribute("aria2-state", info.aria2State ?? "hidden");
+		}
+		setProgress(percent, label) {
+			if (!this.#progressBox) return;
+			this.#progressBox.hidden = this.getAttribute("state") !== "downloading";
+			if (this.#bar) {
+				const clamped = percent === null ? 100 : Math.max(0, Math.min(100, percent));
+				this.#bar.style.width = `${clamped}%`;
+			}
+			if (this.#percent) this.#percent.textContent = label;
+		}
+		#emit(channel) {
+			this.dispatchEvent(new CustomEvent(eventName("file-download"), {
+				bubbles: true,
+				composed: true,
+				detail: {
+					channel,
+					row: this
+				}
+			}));
+		}
+		#render() {
+			const state = this.getAttribute("state") ?? "idle";
+			if (this.#name) this.#name.textContent = this.getAttribute("name") ?? "";
+			if (this.#version) {
+				const version = this.getAttribute("version") ?? "";
+				this.#version.textContent = version ? `v${version}` : "";
+			}
+			if (this.#size) this.#size.textContent = this.getAttribute("size") ?? "";
+			if (this.#badge) this.#badge.hidden = state !== "done";
+			if (this.#progressBox) this.#progressBox.hidden = state !== "downloading";
+			const busy = state === "downloading" || state === "queued";
+			if (this.#downloadButton) this.#downloadButton.disabled = busy || state === "done";
+			const aria2State = this.getAttribute("aria2-state") ?? "hidden";
+			if (this.#aria2Button) {
+				this.#aria2Button.hidden = aria2State === "hidden";
+				this.#aria2Button.disabled = busy || aria2State === "offline";
+				this.#aria2Button.title = aria2State === "offline" ? "aria2 连不上：检查设置里的地址与 token" : "";
+			}
+		}
+	};
+	if (!customElements.get(tag("file-row"))) customElements.define(tag("file-row"), FileRowElement);
+	var PANEL_TEMPLATE = document.createElement("template");
+	PANEL_TEMPLATE.innerHTML = `
+  <style>
+    :host {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      font: ${ref("font-body")};
+      color: ${ref("text")};
+    }
+    :host([hidden]) { display: none; }
+    /* 同上：给了 display 的元素不补这条，hidden 属性会失效 */
+    [hidden] { display: none !important; }
+
+    .head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: ${ref("gap")};
+      padding: ${ref("pad")};
+      border-bottom: 1px solid ${ref("border")};
+      background: linear-gradient(180deg, ${ref("bg-raised")}, ${ref("bg-panel")});
+    }
+    .summary {
+      font-size: ${ref("font-size-sm")};
+      color: ${ref("text")};
+      font-variant-numeric: tabular-nums;
+    }
+    /* 状态行：下载进度、错误提示都写这里，一行就够，不再另开日志区 */
+    .status {
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+      text-align: right;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .status[data-tone="error"] { color: ${ref("danger")}; }
+    .status[data-tone="ok"] { color: ${ref("success")}; }
+
+    .list {
+      flex: 1;
+      min-height: 0;
+      overflow: auto;
+      overscroll-behavior: contain;
+    }
+    /* shadow 内的滚动条自己管，否则深色面板上会出现一条扎眼的白条 */
+    .list::-webkit-scrollbar { width: 8px; }
+    .list::-webkit-scrollbar-thumb { background: ${ref("border-strong")}; border-radius: 999px; }
+    .list::-webkit-scrollbar-track { background: transparent; }
+
+    .empty {
+      margin: 0;
+      padding: 28px ${ref("pad")};
+      text-align: center;
+      color: ${ref("text-dim")};
+      font-size: ${ref("font-size-sm")};
+    }
+    .empty[hidden] { display: none; }
+  </style>
+  <div class="head" part="head">
+    <span class="summary"></span>
+    <span class="status" part="status"></span>
+  </div>
+  <div class="list" part="list"></div>
+  <p class="empty" hidden>这个 mod 没有可下载的文件</p>
+`;
+	var PanelElement = class extends HTMLElement {
+		static observedAttributes = [];
+		#list = null;
+		#empty = null;
+		#summary = null;
+		#status = null;
+		#rows = new Map();
+		#handleRowDownload = (event) => {
+			const detail = event.detail;
+			const fileId = detail?.row?.getAttribute("file-id") ?? "";
+			event.stopPropagation();
+			this.dispatchEvent(new CustomEvent(eventName("download"), {
+				bubbles: true,
+				composed: true,
+				detail: {
+					fileId,
+					channel: detail?.channel ?? "browser",
+					row: detail?.row
+				}
+			}));
+		};
+		#handleStatus = (event) => {
+			const detail = event.detail;
+			if (!detail?.text) return;
+			this.setStatus(detail.text, detail.tone ?? "info");
+		};
+		constructor() {
+			super();
+			const root = this.attachShadow({ mode: "open" });
+			root.append(PANEL_TEMPLATE.content.cloneNode(true));
+			this.#list = root.querySelector(".list");
+			this.#empty = root.querySelector(".empty");
+			this.#summary = root.querySelector(".summary");
+			this.#status = root.querySelector(".status");
+		}
+		connectedCallback() {
+			this.addEventListener(eventName("file-download"), this.#handleRowDownload);
+			this.addEventListener(eventName("status"), this.#handleStatus);
+		}
+		disconnectedCallback() {
+			this.removeEventListener(eventName("file-download"), this.#handleRowDownload);
+			this.removeEventListener(eventName("status"), this.#handleStatus);
+		}
+		setSummary(text) {
+			if (this.#summary) this.#summary.textContent = text;
+		}
+		setStatus(text, tone = "info") {
+			if (!this.#status) return;
+			this.#status.textContent = text;
+			if (tone === "info") this.#status.removeAttribute("data-tone");
+			else this.#status.setAttribute("data-tone", tone);
+		}
+		setFiles(files) {
+			if (!this.#list) return;
+			const keep = new Set(files.map((file) => file.fileId));
+			for (const [fileId, row] of this.#rows) {
+				if (keep.has(fileId)) continue;
+				row.remove();
+				this.#rows.delete(fileId);
+			}
+			for (const file of files) {
+				let row = this.#rows.get(file.fileId);
+				if (!row) {
+					row = document.createElement(tag("file-row"));
+					row.setAttribute("file-id", file.fileId);
+					this.#rows.set(file.fileId, row);
+					this.#list.append(row);
+				}
+				row.setInfo(file);
+			}
+			if (this.#empty) this.#empty.hidden = files.length > 0;
+		}
+		rowOf(fileId) {
+			return this.#rows.get(fileId);
+		}
+	};
+	if (!customElements.get(tag("panel"))) customElements.define(tag("panel"), PanelElement);
 	var MOD_DETAIL_PATTERNS = [/^\/games\/([^/]+)\/mods\/(\d+)/, /^\/([^/]+)\/mods\/(\d+)/];
 	var COLLECTION_PATTERNS = [/^\/games\/([^/]+)\/collections\/([^/?#]+)/, /^\/([^/]+)\/collections\/([^/?#]+)/];
 	var LIST_PATTERNS = [/^\/games\/([^/]+)\/mods\/?$/, /^\/([^/]+)\/mods\/?$/];
