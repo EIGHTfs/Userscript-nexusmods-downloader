@@ -1415,7 +1415,7 @@
   }
 }`;
 	function createGqlTransport(options = {}) {
-		const endpoint = options.endpoint ?? "/api/graphql";
+		const endpoint = options.endpoint ?? "https://api.nexusmods.com/v2/graphql";
 		const doFetch = options.fetchImpl ?? fetch;
 		return async (query, variables, operationName) => {
 			const response = await doFetch(endpoint, {

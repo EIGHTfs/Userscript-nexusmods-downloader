@@ -126,7 +126,7 @@ describe('取文件列表', () => {
     await expect(withErrors('q', {}, 'op')).rejects.toThrow(/需要登录/);
   });
 
-  it('传输实现带上 operationName 头与 cookie', async () => {
+  it('传输实现带上 operationName 头与 cookie，并且打到真实端点', async () => {
     const fetchImpl = vi.fn(async () => ({
       ok: true,
       status: 200,
@@ -136,7 +136,9 @@ describe('取文件列表', () => {
     await transport('query Q { x }', { a: 1 }, 'Q');
 
     const [endpoint, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
-    expect(endpoint).toBe('/api/graphql');
+    // 必须是独立子域的绝对地址：写成同源相对路径会 404（站点上没这个路径）
+    expect(endpoint).toBe('https://api.nexusmods.com/v2/graphql');
+    expect(endpoint.startsWith('https://')).toBe(true);
     expect((init.headers as Record<string, string>)['x-graphql-operationname']).toBe('Q');
     expect(init.credentials).toBe('include');
   });

@@ -53,8 +53,16 @@ export type GqlTransport = (
   operationName: string,
 ) => Promise<unknown>;
 
+/**
+ * 站点 GraphQL 的真实端点。
+ *
+ * 注意它是**跨域**的独立子域，不是 www.nexusmods.com 上的相对路径：
+ * 写成 `/api/graphql` 会打到 www 上一个不存在的路径，直接 404。
+ * 这个域名允许来自 www 的带 cookie 请求，所以 fetch 直连即可。
+ */
+export const GRAPHQL_ENDPOINT = 'https://api.nexusmods.com/v2/graphql';
+
 export interface GqlTransportOptions {
-  /** 默认走站点自己的接口路径 */
   endpoint?: string;
   fetchImpl?: typeof fetch;
 }
@@ -65,7 +73,7 @@ interface GqlEnvelope {
 }
 
 export function createGqlTransport(options: GqlTransportOptions = {}): GqlTransport {
-  const endpoint = options.endpoint ?? '/api/graphql';
+  const endpoint = options.endpoint ?? GRAPHQL_ENDPOINT;
   const doFetch = options.fetchImpl ?? fetch;
 
   return async (query, variables, operationName) => {
