@@ -3118,6 +3118,7 @@
 	}
 	var ARIA2_PROBE_TIMEOUT_MS = 5e3;
 	var BACKFILL_HARD_LIMIT = 2e3;
+	var AUTO_BACKFILL_LOOKBACK = 100;
 	async function probeAria2(url, token) {
 		const timeout = new Promise((_resolve, reject) => {
 			setTimeout(() => reject(new Error("探测超时")), ARIA2_PROBE_TIMEOUT_MS);
@@ -3197,7 +3198,8 @@
 			claimActiveTasks();
 			backfillAll({
 				silent: true,
-				onlyCurrentMod: true
+				onlyCurrentMod: true,
+				limit: AUTO_BACKFILL_LOOKBACK
 			});
 		}
 		if (deps.aria2Ready !== void 0) {
@@ -3693,8 +3695,10 @@
 			let tasks = [];
 			try {
 				const stat = await getGlobalStat(post, config);
-				const total = Math.min(Math.max(0, stat.numStopped), BACKFILL_HARD_LIMIT);
-				tasks = total > 0 ? await listStoppedRange(post, config, 0, total) : [];
+				const available = Math.max(0, stat.numStopped);
+				const take = Math.min(available, options.limit ?? BACKFILL_HARD_LIMIT);
+				const start = Math.max(0, available - take);
+				tasks = take > 0 ? await listStoppedRange(post, config, start, take) : [];
 			} catch (error) {
 				if (!silent) panel.setStatus(`回填失败：${describeError(error)}`, "error");
 				return;

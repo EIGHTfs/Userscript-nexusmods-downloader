@@ -121,6 +121,14 @@ const ARIA2_PROBE_TIMEOUT_MS = 5_000;
 const BACKFILL_HARD_LIMIT = 2000;
 
 /**
+ * 自动回填只看最近这么多条。
+ *
+ * 刷新页面时顺手做，没必要为「几十秒的刷新」去翻几千条历史；
+ * 更早的记录由设置面板的手动回填负责（那里扫全部）。
+ */
+const AUTO_BACKFILL_LOOKBACK = 100;
+
+/**
  * 探测 aria2 是否连得上。
  *
  * 只用来决定按钮是可用还是置灰，所以任何失败都算「连不上」，不往外抛：
@@ -265,8 +273,8 @@ export async function mountDetailPanel(
   function maybeClaimActiveTasks(): void {
     if (!filesReady || !aria2Connected) return;
     void claimActiveTasks();
-    // 已完成的任务不在活动列表里：自动路径扫全部完成记录、只筛当前 mod，静默执行
-    void backfillAll({ silent: true, onlyCurrentMod: true });
+    // 已完成的任务不在活动列表里：自动路径只扫最近 100 条、只筛当前 mod，静默执行
+    void backfillAll({ silent: true, onlyCurrentMod: true, limit: AUTO_BACKFILL_LOOKBACK });
   }
 
   if (deps.aria2Ready !== undefined) {
@@ -855,14 +863,15 @@ export async function mountDetailPanel(
    * 回填：把 aria2 历史里「已完成但本地没记录」的文件补成已下载。
    *
    * 两条触发路径共用这一套实现，只是参数不同：
-   *   - 自动（刷新页面时）：扫全部已完成记录，**只筛当前 mod**，静默不刷状态行；
-   *   - 手动（设置面板的按钮）：扫全部已完成记录，**跨所有 mod**，
-   *     并按 gameId/modId 分组各查一次文件列表（失败也缓存），结果分「新增 / 已存在 / 跳过 / 失败」。
+   *   - 自动（刷新页面时）：扫最近 100 条，**只筛当前 mod**，静默不刷状态行；
+   *   - 手动（设置面板的按钮）：扫全部（上限 BACKFILL_HARD_LIMIT 条），**跨所有 mod**，
+   *     按 gameId/modId 分组各查一次文件列表（失败也缓存），结果分「新增 / 已存在 / 跳过 / 失败」。
    *
-   * 为什么必须取「全部」而不是最近 N 条：下载可能很久以前就完成了，
-   * 只取最近一批会正好漏掉「早就下完、但本地记录丢了」的文件。
+   * 起点必须倒推：tellStopped 的 offset 从最早那条数起，直接取 0..N 拿到的是最老的一批。
    */
-  async function backfillAll(options: { silent?: boolean; onlyCurrentMod?: boolean } = {}): Promise<void> {
+  async function backfillAll(
+    options: { silent?: boolean; onlyCurrentMod?: boolean; limit?: number } = {},
+  ): Promise<void> {
     const { silent = false, onlyCurrentMod = false } = options;
     if (!aria2Sender || !settings.aria2Url) {
       if (!silent) panel.setStatus('先在设置里填 aria2 地址', 'error');
@@ -881,10 +890,14 @@ export async function mountDetailPanel(
 
     let tasks: Aria2Task[] = [];
     try {
-      // 取**全部**已完成记录：下载可能很久以前就完成了，只取最近一批会漏掉它们
+      // 取**最近**一批已完成记录：自动路径只取 100 条（刷新时顺手做），
+      // 手动路径取全部（最多 BACKFILL_HARD_LIMIT）。
+      // 起点必须倒推：tellStopped 的 offset 从最早那条数起，取 0..N 拿到的是最老的一批。
       const stat = await getGlobalStat(post, config);
-      const total = Math.min(Math.max(0, stat.numStopped), BACKFILL_HARD_LIMIT);
-      tasks = total > 0 ? await listStoppedRange(post, config, 0, total) : [];
+      const available = Math.max(0, stat.numStopped);
+      const take = Math.min(available, options.limit ?? BACKFILL_HARD_LIMIT);
+      const start = Math.max(0, available - take);
+      tasks = take > 0 ? await listStoppedRange(post, config, start, take) : [];
     } catch (error) {
       if (!silent) panel.setStatus(`回填失败：${describeError(error)}`, 'error');
       return;
