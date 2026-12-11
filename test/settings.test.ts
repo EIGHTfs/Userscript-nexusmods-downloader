@@ -11,6 +11,7 @@ const VALUES = {
   archiveRoot: '/data/downloads/nexus',
   aria2Connections: 8,
   imageBatchLimit: 20,
+  imageFolder: true,
 };
 
 function createSettings(values = VALUES): SettingsElement {

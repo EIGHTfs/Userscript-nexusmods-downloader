@@ -19,6 +19,8 @@ export interface Settings {
   aria2Connections: number;
   /** 一次最多投递多少张图片，避免把 aria2 队列瞬间塞满 */
   imageBatchLimit: number;
+  /** 图片是否单独放进 images/ 子目录；关掉就与 mod 文件落在同一个目录 */
+  imageFolder: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -28,6 +30,7 @@ export const DEFAULT_SETTINGS: Settings = {
   aria2Token: '',
   aria2Connections: 8,
   imageBatchLimit: 20,
+  imageFolder: true,
 };
 
 const SETTINGS_KEY = 'settings';

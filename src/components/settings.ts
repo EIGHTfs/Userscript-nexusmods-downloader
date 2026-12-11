@@ -115,6 +115,15 @@ SETTINGS_TEMPLATE.innerHTML = `
     }
     input::placeholder { color: ${ref('text-dim')}; }
 
+    /* 复选框行：label 默认竖排，这里要横排对齐 */
+    label.check {
+      flex-direction: row;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    label.check input { width: 14px; height: 14px; accent-color: ${ref('accent')}; }
+
     .hint {
       margin: 0;
       font-size: ${ref('font-size-xs')};
@@ -158,6 +167,21 @@ SETTINGS_TEMPLATE.innerHTML = `
     }
     .test-result[data-tone="ok"] { color: ${ref('success')}; }
     .test-result[data-tone="error"] { color: ${ref('danger')}; }
+
+    /* 回填按钮：一次性动作，样式与表单控件区分开 */
+    .backfill {
+      align-self: flex-start;
+      height: 30px;
+      padding: 0 12px;
+      border-radius: ${ref('radius-md')};
+      border: 1px solid ${ref('border-strong')};
+      background: ${ref('bg-raised')};
+      color: ${ref('text')};
+      font: inherit;
+      font-size: ${ref('font-size-xs')};
+      cursor: pointer;
+    }
+    .backfill:hover { border-color: ${ref('accent')}; color: ${ref('accent-hover')}; }
 
     .actions {
       display: flex;
@@ -229,6 +253,14 @@ SETTINGS_TEMPLATE.innerHTML = `
           <input class="image-limit" type="number" min="1" max="50" step="1" inputmode="numeric" />
         </label>
       </div>
+
+      <label class="check">
+        <input class="image-folder" type="checkbox" />
+        图片单独放进 images 子目录
+      </label>
+
+      <button class="backfill" type="button">从 aria2 回填已下载</button>
+      <p class="hint">把 aria2 历史里已完成、但本机没记录的文件补记为已下载。会扫最近 1000 条记录。</p>
     </fieldset>
   </form>
 
@@ -241,7 +273,7 @@ SETTINGS_TEMPLATE.innerHTML = `
 /** 提交时抛出的值，键与 Settings 对齐，省得外层再翻译一遍 */
 export type SettingsDraft = Pick<
   Settings,
-  'aria2Url' | 'aria2Token' | 'aria2Connections' | 'imageBatchLimit' | 'archiveRoot'
+  'aria2Url' | 'aria2Token' | 'aria2Connections' | 'imageBatchLimit' | 'archiveRoot' | 'imageFolder'
 >;
 
 export class SettingsElement extends HTMLElement {
@@ -252,6 +284,7 @@ export class SettingsElement extends HTMLElement {
   #archiveRoot: HTMLInputElement | null = null;
   #connections: HTMLInputElement | null = null;
   #imageLimit: HTMLInputElement | null = null;
+  #imageFolder: HTMLInputElement | null = null;
   #testButton: HTMLButtonElement | null = null;
   #testResult: HTMLElement | null = null;
 
@@ -276,8 +309,13 @@ export class SettingsElement extends HTMLElement {
       archiveRoot: '',
       aria2Connections: DEFAULT_SETTINGS.aria2Connections,
       imageBatchLimit: DEFAULT_SETTINGS.imageBatchLimit,
+      imageFolder: DEFAULT_SETTINGS.imageFolder,
     });
     this.setTestResult('');
+  };
+
+  #handleBackfill = (): void => {
+    this.dispatchEvent(new CustomEvent(eventName('settings-backfill'), { bubbles: true, composed: true }));
   };
 
   #handleTest = (): void => {
@@ -299,6 +337,7 @@ export class SettingsElement extends HTMLElement {
     this.#archiveRoot = root.querySelector('.archive-root');
     this.#connections = root.querySelector('.connections');
     this.#imageLimit = root.querySelector('.image-limit');
+    this.#imageFolder = root.querySelector('.image-folder');
     this.#testButton = root.querySelector('.test');
     this.#testResult = root.querySelector('.test-result');
   }
@@ -308,6 +347,7 @@ export class SettingsElement extends HTMLElement {
     this.shadowRoot?.querySelector('.close')?.addEventListener('click', this.#handleClose);
     this.shadowRoot?.querySelector('.reset')?.addEventListener('click', this.#handleReset);
     this.#testButton?.addEventListener('click', this.#handleTest);
+    this.shadowRoot?.querySelector('.backfill')?.addEventListener('click', this.#handleBackfill);
   }
 
   disconnectedCallback(): void {
@@ -315,6 +355,7 @@ export class SettingsElement extends HTMLElement {
     this.shadowRoot?.querySelector('.close')?.removeEventListener('click', this.#handleClose);
     this.shadowRoot?.querySelector('.reset')?.removeEventListener('click', this.#handleReset);
     this.#testButton?.removeEventListener('click', this.#handleTest);
+    this.shadowRoot?.querySelector('.backfill')?.removeEventListener('click', this.#handleBackfill);
   }
 
   /** 用现有配置回填表单；值一律转成字符串，number 输入框也吃字符串 */
@@ -324,6 +365,7 @@ export class SettingsElement extends HTMLElement {
     if (this.#archiveRoot) this.#archiveRoot.value = values.archiveRoot ?? '';
     if (this.#connections) this.#connections.value = String(values.aria2Connections ?? '');
     if (this.#imageLimit) this.#imageLimit.value = String(values.imageBatchLimit ?? '');
+    if (this.#imageFolder) this.#imageFolder.checked = values.imageFolder !== false;
   }
 
   /** 读表单；数值字段只做「空则回退默认」，范围夹逼交给外层 normalizeInteger */
@@ -334,6 +376,7 @@ export class SettingsElement extends HTMLElement {
       archiveRoot: (this.#archiveRoot?.value ?? '').trim(),
       aria2Connections: Number(this.#connections?.value || 0),
       imageBatchLimit: Number(this.#imageLimit?.value || 0),
+      imageFolder: Boolean(this.#imageFolder?.checked),
     };
   }
 

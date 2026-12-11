@@ -172,3 +172,40 @@ export async function ping(post: HttpPost, config: Aria2Config): Promise<string>
   const result = (await callRpc(post, config, 'aria2.getVersion')) as { version?: string } | null;
   return String(result?.version ?? 'unknown');
 }
+
+/**
+ * 全局统计：只取「已完成任务总数」用于倒推起点。
+ *
+ * tellStopped 的 offset 是从**最早**那条数起的，直接取 0..N 拿到的是最老的一批；
+ * 想补最近的记录就得先知道总数，从「总数 - 上限」开始取。
+ */
+export async function getGlobalStat(
+  post: HttpPost,
+  config: Aria2Config,
+): Promise<{ numStopped: number; numActive: number; numWaiting: number }> {
+  const result = await callRpc(post, config, 'aria2.getGlobalStat', []);
+  const raw = (result ?? {}) as Record<string, unknown>;
+  const toNumber = (value: unknown): number => {
+    const parsed = Number.parseInt(String(value ?? '0'), 10);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  return {
+    numStopped: toNumber(raw.numStopped),
+    numActive: toNumber(raw.numActive),
+    numWaiting: toNumber(raw.numWaiting),
+  };
+}
+
+/** 按正 offset 取已完成记录（用于全量回填时从倒推出来的起点开始扫） */
+export async function listStoppedRange(
+  post: HttpPost,
+  config: Aria2Config,
+  start: number,
+  limit: number,
+): Promise<Aria2Task[]> {
+  const offset = Math.max(0, Math.trunc(start) || 0);
+  const size = Math.max(1, Math.trunc(limit) || 1);
+  const result = await callRpc(post, config, 'aria2.tellStopped', [offset, size, STOPPED_KEYS]);
+  const list = Array.isArray(result) ? result : [];
+  return list.map(parseTask).filter((task): task is Aria2Task => task !== null);
+}

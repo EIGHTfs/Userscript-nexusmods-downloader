@@ -1,6 +1,7 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { __resetMemoryStore } from '../src/core/storage';
+import { eventName } from '../src/core/brand';
 import { mountDetailPanel } from '../src/page/detail';
 import { loadDownloaded } from '../src/core/downloaded';
 import type { Aria2SenderLike } from '../src/channel/aria2-send';
@@ -100,6 +101,7 @@ async function mount(sender: FakeSender) {
       aria2Token: '',
       aria2Connections: 8,
       imageBatchLimit: 20,
+      imageFolder: true,
     },
     aria2Ready: true,
     aria2Sender: sender as unknown as Aria2SenderLike,
@@ -114,7 +116,7 @@ function clickAria2(controller: Awaited<ReturnType<typeof mount>>): void {
   const row = controller.panel.rowOf(FILE.fileId);
   if (!row) throw new Error('找不到文件行');
   row.dispatchEvent(
-    new CustomEvent('nmd-file-download', {
+    new CustomEvent(eventName('file-download'), {
       bubbles: true,
       composed: true,
       detail: { channel: 'aria2', row },

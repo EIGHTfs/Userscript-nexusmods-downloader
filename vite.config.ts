@@ -13,12 +13,12 @@ export default defineConfig({
     monkey({
       entry: 'src/main.ts',
       userscript: {
-        // TODO 显示名待定：功能边界已收敛成「下载增强」，定名后改这里即可
-        name: 'Nexus Mods 下载增强',
-        namespace: 'e8.nexusmods.download',
+        name: 'Nexus Mods Downloader',
+        // 用仓库地址做唯一标识：与作者账号绑定，仓库改名时同步改这里即可
+        namespace: 'https://github.com/EIGHTfs/Userscript-nexusmods-downloader',
         description: {
-          '': 'Nexus Mods 下载增强：按 mod 归档到「游戏名/Mod名」、断点续传、图片与 aria2 下载。界面用 Web Component + Shadow DOM 隔离，与任何同类脚本都不冲突。',
-          en: 'Nexus Mods download enhancements: per-mod folders, resumable downloads, image and aria2 downloads. UI rendered in isolated Web Components, so it never collides with other scripts.',
+          '': '按 mod 建文件夹归档文件与图片，支持 aria2 远程下载、断点续传与已下载标记。',
+          en: 'Per-mod folders for files and images, aria2 remote downloads, resumable transfers and downloaded markers for Nexus Mods.',
         },
         match: ['https://www.nexusmods.com/*'],
         'run-at': 'document-start',

@@ -228,6 +228,47 @@ export class DockElement extends HTMLElement {
   /** 当前是拖动后的点击尾巴就忽略：拖动松手时浏览器会补发一次 click */
   #lastDragEndAt = 0;
 
+  /** 拖动开始时记下球与面板的位置，用于让面板按相同位移跟随 */
+  #dragOrigin: { fab: Point; panel: Point } | null = null;
+
+  #handleDragStart = (): void => {
+    const shell = this.#panel;
+    const fab = this.#fab;
+    if (!shell || !fab || shell.hidden) {
+      this.#dragOrigin = null;
+      return;
+    }
+    const fabRect = fab.getBoundingClientRect();
+    this.#dragOrigin = {
+      fab: { left: fabRect.left, top: fabRect.top },
+      panel: { left: shell.offsetLeft, top: shell.offsetTop },
+    };
+  };
+
+  /**
+   * 拖动中让面板跟随。
+   *
+   * 面板是独立定位的（位置由 #placePanel 算），拖动期间不更新就会「漂在原地」：
+   * 球在动、面板不动，看起来像两块东西分家了。这里按相同位移推 transform，
+   * 松手后再由 #placePanel 精确落位 —— 拖动中不读布局，避免每帧强制重排。
+   */
+  #handleDragMove = (pos: Point): void => {
+    const origin = this.#dragOrigin;
+    const shell = this.#panel;
+    if (!origin || !shell) return;
+    const dx = pos.left - origin.fab.left;
+    const dy = pos.top - origin.fab.top;
+    shell.style.transform = `translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0)`;
+  };
+
+  #handleDragEnd = (): void => {
+    this.#lastDragEndAt = Date.now();
+    this.#dragOrigin = null;
+    // 清掉跟随用的 transform，交给 #placePanel 精确落位
+    if (this.#panel) this.#panel.style.transform = '';
+    this.#placePanel();
+  };
+
   /**
    * 点面板外面收起。
    *
@@ -278,11 +319,9 @@ export class DockElement extends HTMLElement {
         this.dispatchEvent(new CustomEvent<Point>(eventName('dock-move'), { bubbles: true, composed: true, detail: pos }));
       },
       clamp: (pos) => this.#clamp(pos),
-      onDragEnd: () => {
-        this.#lastDragEndAt = Date.now();
-        // 球移动后面板要跟着重新定位（贴球展开 + 夹回视口）
-        this.#placePanel();
-      },
+      onDragStart: () => this.#handleDragStart(),
+      onDragMove: (pos) => this.#handleDragMove(pos),
+      onDragEnd: () => this.#handleDragEnd(),
     });
     this.#dragger.restore();
     // 捕获阶段：页面自己的点击处理可能 stopPropagation

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一分支有新推送时取消上一次未跑完的任务，省额度也避免结论过时
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # vite 8 需要 Node 20+，用 22 与本地保持一致
+          node-version: 22
+          cache: npm
+
+      # 用 ci 而不是 install：lock 文件与 package.json 不一致时直接失败，
+      # 免得 CI 上装出一套和本地不同的依赖还显示通过
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 类型检查
+        run: npm run typecheck
+
+      - name: 单元测试
+        run: npm test
+
+      - name: 构建产物
+        run: npm run build
+
+      # 产物留一份，方便不进本地环境也能拿到 .user.js 试用
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: userscript
+          path: dist/*.user.js
+          if-no-files-found: error

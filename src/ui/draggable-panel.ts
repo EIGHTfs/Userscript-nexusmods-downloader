@@ -59,6 +59,15 @@ export interface DraggablePanelOptions {
    * 那次 click 会把面板开出来。调用方据此在短时间内忽略 click。
    */
   onDragEnd?: (pos: Point) => void;
+  /**
+   * 拖动过程中回调（每帧一次，已节流）。
+   *
+   * 给「需要跟着一起移动的附属浮层」用：主元素走 transform 时，
+   * 附属层如果只在松手后才重定位，拖动期间就会看起来漂在原地。
+   */
+  onDragMove?: (pos: Point) => void;
+  /** 真正进入拖动（超过阈值）那一刻回调，用于记录起点 */
+  onDragStart?: () => void;
   /** 把手内部的交互控件不该触发拖动 */
   noDragSelector?: string;
   /**
@@ -125,15 +134,43 @@ function createScheduler(write: (pos: Point) => void) {
   };
 }
 
-export function createDraggablePanel(options: DraggablePanelOptions): DraggablePanelHandle {
-  const { root } = options;
-  const specs: HandleSpec[] = options.handles
-    .filter((item): item is HandleSpec | HTMLElement => Boolean(item))
-    .map((item) => ('element' in item ? item : { element: item }));
-  const noDragSelector = options.noDragSelector ?? DEFAULT_NO_DRAG;
+/** 拖动会话需要的上下文：全部由 createDraggablePanel 注入，便于单独测试与拆分 */
+interface DragSessionContext {
+  root: HTMLElement;
+  noDragSelector: string;
+  clamp: (pos: Point, form: PanelForm) => Point;
+  basePosOf: () => Point;
+  /** 把坐标落成 left/top（会触发布局） */
+  writeStyle: (pos: Point) => Point;
+  /** 顺序推算：先夹取、再按相对起点做 transform */
+  writeTransform: (pos: Point, basePos: Point) => Point;
+  queue: (pos: Point) => void;
+  flush: () => void;
+  axisOf: (current: HTMLElement | null) => DragAxisMode;
+  onStart?: () => void;
+  onEnd?: (pos: Point) => void;
+}
 
-  /** 拖动开始时缓存的起点与尺寸：拖动过程中它们不变，逐帧读会强制重排 */
+/** 一次按下到松手的拖动过程 */
+interface DragSession {
+  down: (event: PointerEvent) => void;
+  move: (event: PointerEvent) => void;
+  end: () => void;
+  isDragging: () => boolean;
+  isTracking: () => boolean;
+  /** 拖动中渲染一帧：内部记住按下时的起点，外部不该自己算位移 */
+  renderDrag: (pos: Point) => Point | null;
+}
+
+/**
+ * 按下 → 移动 → 松手的状态机。
+ *
+ * 从主流程里拆出来是为了让它自己聚焦在三件事上：阈值判定、方向判定、松手提交。
+ * 主流程只负责装配与定位。
+ */
+function createDragSession(ctx: DragSessionContext): DragSession {
   let basePos: Point | null = null;
+  let dragging = false;
   let dragFrom: {
     x: number;
     y: number;
@@ -143,13 +180,111 @@ export function createDraggablePanel(options: DraggablePanelOptions): DraggableP
     /** 判成垂直手势后，本次按下彻底让给内部滚动，不再参与拖动 */
     abandoned: boolean;
   } | null = null;
-  /** 拖动中走 transform，其余时候写 left/top */
-  let dragging = false;
 
-  function currentPos(): Point {
-    const rect = root.getBoundingClientRect();
-    return { left: rect.left, top: rect.top };
+  function down(event: PointerEvent): void {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const current = event.currentTarget as HTMLElement | null;
+    const target = (event.composedPath?.()[0] ?? event.target) as HTMLElement | null;
+    // 把手自己可能就是按钮（悬浮球），它必须能拖；内部其他控件不拖
+    const selfHandle = current?.dataset?.dragHandle === 'self';
+    if (!selfHandle && target?.closest?.(ctx.noDragSelector)) return;
+
+    basePos = ctx.basePosOf();
+    dragFrom = {
+      x: event.clientX,
+      y: event.clientY,
+      id: event.pointerId,
+      active: false,
+      axis: ctx.axisOf(current),
+      abandoned: false,
+    };
+    try {
+      current?.setPointerCapture(event.pointerId);
+    } catch {
+      // 部分环境不支持指针捕获：靠事件冒泡也能工作
+    }
   }
+
+  function move(event: PointerEvent): void {
+    if (!dragFrom || event.pointerId !== dragFrom.id || !basePos) return;
+    if (dragFrom.abandoned) return;
+
+    const totalDx = event.clientX - dragFrom.x;
+    const totalDy = event.clientY - dragFrom.y;
+
+    if (!dragFrom.active) {
+      const horizontal = Math.abs(totalDx);
+      const vertical = Math.abs(totalDy);
+      // 两轴都没超过阈值就不动作（保持点击语义）
+      if (Math.max(horizontal, vertical) < DRAG_THRESHOLD) return;
+      if (dragFrom.axis === 'horizontal' && horizontal <= vertical) {
+        // 判成垂直手势：这次按下交给内部列表滚动，绝不 preventDefault
+        dragFrom.abandoned = true;
+        return;
+      }
+      dragFrom.active = true;
+      dragging = true;
+      ctx.root.classList.add('is-dragging');
+      ctx.onStart?.();
+      // 判定成拖动后才阻止默认行为，否则一开始就拦会把列表滚动彻底废掉
+      if (event.cancelable) event.preventDefault();
+    }
+
+    ctx.queue({ left: basePos.left + totalDx, top: basePos.top + totalDy });
+  }
+
+  function end(): void {
+    if (!dragFrom) return;
+    const wasActive = dragFrom.active;
+    dragFrom = null;
+    ctx.root.classList.remove('is-dragging');
+
+    // 没超过阈值 ⇒ 这是一次点击：不写位置、不落盘
+    if (!wasActive) {
+      dragging = false;
+      return;
+    }
+
+    ctx.flush();
+    dragging = false;
+    // 松手时按 dataset 里记录的最终坐标提交（拖动期间写的是 transform，不读布局）
+    const left = Number(ctx.root.dataset.dragLeft);
+    const top = Number(ctx.root.dataset.dragTop);
+    const next = ctx.writeStyle(Number.isFinite(left) && Number.isFinite(top) ? { left, top } : ctx.basePosOf());
+    ctx.onEnd?.(next);
+  }
+
+  /** 位移必须相对「按下时」的起点算，用当前位置会累加出漂移 */
+  function renderDrag(pos: Point): Point | null {
+    if (!dragging || !basePos) return null;
+    return ctx.writeTransform(pos, basePos);
+  }
+
+  return {
+    down,
+    move,
+    end,
+    isDragging: () => dragging,
+    isTracking: () => dragFrom !== null,
+    renderDrag,
+  };
+}
+
+/** 按把手位置决定展开方向：朝视口中心长，保证任何位置都放得下 */
+function computeOpenDirection(anchor: Point, fabSize: { width: number; height: number }): string {
+  const centerX = anchor.left + fabSize.width / 2;
+  const centerY = anchor.top + fabSize.height / 2;
+  const openLeft = centerX >= window.innerWidth / 2;
+  const openUp = centerY >= window.innerHeight / 2;
+  return `${openUp ? 'up' : 'down'}-${openLeft ? 'left' : 'right'}`;
+}
+
+export function createDraggablePanel(options: DraggablePanelOptions): DraggablePanelHandle {
+  const { root } = options;
+  const noDragSelector = options.noDragSelector ?? DEFAULT_NO_DRAG;
+  const specs: HandleSpec[] = options.handles
+    .filter((item): item is HandleSpec | HTMLElement => Boolean(item))
+    .map((item) => ('element' in item ? item : { element: item }));
 
   /** 夹取：外部给了就用外部的（有效区域可能比 root 自身大/小） */
   function clamp(pos: Point, form: PanelForm): Point {
@@ -176,135 +311,65 @@ export function createDraggablePanel(options: DraggablePanelOptions): DraggableP
     root.dataset.dragTop = String(Math.round(pos.top));
   }
 
+  function currentPos(): Point {
+    const rect = root.getBoundingClientRect();
+    return { left: rect.left, top: rect.top };
+  }
+
   /** 拖动中只写 transform：合成层、不重排，这是「跟手」的关键 */
-  function writeTransform(pos: Point): Point {
+  function writeTransform(pos: Point, basePos: Point): Point {
     const next = clamp(pos, options.form());
-    const dx = next.left - (basePos?.left ?? next.left);
-    const dy = next.top - (basePos?.top ?? next.top);
+    const dx = next.left - basePos.left;
+    const dy = next.top - basePos.top;
     root.style.transform = `translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0)`;
     rememberPos(next);
     return next;
   }
 
-  const scheduler = createScheduler((pos) => {
-    if (dragging) writeTransform(pos);
-    else writeStyle(pos);
+  const session = createDragSession({
+    root,
+    noDragSelector,
+    clamp,
+    basePosOf: currentPos,
+    writeStyle,
+    writeTransform,
+    queue: (pos) => scheduler.queue(pos),
+    flush: () => scheduler.flushNow(),
+    axisOf: (current) => (current?.dataset?.dragAxis === 'horizontal' ? 'horizontal' : 'free'),
+    onStart: options.onDragStart,
+    onEnd: (pos) => {
+      options.writePosition(pos);
+      options.onDragEnd?.(pos);
+    },
   });
 
-  /** 展开方向：朝视口中心长，保证面板从任何位置都能完整显示 */
-  function computeOpenDirection(anchor: Point): string {
-    const box = options.sizeOf('collapsed');
-    const centerX = anchor.left + box.width / 2;
-    const centerY = anchor.top + box.height / 2;
-    const openLeft = centerX >= window.innerWidth / 2;
-    const openUp = centerY >= window.innerHeight / 2;
-    return `${openUp ? 'up' : 'down'}-${openLeft ? 'left' : 'right'}`;
-  }
-
-  function placeForForm(form: PanelForm): Point {
-    const saved = options.readPosition();
-    const anchor = saved ?? currentPos();
-    // 方向始终按锚点算：用户可能拖过位置再展开
-    root.dataset.openDir = computeOpenDirection(anchor);
-    return writeStyle(anchor, form);
-  }
-
-  function onPointerDown(event: PointerEvent): void {
-    if (event.pointerType === 'mouse' && event.button !== 0) return;
-    const current = event.currentTarget as HTMLElement | null;
-    const target = (event.composedPath?.()[0] ?? event.target) as HTMLElement | null;
-    // 把手自己可能就是按钮（悬浮球），它必须能拖；内部其他控件不拖
-    const selfHandle = current?.dataset?.dragHandle === 'self';
-    if (!selfHandle && target?.closest?.(noDragSelector)) return;
-
-    basePos = currentPos();
-    dragFrom = {
-      x: event.clientX,
-      y: event.clientY,
-      id: event.pointerId,
-      active: false,
-      axis: current?.dataset?.dragAxis === 'horizontal' ? 'horizontal' : 'free',
-      abandoned: false,
-    };
-    try {
-      current?.setPointerCapture(event.pointerId);
-    } catch {
-      // 部分环境不支持指针捕获：靠事件冒泡也能工作
-    }
-  }
-
-  function onPointerMove(event: PointerEvent): void {
-    if (!dragFrom || event.pointerId !== dragFrom.id || !basePos) return;
-    if (dragFrom.abandoned) return;
-
-    const totalDx = event.clientX - dragFrom.x;
-    const totalDy = event.clientY - dragFrom.y;
-
-    if (!dragFrom.active) {
-      // 方向判定：两轴都没超过阈值就不动作（保持点击语义）；
-      // 否则哪边绝对值大就是哪个轴 —— 与常见触屏手势约定一致
-      const horizontal = Math.abs(totalDx);
-      const vertical = Math.abs(totalDy);
-      if (Math.max(horizontal, vertical) < DRAG_THRESHOLD) return;
-      if (dragFrom.axis === 'horizontal' && horizontal <= vertical) {
-        // 判成垂直手势：这次按下交给内部列表滚动，绝不 preventDefault
-        dragFrom.abandoned = true;
-        return;
-      }
-      dragFrom.active = true;
-      dragging = true;
-      root.classList.add('is-dragging');
-      // 判定成拖动后才阻止默认行为，否则一开始就拦会把列表滚动彻底废掉
-      if (event.cancelable) event.preventDefault();
-    }
-
-    scheduler.queue({
-      left: basePos.left + totalDx,
-      top: basePos.top + totalDy,
-    });
-  }
-
-  function endDrag(): void {
-    if (!dragFrom) return;
-    const wasActive = dragFrom.active;
-    dragFrom = null;
-    root.classList.remove('is-dragging');
-
-    // 没超过阈值 ⇒ 这是一次点击：不写位置、不落盘
-    if (!wasActive) {
-      dragging = false;
+  const scheduler = createScheduler((pos) => {
+    const next = session.renderDrag(pos);
+    if (next) {
+      // 通知附属浮层跟着动：它若只在松手后重定位，拖动期间就会漂在原地
+      options.onDragMove?.(next);
       return;
     }
-
-    scheduler.flushNow();
-    dragging = false;
-    // 松手时按 dataset 里记录的最终坐标提交（拖动期间写的是 transform，不读布局）
-    const left = Number(root.dataset.dragLeft);
-    const top = Number(root.dataset.dragTop);
-    const next = writeStyle(Number.isFinite(left) && Number.isFinite(top) ? { left, top } : currentPos());
-    options.writePosition(next);
-    options.onDragEnd?.(next);
-  }
+    writeStyle(pos);
+  });
 
   for (const spec of specs) {
-    // 方向策略写在 data 属性上：监听器每个把手只挂一份，onPointerDown 里读当前把手
+    // 方向策略写在 data 属性上：监听器每个把手只挂一份，按下时读当前把手
     if (spec.axis) spec.element.dataset.dragAxis = spec.axis;
-    spec.element.addEventListener('pointerdown', onPointerDown as EventListener);
-    spec.element.addEventListener('pointermove', onPointerMove as EventListener);
-    spec.element.addEventListener('pointerup', endDrag);
-    spec.element.addEventListener('pointercancel', endDrag);
+    spec.element.addEventListener('pointerdown', session.down as EventListener);
+    spec.element.addEventListener('pointermove', session.move as EventListener);
+    spec.element.addEventListener('pointerup', session.end);
+    spec.element.addEventListener('pointercancel', session.end);
   }
 
-  const onResize = (): void => {
-    if (root.hidden || dragFrom) return;
-    clampIntoView();
-  };
-
   function clampIntoView(): Point | null {
-    if (root.hidden || dragFrom) return null;
+    if (root.hidden || session.isTracking()) return null;
     return writeStyle(currentPos());
   }
 
+  const onResize = (): void => {
+    clampIntoView();
+  };
   window.addEventListener('resize', onResize);
   window.addEventListener('orientationchange', onResize);
 
@@ -315,16 +380,24 @@ export function createDraggablePanel(options: DraggablePanelOptions): DraggableP
     openDirection: () => String(root.dataset.openDir || 'up-left'),
     dispose(): void {
       for (const spec of specs) {
-        spec.element.removeEventListener('pointerdown', onPointerDown as EventListener);
-        spec.element.removeEventListener('pointermove', onPointerMove as EventListener);
-        spec.element.removeEventListener('pointerup', endDrag);
-        spec.element.removeEventListener('pointercancel', endDrag);
+        spec.element.removeEventListener('pointerdown', session.down as EventListener);
+        spec.element.removeEventListener('pointermove', session.move as EventListener);
+        spec.element.removeEventListener('pointerup', session.end);
+        spec.element.removeEventListener('pointercancel', session.end);
       }
       window.removeEventListener('resize', onResize);
       window.removeEventListener('orientationchange', onResize);
       scheduler.flushNow();
     },
   };
+
+  function placeForForm(form: PanelForm): Point {
+    const saved = options.readPosition();
+    const anchor = saved ?? currentPos();
+    // 方向始终按锚点算：用户可能拖过位置再展开
+    root.dataset.openDir = computeOpenDirection(anchor, options.sizeOf('collapsed'));
+    return writeStyle(anchor, form);
+  }
 }
 
 /**

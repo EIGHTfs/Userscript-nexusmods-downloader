@@ -4,14 +4,14 @@ import { tag, scopedId } from '../core/brand';
 import { loadDownloaded, markDownloaded } from '../core/downloaded';
 import { EVENTS } from '../core/events';
 import { sanitizeFileName } from '../core/filename';
-import { extensionOf, fileNameFromUrl } from '../core/url';
+import { extensionOf, fileNameFromUrl, parseNexusCdnUrl } from '../core/url';
 import { formatBytes, formatSpeed, percentOf } from '../core/format';
 import { SpeedMeter, formatSourceLabel } from '../core/speed-meter';
 import { imageBatchLimit, aria2Connections, loadSettings, type Settings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
-import { backfillFromFinished, claimTasks, summarizeSkipReasons } from '../channel/aria2-claim';
+import { type ClaimFile, backfillFromFinished, claimTasks, pickFileIdByUrl, summarizeSkipReasons } from '../channel/aria2-claim';
 import { createSender, type Aria2SenderLike } from '../channel/aria2-send';
-import { type Aria2Task, listActive, listStopped, ping } from '../channel/aria2-tasks';
+import { type Aria2Task, getGlobalStat, listActive, listStopped, listStoppedRange, ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadWithRetry } from '../channel/browser';
 import { downloadWithoutArchive } from '../channel/fallback';
 import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
@@ -24,7 +24,7 @@ import { type Aria2State, type FileRowElement } from '../components/file-row';
 import { type PanelElement, type ToolAction } from '../components/panel';
 import { isModDetailPage, parsePageContext, type PageContext } from './context';
 import { DownloadUrlError, resolveDownloadUrl } from './download-url';
-import { type GqlTransport, type ModFileEntry, createGqlTransport, fetchDetailFiles } from './gql';
+import { type GqlTransport, type ModFileEntry, createGqlTransport, fetchDetailFiles, fetchModFiles } from './gql';
 import { collectImageUrls, imageFileName } from './images';
 import { matchDownloadedByName, readDownloadedFileNames } from './downloaded-mark';
 import { pickViewer } from './viewer';
@@ -67,6 +67,8 @@ export interface DetailController {
   files: () => ModFileEntry[];
   /** 统计快照：目前不上 UI，留给以后的筛选/角标接线 */
   stats: () => DetailStats;
+  /** 手动全量回填（设置面板的按钮会调它） */
+  backfill: () => Promise<void>;
   panel: PanelElement;
 }
 
@@ -116,6 +118,14 @@ const ARIA2_PROBE_TIMEOUT_MS = 5_000;
  * 再多就要考虑分页，收益不大。
  */
 const FINISHED_LOOKBACK = 100;
+
+/**
+ * 手动回填时扫多少条。
+ *
+ * 比自动回填大一个数量级：自动是刷新时顺手做，手动是用户主动补救
+ * 「很久以前下完、但记录丢了」的情况。1000 与 aria2 默认 --max-download-result 对齐。
+ */
+const BACKFILL_LOOKBACK = 1000;
 
 /**
  * 探测 aria2 是否连得上。
@@ -195,7 +205,7 @@ export async function mountDetailPanel(
   /** 站点在文件页上标的「已下载」文件名（已归一化），与本地记录互补 */
   let pageDownloaded = new Set<string>();
 
-  /** 本次会话里已确认可写的目录 */
+  /** 当前页面打开期间已确认可写的目录 */
   let activeDirectory: FileSystemDirectoryHandle | null = null;
 
   /**
@@ -721,7 +731,8 @@ export async function mountDetailPanel(
     }
     const directory = root.handle;
 
-    const imagesFolder = `${folderPrefix}/images`;
+    // 图片是否单独放 images/ 由设置决定：关掉就与 mod 文件同目录
+    const imagesFolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
     let saved = 0;
     for (let index = 0; index < urls.length; index += 1) {
       panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
@@ -762,7 +773,8 @@ export async function mountDetailPanel(
 
     // 图片统一进 images 子目录，与浏览器通道的落点保持一致
     const root = settings.archiveRoot.trim().replace(/\/+$/, '');
-    const dir = root ? `${root}/${folderPrefix}/images` : undefined;
+    const imageSubfolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
+    const dir = root ? `${root}/${imageSubfolder}` : undefined;
 
     const batches = splitIntoBatches(urls, imageBatchLimit());
     let sent = 0;
@@ -889,6 +901,126 @@ export async function mountDetailPanel(
     }
   }
 
+  /**
+   * 手动全量回填：把 aria2 历史里「已完成但本地没记录」的文件补回来。
+   *
+   * 与自动回填共用同一套匹配规则，区别只在范围：
+   *   - 自动：刷新时顺手扫最近 100 条，只处理当前 mod；
+   *   - 手动：用户主动触发，扫最近 1000 条，**跨 mod** 补历史。
+   *
+   * 起点必须倒推：tellStopped 的 offset 从最早那条数起，直接取 0..1000 拿到的是最老的一批，
+   * 恰好丢掉用户最想补的最新记录。
+   */
+  async function backfillAll(): Promise<void> {
+    if (!aria2Sender || !settings.aria2Url) {
+      panel.setStatus('先在设置里填 aria2 地址', 'error');
+      return;
+    }
+    if (aria2State !== 'ready') {
+      panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+      return;
+    }
+
+    const post = createGmPost();
+    const config = { url: settings.aria2Url, token: settings.aria2Token };
+    panel.setStatus('正在读取 aria2 已完成记录…');
+
+    let start = 0;
+    try {
+      const stat = await getGlobalStat(post, config);
+      start = Math.max(0, stat.numStopped - BACKFILL_LOOKBACK);
+    } catch {
+      // 拿不到总数就从头取：最多漏掉最新那批，不比原来更差
+    }
+
+    let tasks: Aria2Task[] = [];
+    try {
+      tasks = await listStoppedRange(post, config, start, BACKFILL_LOOKBACK);
+    } catch (error) {
+      panel.setStatus(`回填失败：${describeError(error)}`, 'error');
+      return;
+    }
+
+    // 同一 URL 在 uris 里会重复多份（aria2 为每个连接记一条），按 URL 去重
+    const urls: string[] = [];
+    for (const task of tasks) {
+      if (task.status !== 'complete') continue;
+      for (const file of task.files) {
+        if (file.uri && !urls.includes(file.uri)) urls.push(file.uri);
+      }
+    }
+    if (!urls.length) {
+      panel.setStatus('aria2 里没有已完成任务', 'error');
+      return;
+    }
+
+    // 同一个 mod 只查一次文件列表；失败也缓存，
+    // 免得同 mod 的后续文件反复重试同一个坏请求
+    const fileCache = new Map<string, ClaimFile[] | null>();
+    const done = loadDownloaded();
+    const seen = new Set<string>();
+    const marked: string[] = [];
+    const already: string[] = [];
+    let skipped = 0;
+    let failed = 0;
+
+    for (let index = 0; index < urls.length; index += 1) {
+      if (index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${urls.length}…`);
+
+      const parsed = parseNexusCdnUrl(urls[index]);
+      if (!parsed) {
+        skipped += 1;
+        continue;
+      }
+
+      const cacheKey = `${parsed.gameId}/${parsed.modId}`;
+      if (!fileCache.has(cacheKey)) {
+        try {
+          const files = await fetchModFiles(transport, Number(parsed.modId), parsed.gameId);
+          fileCache.set(
+            cacheKey,
+            files.map((entry) => ({
+              fileId: entry.fileId,
+              name: entry.name,
+              version: entry.version,
+              uri: entry.uri,
+            })),
+          );
+        } catch {
+          fileCache.set(cacheKey, null);
+        }
+      }
+      const files = fileCache.get(cacheKey);
+      if (!files) {
+        failed += 1;
+        continue;
+      }
+
+      const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+      if (!fileId) {
+        skipped += 1;
+        continue;
+      }
+      // 按「本次新增」计数：写标记本身幂等，但同一条记录可能在多个任务里重复出现
+      if (done[fileId] || seen.has(fileId)) {
+        already.push(fileId);
+        continue;
+      }
+      seen.add(fileId);
+      markDownloaded(fileId);
+      marked.push(fileId);
+      panel.rowOf(fileId)?.setAttribute('state', 'done');
+    }
+
+    if (marked.some((fileId) => currentFiles.some((file) => file.fileId === fileId))) {
+      renderRows(currentFiles);
+    }
+    panel.setStatus(
+      `回填完成：新增 ${marked.length}、已存在 ${already.length}、跳过 ${skipped}、失败 ${failed}`,
+      'ok',
+    );
+  }
+
   async function handleTool(tool: ToolAction | 'settings'): Promise<void> {
     switch (tool) {
       case 'refresh':
@@ -937,5 +1069,11 @@ export async function mountDetailPanel(
   void restoreDirectory();
   // 认领由 reload 与 aria2 探测两侧共同触发（见 maybeClaimActiveTasks），这里不再单独调用
   syncAuthState();
-  return { reload, files: () => currentFiles, stats: () => stats, panel };
+  return {
+    reload,
+    files: () => currentFiles,
+    stats: () => stats,
+    backfill: () => backfillAll(),
+    panel,
+  };
 }

@@ -1,9 +1,9 @@
 // ==UserScript==
-// @name            Nexus Mods 下载增强
-// @namespace       e8.nexusmods.download
-// @version         0.0.1
-// @description     Nexus Mods 下载增强：按 mod 归档到「游戏名/Mod名」、断点续传、图片与 aria2 下载。界面用 Web Component + Shadow DOM 隔离，与任何同类脚本都不冲突。
-// @description:en  Nexus Mods download enhancements: per-mod folders, resumable downloads, image and aria2 downloads. UI rendered in isolated Web Components, so it never collides with other scripts.
+// @name            Nexus Mods Downloader
+// @namespace       https://github.com/EIGHTfs/Userscript-nexusmods-downloader
+// @version         0.1.0
+// @description     按 mod 建文件夹归档文件与图片，支持 aria2 远程下载、断点续传与已下载标记。
+// @description:en  Per-mod folders for files and images, aria2 remote downloads, resumable transfers and downloaded markers for Nexus Mods.
 // @license         MIT
 // @match           https://www.nexusmods.com/*
 // @grant           GM_deleteValue
@@ -19,20 +19,21 @@
 
 (function() {
 	"use strict";
+	var PREFIX = "nexus-dl";
 	function tag(name) {
-		return `nmd-${name}`;
+		return `${PREFIX}-${name}`;
 	}
 	function storageKey(name) {
-		return `nmd.${name}`;
+		return `${PREFIX}.${name}`;
 	}
 	function eventName(name) {
-		return `nmd-${name}`;
+		return `${PREFIX}-${name}`;
 	}
 	function scopedId(name) {
-		return `nmd-${name}`;
+		return `${PREFIX}-${name}`;
 	}
 	function rootAttr(name) {
-		return `data-nmd-${name}`;
+		return `data-${PREFIX}-${name}`;
 	}
 	var DRAG_THRESHOLD = 4;
 	var DEFAULT_NO_DRAG = "button, select, input, textarea, option, a";
@@ -67,20 +68,94 @@
 			}
 		};
 	}
+	function createDragSession(ctx) {
+		let basePos = null;
+		let dragging = false;
+		let dragFrom = null;
+		function down(event) {
+			if (event.pointerType === "mouse" && event.button !== 0) return;
+			const current = event.currentTarget;
+			const target = event.composedPath?.()[0] ?? event.target;
+			if (!(current?.dataset?.dragHandle === "self") && target?.closest?.(ctx.noDragSelector)) return;
+			basePos = ctx.basePosOf();
+			dragFrom = {
+				x: event.clientX,
+				y: event.clientY,
+				id: event.pointerId,
+				active: false,
+				axis: ctx.axisOf(current),
+				abandoned: false
+			};
+			try {
+				current?.setPointerCapture(event.pointerId);
+			} catch {}
+		}
+		function move(event) {
+			if (!dragFrom || event.pointerId !== dragFrom.id || !basePos) return;
+			if (dragFrom.abandoned) return;
+			const totalDx = event.clientX - dragFrom.x;
+			const totalDy = event.clientY - dragFrom.y;
+			if (!dragFrom.active) {
+				const horizontal = Math.abs(totalDx);
+				const vertical = Math.abs(totalDy);
+				if (Math.max(horizontal, vertical) < DRAG_THRESHOLD) return;
+				if (dragFrom.axis === "horizontal" && horizontal <= vertical) {
+					dragFrom.abandoned = true;
+					return;
+				}
+				dragFrom.active = true;
+				dragging = true;
+				ctx.root.classList.add("is-dragging");
+				ctx.onStart?.();
+				if (event.cancelable) event.preventDefault();
+			}
+			ctx.queue({
+				left: basePos.left + totalDx,
+				top: basePos.top + totalDy
+			});
+		}
+		function end() {
+			if (!dragFrom) return;
+			const wasActive = dragFrom.active;
+			dragFrom = null;
+			ctx.root.classList.remove("is-dragging");
+			if (!wasActive) {
+				dragging = false;
+				return;
+			}
+			ctx.flush();
+			dragging = false;
+			const left = Number(ctx.root.dataset.dragLeft);
+			const top = Number(ctx.root.dataset.dragTop);
+			const next = ctx.writeStyle(Number.isFinite(left) && Number.isFinite(top) ? {
+				left,
+				top
+			} : ctx.basePosOf());
+			ctx.onEnd?.(next);
+		}
+		function renderDrag(pos) {
+			if (!dragging || !basePos) return null;
+			return ctx.writeTransform(pos, basePos);
+		}
+		return {
+			down,
+			move,
+			end,
+			isDragging: () => dragging,
+			isTracking: () => dragFrom !== null,
+			renderDrag
+		};
+	}
+	function computeOpenDirection(anchor, fabSize) {
+		const centerX = anchor.left + fabSize.width / 2;
+		const centerY = anchor.top + fabSize.height / 2;
+		const openLeft = centerX >= window.innerWidth / 2;
+		return `${centerY >= window.innerHeight / 2 ? "up" : "down"}-${openLeft ? "left" : "right"}`;
+	}
 	function createDraggablePanel(options) {
 		const { root } = options;
-		const specs = options.handles.filter((item) => Boolean(item)).map((item) => "element" in item ? item : { element: item });
 		const noDragSelector = options.noDragSelector ?? DEFAULT_NO_DRAG;
-		let basePos = null;
-		let dragFrom = null;
-		let dragging = false;
-		function currentPos() {
-			const rect = root.getBoundingClientRect();
-			return {
-				left: rect.left,
-				top: rect.top
-			};
-		}
+		const specs = options.handles.filter((item) => Boolean(item)).map((item) => "element" in item ? item : { element: item });
 		function clamp(pos, form) {
 			if (options.clamp) return options.clamp(pos, form);
 			return clampToViewport(pos, options.sizeOf(form));
@@ -99,106 +174,59 @@
 			root.dataset.dragLeft = String(Math.round(pos.left));
 			root.dataset.dragTop = String(Math.round(pos.top));
 		}
-		function writeTransform(pos) {
+		function currentPos() {
+			const rect = root.getBoundingClientRect();
+			return {
+				left: rect.left,
+				top: rect.top
+			};
+		}
+		function writeTransform(pos, basePos) {
 			const next = clamp(pos, options.form());
-			const dx = next.left - (basePos?.left ?? next.left);
-			const dy = next.top - (basePos?.top ?? next.top);
+			const dx = next.left - basePos.left;
+			const dy = next.top - basePos.top;
 			root.style.transform = `translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0)`;
 			rememberPos(next);
 			return next;
 		}
-		const scheduler = createScheduler((pos) => {
-			if (dragging) writeTransform(pos);
-			else writeStyle(pos);
-		});
-		function computeOpenDirection(anchor) {
-			const box = options.sizeOf("collapsed");
-			const centerX = anchor.left + box.width / 2;
-			const centerY = anchor.top + box.height / 2;
-			const openLeft = centerX >= window.innerWidth / 2;
-			return `${centerY >= window.innerHeight / 2 ? "up" : "down"}-${openLeft ? "left" : "right"}`;
-		}
-		function placeForForm(form) {
-			const anchor = options.readPosition() ?? currentPos();
-			root.dataset.openDir = computeOpenDirection(anchor);
-			return writeStyle(anchor, form);
-		}
-		function onPointerDown(event) {
-			if (event.pointerType === "mouse" && event.button !== 0) return;
-			const current = event.currentTarget;
-			const target = event.composedPath?.()[0] ?? event.target;
-			if (!(current?.dataset?.dragHandle === "self") && target?.closest?.(noDragSelector)) return;
-			basePos = currentPos();
-			dragFrom = {
-				x: event.clientX,
-				y: event.clientY,
-				id: event.pointerId,
-				active: false,
-				axis: current?.dataset?.dragAxis === "horizontal" ? "horizontal" : "free",
-				abandoned: false
-			};
-			try {
-				current?.setPointerCapture(event.pointerId);
-			} catch {}
-		}
-		function onPointerMove(event) {
-			if (!dragFrom || event.pointerId !== dragFrom.id || !basePos) return;
-			if (dragFrom.abandoned) return;
-			const totalDx = event.clientX - dragFrom.x;
-			const totalDy = event.clientY - dragFrom.y;
-			if (!dragFrom.active) {
-				const horizontal = Math.abs(totalDx);
-				const vertical = Math.abs(totalDy);
-				if (Math.max(horizontal, vertical) < DRAG_THRESHOLD) return;
-				if (dragFrom.axis === "horizontal" && horizontal <= vertical) {
-					dragFrom.abandoned = true;
-					return;
-				}
-				dragFrom.active = true;
-				dragging = true;
-				root.classList.add("is-dragging");
-				if (event.cancelable) event.preventDefault();
+		const session = createDragSession({
+			root,
+			noDragSelector,
+			clamp,
+			basePosOf: currentPos,
+			writeStyle,
+			writeTransform,
+			queue: (pos) => scheduler.queue(pos),
+			flush: () => scheduler.flushNow(),
+			axisOf: (current) => current?.dataset?.dragAxis === "horizontal" ? "horizontal" : "free",
+			onStart: options.onDragStart,
+			onEnd: (pos) => {
+				options.writePosition(pos);
+				options.onDragEnd?.(pos);
 			}
-			scheduler.queue({
-				left: basePos.left + totalDx,
-				top: basePos.top + totalDy
-			});
-		}
-		function endDrag() {
-			if (!dragFrom) return;
-			const wasActive = dragFrom.active;
-			dragFrom = null;
-			root.classList.remove("is-dragging");
-			if (!wasActive) {
-				dragging = false;
+		});
+		const scheduler = createScheduler((pos) => {
+			const next = session.renderDrag(pos);
+			if (next) {
+				options.onDragMove?.(next);
 				return;
 			}
-			scheduler.flushNow();
-			dragging = false;
-			const left = Number(root.dataset.dragLeft);
-			const top = Number(root.dataset.dragTop);
-			const next = writeStyle(Number.isFinite(left) && Number.isFinite(top) ? {
-				left,
-				top
-			} : currentPos());
-			options.writePosition(next);
-			options.onDragEnd?.(next);
-		}
+			writeStyle(pos);
+		});
 		for (const spec of specs) {
 			if (spec.axis) spec.element.dataset.dragAxis = spec.axis;
-			spec.element.addEventListener("pointerdown", onPointerDown);
-			spec.element.addEventListener("pointermove", onPointerMove);
-			spec.element.addEventListener("pointerup", endDrag);
-			spec.element.addEventListener("pointercancel", endDrag);
+			spec.element.addEventListener("pointerdown", session.down);
+			spec.element.addEventListener("pointermove", session.move);
+			spec.element.addEventListener("pointerup", session.end);
+			spec.element.addEventListener("pointercancel", session.end);
 		}
-		const onResize = () => {
-			if (root.hidden || dragFrom) return;
-			clampIntoView();
-		};
 		function clampIntoView() {
-			if (root.hidden || dragFrom) return null;
+			if (root.hidden || session.isTracking()) return null;
 			return writeStyle(currentPos());
 		}
+		const onResize = () => {
+			clampIntoView();
+		};
 		window.addEventListener("resize", onResize);
 		window.addEventListener("orientationchange", onResize);
 		return {
@@ -208,16 +236,21 @@
 			openDirection: () => String(root.dataset.openDir || "up-left"),
 			dispose() {
 				for (const spec of specs) {
-					spec.element.removeEventListener("pointerdown", onPointerDown);
-					spec.element.removeEventListener("pointermove", onPointerMove);
-					spec.element.removeEventListener("pointerup", endDrag);
-					spec.element.removeEventListener("pointercancel", endDrag);
+					spec.element.removeEventListener("pointerdown", session.down);
+					spec.element.removeEventListener("pointermove", session.move);
+					spec.element.removeEventListener("pointerup", session.end);
+					spec.element.removeEventListener("pointercancel", session.end);
 				}
 				window.removeEventListener("resize", onResize);
 				window.removeEventListener("orientationchange", onResize);
 				scheduler.flushNow();
 			}
 		};
+		function placeForForm(form) {
+			const anchor = options.readPosition() ?? currentPos();
+			root.dataset.openDir = computeOpenDirection(anchor, options.sizeOf("collapsed"));
+			return writeStyle(anchor, form);
+		}
 	}
 	var TOKENS = {
 		"bg-base": "#14141a",
@@ -270,7 +303,7 @@
 		"font-size-xs": "11px"
 	};
 	function cssVarName(name) {
-		return `--nmd-${name}`;
+		return `--${PREFIX}-${name}`;
 	}
 	function ref(name) {
 		return `var(${cssVarName(name)}, ${TOKENS[name]})`;
@@ -473,6 +506,40 @@
 			this.#placePanel();
 		};
 		#lastDragEndAt = 0;
+		#dragOrigin = null;
+		#handleDragStart = () => {
+			const shell = this.#panel;
+			const fab = this.#fab;
+			if (!shell || !fab || shell.hidden) {
+				this.#dragOrigin = null;
+				return;
+			}
+			const fabRect = fab.getBoundingClientRect();
+			this.#dragOrigin = {
+				fab: {
+					left: fabRect.left,
+					top: fabRect.top
+				},
+				panel: {
+					left: shell.offsetLeft,
+					top: shell.offsetTop
+				}
+			};
+		};
+		#handleDragMove = (pos) => {
+			const origin = this.#dragOrigin;
+			const shell = this.#panel;
+			if (!origin || !shell) return;
+			const dx = pos.left - origin.fab.left;
+			const dy = pos.top - origin.fab.top;
+			shell.style.transform = `translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0)`;
+		};
+		#handleDragEnd = () => {
+			this.#lastDragEndAt = Date.now();
+			this.#dragOrigin = null;
+			if (this.#panel) this.#panel.style.transform = "";
+			this.#placePanel();
+		};
 		#handleOutsidePointerDown = (event) => {
 			if (!this.isOpen) return;
 			if ((typeof event.composedPath === "function" ? event.composedPath() : []).includes(this)) return;
@@ -517,10 +584,9 @@
 					}));
 				},
 				clamp: (pos) => this.#clamp(pos),
-				onDragEnd: () => {
-					this.#lastDragEndAt = Date.now();
-					this.#placePanel();
-				}
+				onDragStart: () => this.#handleDragStart(),
+				onDragMove: (pos) => this.#handleDragMove(pos),
+				onDragEnd: () => this.#handleDragEnd()
 			});
 			this.#dragger.restore();
 			document.addEventListener("pointerdown", this.#handleOutsidePointerDown, true);
@@ -815,6 +881,26 @@
 		const result = await callRpc(post, config, "aria2.getVersion");
 		return String(result?.version ?? "unknown");
 	}
+	async function getGlobalStat(post, config) {
+		const raw = await callRpc(post, config, "aria2.getGlobalStat", []) ?? {};
+		const toNumber = (value) => {
+			const parsed = Number.parseInt(String(value ?? "0"), 10);
+			return Number.isFinite(parsed) ? parsed : 0;
+		};
+		return {
+			numStopped: toNumber(raw.numStopped),
+			numActive: toNumber(raw.numActive),
+			numWaiting: toNumber(raw.numWaiting)
+		};
+	}
+	async function listStoppedRange(post, config, start, limit) {
+		const result = await callRpc(post, config, "aria2.tellStopped", [
+			Math.max(0, Math.trunc(start) || 0),
+			Math.max(1, Math.trunc(limit) || 1),
+			STOPPED_KEYS
+		]);
+		return (Array.isArray(result) ? result : []).map(parseTask).filter((task) => task !== null);
+	}
 	var memory = new Map();
 	function hasGm() {
 		return typeof GM_getValue === "function" && typeof GM_setValue === "function";
@@ -857,7 +943,8 @@
 		aria2Url: "",
 		aria2Token: "",
 		aria2Connections: 8,
-		imageBatchLimit: 20
+		imageBatchLimit: 20,
+		imageFolder: true
 	};
 	var SETTINGS_KEY = "settings";
 	function loadSettings() {
@@ -986,6 +1073,15 @@
     }
     input::placeholder { color: ${ref("text-dim")}; }
 
+    /* 复选框行：label 默认竖排，这里要横排对齐 */
+    label.check {
+      flex-direction: row;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+    label.check input { width: 14px; height: 14px; accent-color: ${ref("accent")}; }
+
     .hint {
       margin: 0;
       font-size: ${ref("font-size-xs")};
@@ -1029,6 +1125,21 @@
     }
     .test-result[data-tone="ok"] { color: ${ref("success")}; }
     .test-result[data-tone="error"] { color: ${ref("danger")}; }
+
+    /* 回填按钮：一次性动作，样式与表单控件区分开 */
+    .backfill {
+      align-self: flex-start;
+      height: 30px;
+      padding: 0 12px;
+      border-radius: ${ref("radius-md")};
+      border: 1px solid ${ref("border-strong")};
+      background: ${ref("bg-raised")};
+      color: ${ref("text")};
+      font: inherit;
+      font-size: ${ref("font-size-xs")};
+      cursor: pointer;
+    }
+    .backfill:hover { border-color: ${ref("accent")}; color: ${ref("accent-hover")}; }
 
     .actions {
       display: flex;
@@ -1100,6 +1211,14 @@
           <input class="image-limit" type="number" min="1" max="50" step="1" inputmode="numeric" />
         </label>
       </div>
+
+      <label class="check">
+        <input class="image-folder" type="checkbox" />
+        图片单独放进 images 子目录
+      </label>
+
+      <button class="backfill" type="button">从 aria2 回填已下载</button>
+      <p class="hint">把 aria2 历史里已完成、但本机没记录的文件补记为已下载。会扫最近 1000 条记录。</p>
     </fieldset>
   </form>
 
@@ -1115,6 +1234,7 @@
 		#archiveRoot = null;
 		#connections = null;
 		#imageLimit = null;
+		#imageFolder = null;
 		#testButton = null;
 		#testResult = null;
 		#handleSave = () => {
@@ -1136,9 +1256,16 @@
 				aria2Token: "",
 				archiveRoot: "",
 				aria2Connections: DEFAULT_SETTINGS.aria2Connections,
-				imageBatchLimit: DEFAULT_SETTINGS.imageBatchLimit
+				imageBatchLimit: DEFAULT_SETTINGS.imageBatchLimit,
+				imageFolder: DEFAULT_SETTINGS.imageFolder
 			});
 			this.setTestResult("");
+		};
+		#handleBackfill = () => {
+			this.dispatchEvent(new CustomEvent(eventName("settings-backfill"), {
+				bubbles: true,
+				composed: true
+			}));
 		};
 		#handleTest = () => {
 			this.dispatchEvent(new CustomEvent(eventName("settings-test"), {
@@ -1156,6 +1283,7 @@
 			this.#archiveRoot = root.querySelector(".archive-root");
 			this.#connections = root.querySelector(".connections");
 			this.#imageLimit = root.querySelector(".image-limit");
+			this.#imageFolder = root.querySelector(".image-folder");
 			this.#testButton = root.querySelector(".test");
 			this.#testResult = root.querySelector(".test-result");
 		}
@@ -1164,12 +1292,14 @@
 			this.shadowRoot?.querySelector(".close")?.addEventListener("click", this.#handleClose);
 			this.shadowRoot?.querySelector(".reset")?.addEventListener("click", this.#handleReset);
 			this.#testButton?.addEventListener("click", this.#handleTest);
+			this.shadowRoot?.querySelector(".backfill")?.addEventListener("click", this.#handleBackfill);
 		}
 		disconnectedCallback() {
 			this.shadowRoot?.querySelector(".save")?.removeEventListener("click", this.#handleSave);
 			this.shadowRoot?.querySelector(".close")?.removeEventListener("click", this.#handleClose);
 			this.shadowRoot?.querySelector(".reset")?.removeEventListener("click", this.#handleReset);
 			this.#testButton?.removeEventListener("click", this.#handleTest);
+			this.shadowRoot?.querySelector(".backfill")?.removeEventListener("click", this.#handleBackfill);
 		}
 		fill(values) {
 			if (this.#url) this.#url.value = values.aria2Url ?? "";
@@ -1177,6 +1307,7 @@
 			if (this.#archiveRoot) this.#archiveRoot.value = values.archiveRoot ?? "";
 			if (this.#connections) this.#connections.value = String(values.aria2Connections ?? "");
 			if (this.#imageLimit) this.#imageLimit.value = String(values.imageBatchLimit ?? "");
+			if (this.#imageFolder) this.#imageFolder.checked = values.imageFolder !== false;
 		}
 		readDraft() {
 			return {
@@ -1184,7 +1315,8 @@
 				aria2Token: (this.#token?.value ?? "").trim(),
 				archiveRoot: (this.#archiveRoot?.value ?? "").trim(),
 				aria2Connections: Number(this.#connections?.value || 0),
-				imageBatchLimit: Number(this.#imageLimit?.value || 0)
+				imageBatchLimit: Number(this.#imageLimit?.value || 0),
+				imageFolder: Boolean(this.#imageFolder?.checked)
 			};
 		}
 		setTestResult(text, tone = "info") {
@@ -3073,6 +3205,7 @@
 	}
 	var ARIA2_PROBE_TIMEOUT_MS = 5e3;
 	var FINISHED_LOOKBACK = 100;
+	var BACKFILL_LOOKBACK = 1e3;
 	async function probeAria2(url, token) {
 		const timeout = new Promise((_resolve, reject) => {
 			setTimeout(() => reject(new Error("探测超时")), ARIA2_PROBE_TIMEOUT_MS);
@@ -3525,7 +3658,7 @@
 				return;
 			}
 			const directory = root.handle;
-			const imagesFolder = `${folderPrefix}/images`;
+			const imagesFolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
 			let saved = 0;
 			for (let index = 0; index < urls.length; index += 1) {
 				panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
@@ -3560,7 +3693,8 @@
 				return;
 			}
 			const root = settings.archiveRoot.trim().replace(/\/+$/, "");
-			const dir = root ? `${root}/${folderPrefix}/images` : void 0;
+			const imageSubfolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
+			const dir = root ? `${root}/${imageSubfolder}` : void 0;
 			const batches = splitIntoBatches(urls, imageBatchLimit());
 			let sent = 0;
 			for (let index = 0; index < batches.length; index += 1) {
@@ -3652,6 +3786,90 @@
 			}
 			if (result.skipped.length) console.debug("[aria2] 回填跳过：", summarizeSkipReasons(result.skipped));
 		}
+		async function backfillAll() {
+			if (!aria2Sender || !settings.aria2Url) {
+				panel.setStatus("先在设置里填 aria2 地址", "error");
+				return;
+			}
+			if (aria2State !== "ready") {
+				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+				return;
+			}
+			const post = createGmPost();
+			const config = {
+				url: settings.aria2Url,
+				token: settings.aria2Token
+			};
+			panel.setStatus("正在读取 aria2 已完成记录…");
+			let start = 0;
+			try {
+				const stat = await getGlobalStat(post, config);
+				start = Math.max(0, stat.numStopped - BACKFILL_LOOKBACK);
+			} catch {}
+			let tasks = [];
+			try {
+				tasks = await listStoppedRange(post, config, start, BACKFILL_LOOKBACK);
+			} catch (error) {
+				panel.setStatus(`回填失败：${describeError(error)}`, "error");
+				return;
+			}
+			const urls = [];
+			for (const task of tasks) {
+				if (task.status !== "complete") continue;
+				for (const file of task.files) if (file.uri && !urls.includes(file.uri)) urls.push(file.uri);
+			}
+			if (!urls.length) {
+				panel.setStatus("aria2 里没有已完成任务", "error");
+				return;
+			}
+			const fileCache = new Map();
+			const done = loadDownloaded();
+			const seen = new Set();
+			const marked = [];
+			const already = [];
+			let skipped = 0;
+			let failed = 0;
+			for (let index = 0; index < urls.length; index += 1) {
+				if (index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${urls.length}…`);
+				const parsed = parseNexusCdnUrl(urls[index]);
+				if (!parsed) {
+					skipped += 1;
+					continue;
+				}
+				const cacheKey = `${parsed.gameId}/${parsed.modId}`;
+				if (!fileCache.has(cacheKey)) try {
+					const files = await fetchModFiles(transport, Number(parsed.modId), parsed.gameId);
+					fileCache.set(cacheKey, files.map((entry) => ({
+						fileId: entry.fileId,
+						name: entry.name,
+						version: entry.version,
+						uri: entry.uri
+					})));
+				} catch {
+					fileCache.set(cacheKey, null);
+				}
+				const files = fileCache.get(cacheKey);
+				if (!files) {
+					failed += 1;
+					continue;
+				}
+				const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+				if (!fileId) {
+					skipped += 1;
+					continue;
+				}
+				if (done[fileId] || seen.has(fileId)) {
+					already.push(fileId);
+					continue;
+				}
+				seen.add(fileId);
+				markDownloaded(fileId);
+				marked.push(fileId);
+				panel.rowOf(fileId)?.setAttribute("state", "done");
+			}
+			if (marked.some((fileId) => currentFiles.some((file) => file.fileId === fileId))) renderRows(currentFiles);
+			panel.setStatus(`回填完成：新增 ${marked.length}、已存在 ${already.length}、跳过 ${skipped}、失败 ${failed}`, "ok");
+		}
 		async function handleTool(tool) {
 			switch (tool) {
 				case "refresh":
@@ -3696,6 +3914,7 @@
 			reload,
 			files: () => currentFiles,
 			stats: () => stats,
+			backfill: () => backfillAll(),
 			panel
 		};
 	}
@@ -3705,7 +3924,7 @@
 		if (context.mode === "collection") return `collection:${context.domain}:${context.collectionSlug}`;
 		return `${context.mode}:${context.domain}`;
 	}
-	var REVEAL_KEYFRAMES = `nmd-defined-reveal`;
+	var REVEAL_KEYFRAMES = `${PREFIX}-defined-reveal`;
 	var GUARD_CSS = `
   ${tag("dock")}:not(:defined) {
     visibility: hidden;
@@ -3749,7 +3968,8 @@
 			aria2Token: draft.aria2Token.trim(),
 			archiveRoot: draft.archiveRoot.trim(),
 			aria2Connections: normalizeInteger(draft.aria2Connections, DEFAULT_SETTINGS.aria2Connections, 1, 16),
-			imageBatchLimit: normalizeInteger(draft.imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50)
+			imageBatchLimit: normalizeInteger(draft.imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50),
+			imageFolder: Boolean(draft.imageFolder)
 		};
 	}
 	function bindSettingsPanel(dock) {
@@ -3770,6 +3990,10 @@
 			dock.open();
 		};
 		dock.addEventListener(eventName("settings-close"), () => showSettings(false));
+		dock.addEventListener(eventName("settings-backfill"), () => {
+			showSettings(false);
+			currentPanel?.backfill();
+		});
 		dock.addEventListener(eventName("settings-test"), (event) => {
 			const draft = normalizeDraft(event.detail);
 			const element = settingsElement;
@@ -3801,9 +4025,13 @@
 		});
 		return () => showSettings(true);
 	}
+	var currentPanel = null;
 	function mountPanelInto(dock) {
 		for (const child of Array.from(dock.children)) child.remove();
-		mountDetailPanel(dock).catch(() => void 0);
+		currentPanel = null;
+		mountDetailPanel(dock).then((controller) => {
+			currentPanel = controller;
+		}).catch(() => void 0);
 	}
 	function watchRoute(dock) {
 		let lastKey = routeKey(parsePageContext(location.href));

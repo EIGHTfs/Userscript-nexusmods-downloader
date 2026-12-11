@@ -92,6 +92,7 @@ async function mount(sender: SenderStub, tasks: Aria2Task[]) {
       aria2Token: '',
       aria2Connections: 8,
       imageBatchLimit: 20,
+      imageFolder: true,
     },
     aria2Ready: true,
     aria2Sender: sender as unknown as Aria2SenderLike,
@@ -172,6 +173,7 @@ describe('刷新后认领活动任务', () => {
         aria2Token: '',
         aria2Connections: 8,
         imageBatchLimit: 20,
+        imageFolder: true,
       },
       // 不给 aria2Ready，而是注入一个可控的探测：模拟「列表已就绪、探测还没回来」
       probeAria2: () => probePending,
@@ -206,6 +208,7 @@ describe('刷新后认领活动任务', () => {
         aria2Token: '',
         aria2Connections: 8,
         imageBatchLimit: 20,
+        imageFolder: true,
       },
       aria2Ready: true,
       aria2Sender: sender as unknown as Aria2SenderLike,

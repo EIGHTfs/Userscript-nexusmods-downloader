@@ -13,7 +13,7 @@ import { readJson, writeJson } from './core/storage';
 import type { DockElement } from './components/dock';
 import { type SettingsDraft, type SettingsElement } from './components/settings';
 import './components/settings';
-import { mountDetailPanel } from './page/detail';
+import { type DetailController, mountDetailPanel } from './page/detail';
 import { parsePageContext } from './page/context';
 import { ROUTE_POLL_MS, routeKey } from './page/route-key';
 import { installGuardStyle } from './ui/guard-style';
@@ -71,6 +71,7 @@ function normalizeDraft(draft: SettingsDraft): SettingsDraft {
     archiveRoot: draft.archiveRoot.trim(),
     aria2Connections: normalizeInteger(draft.aria2Connections, DEFAULT_SETTINGS.aria2Connections, 1, 16),
     imageBatchLimit: normalizeInteger(draft.imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50),
+    imageFolder: Boolean(draft.imageFolder),
   };
 }
 
@@ -96,6 +97,12 @@ function bindSettingsPanel(dock: DockElement): () => void {
   };
 
   dock.addEventListener(eventName('settings-close'), () => showSettings(false));
+
+  // 回填：先收起设置（用户要看到结果），再交给面板去扫 aria2 历史
+  dock.addEventListener(eventName('settings-backfill'), () => {
+    showSettings(false);
+    void currentPanel?.backfill();
+  });
 
   // 测试连接：只在设置面板里点，用的是表单里当前填的值（不必先保存）
   dock.addEventListener(eventName('settings-test'), (event) => {
@@ -140,9 +147,17 @@ function bindSettingsPanel(dock: DockElement): () => void {
  * 换页时先清掉旧面板：两套面板并存会同时响应工具栏事件、各自轮询 aria2，
  * 表现为重复发送与进度乱跳。
  */
+/** 当前面板控制器：设置里的「从 aria2 回填」按钮要用它 */
+let currentPanel: DetailController | null = null;
+
 function mountPanelInto(dock: DockElement): void {
   for (const child of Array.from(dock.children)) child.remove();
-  void mountDetailPanel(dock).catch(() => undefined);
+  currentPanel = null;
+  void mountDetailPanel(dock)
+    .then((controller) => {
+      currentPanel = controller;
+    })
+    .catch(() => undefined);
 }
 
 /**
