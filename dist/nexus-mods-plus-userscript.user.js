@@ -1003,9 +1003,9 @@
 
       <label>
         RPC 地址
-        <input class="aria2-url" type="url" placeholder="http://192.168.1.10:6800/jsonrpc" autocomplete="off" />
+        <input class="aria2-url" type="url" placeholder="http://你的地址:6800/jsonrpc" autocomplete="off" />
       </label>
-      <p class="hint">留空则不显示「→ aria2」按钮。局域网地址要写全，端口一般是 6800。</p>
+      <p class="hint">留空则不显示「→ aria2」按钮。地址要写全（含端口），一般是 6800。</p>
 
       <div class="token-line">
         <label>
@@ -1015,6 +1015,12 @@
         <button class="test" type="button">测试连接</button>
       </div>
       <p class="test-result"></p>
+
+      <label>
+        归档根目录
+        <input class="archive-root" type="text" placeholder="aria2 那台机器上的绝对路径" autocomplete="off" />
+      </label>
+      <p class="hint">aria2 收到的是它自己机器上的路径，所以必须写绝对路径；留空则用它自己的默认下载目录。</p>
 
       <div class="row">
         <label>
@@ -1038,6 +1044,7 @@
 		static observedAttributes = [];
 		#url = null;
 		#token = null;
+		#archiveRoot = null;
 		#connections = null;
 		#imageLimit = null;
 		#testButton = null;
@@ -1059,8 +1066,9 @@
 			this.fill({
 				aria2Url: "",
 				aria2Token: "",
-				aria2Connections: 8,
-				imageBatchLimit: 20
+				archiveRoot: "",
+				aria2Connections: DEFAULT_SETTINGS.aria2Connections,
+				imageBatchLimit: DEFAULT_SETTINGS.imageBatchLimit
 			});
 			this.setTestResult("");
 		};
@@ -1077,6 +1085,7 @@
 			root.append(SETTINGS_TEMPLATE.content.cloneNode(true));
 			this.#url = root.querySelector(".aria2-url");
 			this.#token = root.querySelector(".aria2-token");
+			this.#archiveRoot = root.querySelector(".archive-root");
 			this.#connections = root.querySelector(".connections");
 			this.#imageLimit = root.querySelector(".image-limit");
 			this.#testButton = root.querySelector(".test");
@@ -1097,6 +1106,7 @@
 		fill(values) {
 			if (this.#url) this.#url.value = values.aria2Url ?? "";
 			if (this.#token) this.#token.value = values.aria2Token ?? "";
+			if (this.#archiveRoot) this.#archiveRoot.value = values.archiveRoot ?? "";
 			if (this.#connections) this.#connections.value = String(values.aria2Connections ?? "");
 			if (this.#imageLimit) this.#imageLimit.value = String(values.imageBatchLimit ?? "");
 		}
@@ -1104,6 +1114,7 @@
 			return {
 				aria2Url: (this.#url?.value ?? "").trim(),
 				aria2Token: (this.#token?.value ?? "").trim(),
+				archiveRoot: (this.#archiveRoot?.value ?? "").trim(),
 				aria2Connections: Number(this.#connections?.value || 0),
 				imageBatchLimit: Number(this.#imageLimit?.value || 0)
 			};
@@ -3295,6 +3306,7 @@
 		return {
 			aria2Url: draft.aria2Url.trim(),
 			aria2Token: draft.aria2Token.trim(),
+			archiveRoot: draft.archiveRoot.trim(),
 			aria2Connections: normalizeInteger(draft.aria2Connections, DEFAULT_SETTINGS.aria2Connections, 1, 16),
 			imageBatchLimit: normalizeInteger(draft.imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50)
 		};

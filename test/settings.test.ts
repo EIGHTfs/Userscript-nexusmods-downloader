@@ -5,7 +5,13 @@ import { eventName, tag } from '../src/core/brand';
 
 const SETTINGS_TAG = tag('settings');
 
-const VALUES = { aria2Url: 'http://10.10.10.64:6800/jsonrpc', aria2Token: 'secret', aria2Connections: 8, imageBatchLimit: 20 };
+const VALUES = {
+  aria2Url: 'http://aria2.test:6800/jsonrpc',
+  aria2Token: 'secret',
+  archiveRoot: '/data/downloads/nexus',
+  aria2Connections: 8,
+  imageBatchLimit: 20,
+};
 
 function createSettings(values = VALUES): SettingsElement {
   const element = document.createElement(SETTINGS_TAG) as SettingsElement;
@@ -88,5 +94,25 @@ describe('settings 组件', () => {
     element.remove();
     button?.click();
     expect(listener).not.toHaveBeenCalled();
+  });
+});
+
+describe('归档根目录', () => {
+  it('回填后能原样读回（aria2 要绝对路径，不能被截断或改写）', () => {
+    const element = createSettings();
+    const draft = element.readDraft();
+    expect(draft.archiveRoot).toBe('/data/downloads/nexus');
+  });
+
+  it('恢复默认会把归档根目录清空', () => {
+    const element = createSettings();
+    const reset = query<HTMLButtonElement>(element, '.reset');
+    reset?.click();
+    expect(element.readDraft().archiveRoot).toBe('');
+  });
+
+  it('空值不会变成字符串 "undefined"', () => {
+    const element = createSettings({ ...VALUES, archiveRoot: '' });
+    expect(element.readDraft().archiveRoot).toBe('');
   });
 });

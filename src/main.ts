@@ -65,6 +65,8 @@ function normalizeDraft(draft: SettingsDraft): SettingsDraft {
   return {
     aria2Url: draft.aria2Url.trim(),
     aria2Token: draft.aria2Token.trim(),
+    // 归档根目录是 aria2 那台机器上的绝对路径，原样保留首尾空格以外的内容
+    archiveRoot: draft.archiveRoot.trim(),
     aria2Connections: normalizeInteger(draft.aria2Connections, DEFAULT_SETTINGS.aria2Connections, 1, 16),
     imageBatchLimit: normalizeInteger(draft.imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50),
   };
