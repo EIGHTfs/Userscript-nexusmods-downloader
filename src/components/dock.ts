@@ -1,18 +1,18 @@
 import { eventName, tag } from '../core/brand';
+import { createDraggablePanel, type DraggablePanelHandle, type PanelForm, type Point } from '../ui/draggable-panel';
 import { ref } from '../ui/tokens';
 
 /**
- * 悬浮球 + 面板容器（自定义元素，标签名由 tag() 生成，注释里不写死具体名字）。
+ * 悬浮球 + 面板容器（自定义元素，标签名由 tag() 生成）。
  *
  * 两种形态：
  *   - 空闲：一个下载图标，点击开合面板
- *   - 有任务：变成环形进度 + 中心百分比，球下方显示总速度（迅雷那种一眼看得见进度的样子）
+ *   - 有任务：变成环形进度 + 中心百分比，球下方显示总速度
  *
- * 还能整颗拖到任意位置：按下后移动超过阈值才算拖动，否则仍算一次点击。
- * 没有这个阈值，手一抖就会把「想开面板」变成「把球拖偏」。
+ * 拖动与位置记忆交给 `ui/draggable-panel`：那套逻辑与具体浮层无关，
+ * 这里只提供尺寸与夹取规则（面板相对球向左/右长，有效区域和球不一样大）。
  *
- * 状态一律走属性（open / mode / percent / speed），组件自己不做业务判断；
- * 位置由外层保存与恢复，组件只管拖、并派发 dock-move 事件。
+ * 面板朝视口中心展开：靠右向左长、靠下向上长。写死方向必然有一半位置放不下。
  */
 
 const DOCK_TEMPLATE = document.createElement('template');
@@ -31,6 +31,7 @@ DOCK_TEMPLATE.innerHTML = `
     }
     :host([hidden]) { display: none; }
     [hidden] { display: none !important; }
+    :host(.is-dragging) { cursor: grabbing; }
 
     #fab {
       position: relative;
@@ -77,7 +78,6 @@ DOCK_TEMPLATE.innerHTML = `
     .ring-track { stroke: ${ref('bg-raised')}; }
     .ring-bar {
       stroke: ${ref('accent')};
-      /* 周长 2πr，r=16 时约 100.5；用 dasharray/dashoffset 表现进度 */
       stroke-dasharray: 100.5;
       stroke-dashoffset: 100.5;
       transition: stroke-dashoffset 0.35s ease;
@@ -92,14 +92,13 @@ DOCK_TEMPLATE.innerHTML = `
       pointer-events: none;
     }
 
-    /* 速度挂在小球下方：球内塞不下又不想挤掉百分比 */
     .speed {
       position: absolute;
       left: 50%;
       top: calc(100% + 4px);
       transform: translateX(-50%);
       padding: 1px 6px;
-      border-radius: 999px;
+      border-radius: 4px;
       white-space: nowrap;
       font-size: ${ref('font-size-xs')};
       font-variant-numeric: tabular-nums;
@@ -109,10 +108,9 @@ DOCK_TEMPLATE.innerHTML = `
       pointer-events: none;
     }
 
+    /* —— 面板 —— */
     #panel {
       position: absolute;
-      right: 0;
-      bottom: calc(${ref('fab-size')} + 12px);
       width: ${ref('panel-width')};
       max-height: ${ref('panel-max-height')};
       display: flex;
@@ -122,19 +120,46 @@ DOCK_TEMPLATE.innerHTML = `
       border: 1px solid ${ref('border-strong')};
       background: ${ref('bg-panel')};
       box-shadow: ${ref('shadow-panel')};
-      animation: panel-in 0.14s ease-out;
+      /* 弹出用 transform + opacity：只走合成层，不触发整页重排 */
+      opacity: 0;
+      transform: translate3d(0, 6px, 0) scale(0.985);
+      transform-origin: bottom right;
+      transition: opacity 160ms ease, transform 160ms ease;
+    }
+    :host([open]) #panel {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
     }
     #panel[hidden] { display: none; }
-    @keyframes panel-in {
-      from { opacity: 0; transform: translateY(6px); }
-      to { opacity: 1; transform: translateY(0); }
+
+    /* 展开方向：由 draggable-panel 按「球相对视口中心」写入 data-open-dir，
+       面板永远朝中心长，从任何位置展开都放得下 */
+    :host([data-open-dir="up-left"]) #panel {
+      right: 0;
+      bottom: calc(${ref('fab-size')} + 12px);
+      transform-origin: bottom right;
+    }
+    :host([data-open-dir="up-right"]) #panel {
+      left: 0;
+      bottom: calc(${ref('fab-size')} + 12px);
+      transform-origin: bottom left;
+    }
+    :host([data-open-dir="down-left"]) #panel {
+      right: 0;
+      top: calc(${ref('fab-size')} + 12px);
+      transform-origin: top right;
+    }
+    :host([data-open-dir="down-right"]) #panel {
+      left: 0;
+      top: calc(${ref('fab-size')} + 12px);
+      transform-origin: top left;
     }
 
     #panel::-webkit-scrollbar { width: 8px; }
     #panel::-webkit-scrollbar-thumb { background: ${ref('border-strong')}; border-radius: 4px; }
     #panel::-webkit-scrollbar-track { background: transparent; }
   </style>
-  <button id="fab" part="fab" type="button" aria-expanded="false" aria-controls="panel" aria-label="打开下载面板">
+  <button id="fab" part="fab" type="button" data-drag-handle="self" aria-expanded="false" aria-controls="panel" aria-label="打开下载面板">
     <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
       <polyline points="7 10 12 15 17 10" />
@@ -152,20 +177,11 @@ DOCK_TEMPLATE.innerHTML = `
   </div>
 `;
 
-/** 判定「这是拖动而不是点击」的位移阈值（像素）：低于它算手抖 */
-const DRAG_THRESHOLD_PX = 4;
 /** 环形进度周长：2π × r(16) ≈ 100.53 */
 const RING_CIRCUMFERENCE = 100.5;
-
-interface DragState {
-  active: boolean;
-  moved: boolean;
-  pointerId: number;
-  startX: number;
-  startY: number;
-  originLeft: number;
-  originTop: number;
-}
+/** 面板宽高在未渲染时的兜底值，只用于夹取计算 */
+const FALLBACK_PANEL_WIDTH = 440;
+const FALLBACK_PANEL_HEIGHT = 320;
 
 export class DockElement extends HTMLElement {
   static readonly observedAttributes = ['open', 'mode', 'percent', 'speed'];
@@ -178,90 +194,16 @@ export class DockElement extends HTMLElement {
   #percentText: HTMLElement | null = null;
   #speedText: HTMLElement | null = null;
   #lastNotified: boolean | null = null;
-  #suppressClick = false;
+  #dragger: DraggablePanelHandle | null = null;
+  /** 当前位置（锚点 = 收起态球的位置）；由外部恢复或拖动更新 */
+  #currentPos: Point | null = null;
 
-  #drag: DragState = {
-    active: false,
-    moved: false,
-    pointerId: 0,
-    startX: 0,
-    startY: 0,
-    originLeft: 0,
-    originTop: 0,
-  };
+  /** 当前是拖动后的点击尾巴就忽略：拖动松手时浏览器会补发一次 click */
+  #lastDragEndAt = 0;
 
   #handleClick = (): void => {
-    // 拖动结束时浏览器还会补一次 click，这里吞掉，避免「拖完顺便把面板开关了」
-    if (this.#suppressClick) {
-      this.#suppressClick = false;
-      return;
-    }
+    if (Date.now() - this.#lastDragEndAt < 300) return;
     this.toggle();
-  };
-
-  #handlePointerDown = (event: PointerEvent): void => {
-    if (event.button !== 0) return;
-    // composedPath 的第一个元素是事件真正发生的位置（穿透 shadow 边界），
-    // 直接用 event.target 会被 retarget 成 host，分不清按的是球还是面板空白区
-    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
-    const target = (path[0] ?? event.target) as HTMLElement | null;
-    // 表单控件与需要滚动的列表不参与拖动；
-    // 面板内的按钮不拖（否则按不住），但悬浮球本身仍是按钮——它必须能拖
-    if (target?.closest?.('input, select, textarea, a, .list')) return;
-    if (target?.closest?.('button') && !target.closest('#fab')) return;
-
-    const rect = this.getBoundingClientRect();
-    this.#drag = {
-      active: true,
-      moved: false,
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originLeft: rect.left,
-      originTop: rect.top,
-    };
-    // 拖的是整个悬浮球容器（含面板），所以捕获设在 host 上
-    this.setPointerCapture?.(event.pointerId);
-  };
-
-  /**
-   * 视口尺寸变化后把悬浮球夹回屏幕内。
-   *
-   * 横屏拖到右侧、切回竖屏时右侧坐标会超出屏幕，球就跑到看不见的地方——
-   * 用户视角就是「悬浮球不见了」。只有拖动过（有 left/top）才需要处理。
-   */
-  #handleViewportChange = (): void => {
-    if (!this.style.left || !this.style.top) return;
-    const left = Number.parseFloat(this.style.left) || 0;
-    const top = Number.parseFloat(this.style.top) || 0;
-    this.setPosition(left, top);
-  };
-
-  #handlePointerMove = (event: PointerEvent): void => {
-    if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
-    const deltaX = event.clientX - this.#drag.startX;
-    const deltaY = event.clientY - this.#drag.startY;
-    if (!this.#drag.moved && Math.abs(deltaX) + Math.abs(deltaY) < DRAG_THRESHOLD_PX) return;
-    this.#drag.moved = true;
-    this.setPosition(this.#drag.originLeft + deltaX, this.#drag.originTop + deltaY);
-  };
-
-  #handlePointerUp = (event: PointerEvent): void => {
-    if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
-    const moved = this.#drag.moved;
-    this.#drag.active = false;
-    this.releasePointerCapture?.(event.pointerId);
-    if (!moved) return;
-
-    this.#suppressClick = true;
-    const rect = this.getBoundingClientRect();
-    this.dispatchEvent(
-      new CustomEvent(eventName('dock-move'), {
-        bubbles: true,
-        composed: true,
-        detail: { left: Math.round(rect.left), top: Math.round(rect.top) },
-      }),
-    );
   };
 
   constructor() {
@@ -269,34 +211,40 @@ export class DockElement extends HTMLElement {
     const root = this.attachShadow({ mode: 'open' });
     root.append(DOCK_TEMPLATE.content.cloneNode(true));
     this.#fab = root.querySelector('button');
-    this.#panel = root.querySelector('#panel');
-    this.#glyph = root.querySelector('.glyph');
-    this.#ring = root.querySelector('.ring');
-    this.#ringBar = root.querySelector('.ring-bar');
-    this.#percentText = root.querySelector('.pct');
-    this.#speedText = root.querySelector('.speed');
+    this.#panel = root.querySelector('#panel') as HTMLElement | null;
+    this.#glyph = root.querySelector('.glyph') as SVGElement | null;
+    this.#ring = root.querySelector('.ring') as SVGElement | null;
+    this.#ringBar = root.querySelector('.ring-bar') as SVGElement | null;
+    this.#percentText = root.querySelector('.pct') as HTMLElement | null;
+    this.#speedText = root.querySelector('.speed') as HTMLElement | null;
   }
 
   connectedCallback(): void {
     this.#fab?.addEventListener('click', this.#handleClick);
-    // pointerdown 也挂在 host 上：统一用 composedPath 判别按在哪里
-    this.addEventListener('pointerdown', this.#handlePointerDown as EventListener);
-    this.addEventListener('pointermove', this.#handlePointerMove as EventListener);
-    this.addEventListener('pointerup', this.#handlePointerUp as EventListener);
-    this.addEventListener('pointercancel', this.#handlePointerUp as EventListener);
-    window.addEventListener('resize', this.#handleViewportChange);
-    window.addEventListener('orientationchange', this.#handleViewportChange);
+    // 球与面板空白区都能拖；面板内的按钮/列表/输入框由 noDragSelector 排除
+    this.#dragger = createDraggablePanel({
+      root: this,
+      handles: [this.#fab, this.#panel],
+      sizeOf: (form) => this.#boxOf(form),
+      form: () => (this.isOpen ? 'expanded' : 'collapsed'),
+      readPosition: () => this.#currentPos,
+      writePosition: (pos) => {
+        this.#currentPos = pos;
+        this.dispatchEvent(new CustomEvent<Point>(eventName('dock-move'), { bubbles: true, composed: true, detail: pos }));
+      },
+      clamp: (pos, form) => this.#clamp(pos, form),
+      onDragEnd: () => {
+        this.#lastDragEndAt = Date.now();
+      },
+    });
+    this.#dragger.restore();
     this.#sync();
   }
 
   disconnectedCallback(): void {
     this.#fab?.removeEventListener('click', this.#handleClick);
-    this.removeEventListener('pointerdown', this.#handlePointerDown as EventListener);
-    this.removeEventListener('pointermove', this.#handlePointerMove as EventListener);
-    this.removeEventListener('pointerup', this.#handlePointerUp as EventListener);
-    this.removeEventListener('pointercancel', this.#handlePointerUp as EventListener);
-    window.removeEventListener('resize', this.#handleViewportChange);
-    window.removeEventListener('orientationchange', this.#handleViewportChange);
+    this.#dragger?.dispose();
+    this.#dragger = null;
   }
 
   attributeChangedCallback(): void {
@@ -308,6 +256,7 @@ export class DockElement extends HTMLElement {
   }
 
   set isOpen(next: boolean) {
+    // boolean 属性用「存在即真」表达，绝不写 open="false"
     this.toggleAttribute('open', Boolean(next));
   }
 
@@ -333,29 +282,47 @@ export class DockElement extends HTMLElement {
     this.setAttribute('speed', state.active ? (state.speedLabel ?? '') : '');
   }
 
-  /** 拖到指定位置；连同上方的面板一起夹在屏幕内，避免面板溢出左/上边界 */
+  /** 恢复到指定位置（外部读库后调用）；越界会被夹回来 */
   setPosition(left: number, top: number): void {
-    const fabSize = this.#fab?.offsetWidth || 48;
-    // 面板是「右边缘对齐球」向左侧展开的：球太靠左时面板会溢出屏幕左边
-    const panelWidth = this.#panel && !this.#panel.hidden ? this.#panel.offsetWidth || 0 : 0;
-    const minLeft = Math.max(0, panelWidth - fabSize);
-    const maxLeft = Math.max(minLeft, window.innerWidth - fabSize);
-    const maxTop = Math.max(0, window.innerHeight - fabSize);
-
-    const clampedLeft = Math.min(maxLeft, Math.max(minLeft, Math.round(left)));
-    const clampedTop = Math.min(maxTop, Math.max(0, Math.round(top)));
-    this.style.left = `${clampedLeft}px`;
-    this.style.top = `${clampedTop}px`;
-    this.style.right = 'auto';
-    this.style.bottom = 'auto';
+    this.#currentPos = { left, top };
+    this.#dragger?.restore();
   }
 
-  /** 回到默认的右下角 */
+  /** 回到默认的右下角（清除内联定位，交给 CSS） */
   resetPosition(): void {
+    this.#currentPos = null;
     this.style.left = '';
     this.style.top = '';
     this.style.right = '';
     this.style.bottom = '';
+    this.#dragger?.restore();
+  }
+
+  /** 某个形态下的有效盒子（用于夹取） */
+  #boxOf(form: PanelForm): { width: number; height: number } {
+    const fabSize = this.#fab?.offsetWidth || 48;
+    if (form === 'collapsed') return { width: fabSize, height: fabSize };
+    return {
+      width: this.#panel?.offsetWidth || FALLBACK_PANEL_WIDTH,
+      height: this.#panel?.offsetHeight || FALLBACK_PANEL_HEIGHT,
+    };
+  }
+
+  /**
+   * 夹取规则：球本身要整颗在屏内；展开时面板朝左/右长，所以左侧空间要够。
+   * 这与「球多大就留多大」不同——面板比球宽得多，只按球夹会让面板溢出左边。
+   */
+  #clamp(pos: Point, form: PanelForm): Point {
+    const fabSize = this.#fab?.offsetWidth || 48;
+    const box = this.#boxOf(form);
+    const extraWidth = Math.max(0, box.width - fabSize);
+    const minLeft = Math.max(0, extraWidth);
+    const maxLeft = Math.max(minLeft, window.innerWidth - fabSize);
+    const maxTop = Math.max(0, window.innerHeight - fabSize);
+    return {
+      left: Math.min(maxLeft, Math.max(minLeft, Math.round(pos.left))),
+      top: Math.min(maxTop, Math.max(0, Math.round(pos.top))),
+    };
   }
 
   #sync(): void {
@@ -368,8 +335,6 @@ export class DockElement extends HTMLElement {
     if (this.#fab) this.#fab.setAttribute('aria-expanded', String(isOpen));
 
     // 空闲显示图标，下载中显示环 + 百分比：三个元素互斥，只留一个可见
-    // 图标/进度环是 SVG 元素：SVG 不认 HTML 的 hidden 属性语义，但仍是普通属性，
-    // 配合上面的 [hidden] 规则即可；不要用 .hidden 属性赋值（SVGElement 上根本没有这个属性）
     if (this.#glyph) this.#glyph.toggleAttribute('hidden', downloading);
     if (this.#ring) this.#ring.toggleAttribute('hidden', !downloading);
     if (this.#percentText) {
@@ -393,8 +358,8 @@ export class DockElement extends HTMLElement {
     // 只在真的变化时通知外层：初始挂载与重复插入都会走这里，不该反复打扰消费者
     if (this.#lastNotified === isOpen) return;
     this.#lastNotified = isOpen;
-    // 面板开合后宽度变了，重新夹一次位置，避免展开时溢出屏幕左边界
-    this.#handleViewportChange();
+    // 开合后有效盒子变了（球 ↔ 面板），重新定位一次并按新形态判断展开方向
+    this.#dragger?.placeForForm(isOpen ? 'expanded' : 'collapsed');
     this.dispatchEvent(
       new CustomEvent(eventName('dock-toggle'), {
         bubbles: true,

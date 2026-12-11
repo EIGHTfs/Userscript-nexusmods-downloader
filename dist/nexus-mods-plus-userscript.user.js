@@ -34,6 +34,178 @@
 	function rootAttr(name) {
 		return `data-nmd-${name}`;
 	}
+	var DRAG_THRESHOLD = 4;
+	var DEFAULT_NO_DRAG = "button, select, input, textarea, option, a";
+	function clampToViewport(pos, box) {
+		const maxLeft = Math.max(0, window.innerWidth - box.width);
+		const maxTop = Math.max(0, window.innerHeight - box.height);
+		return {
+			left: Math.min(Math.max(0, pos.left), maxLeft),
+			top: Math.min(Math.max(0, pos.top), maxTop)
+		};
+	}
+	function createScheduler(write) {
+		let pending = null;
+		let frame = 0;
+		const flush = () => {
+			frame = 0;
+			if (!pending) return;
+			const next = pending;
+			pending = null;
+			write(next);
+		};
+		return {
+			queue(pos) {
+				pending = pos;
+				if (!frame) frame = requestAnimationFrame(flush);
+			},
+			flushNow() {
+				if (frame) {
+					cancelAnimationFrame(frame);
+					flush();
+				}
+			}
+		};
+	}
+	function createDraggablePanel(options) {
+		const { root } = options;
+		const handles = options.handles.filter((handle) => Boolean(handle));
+		const noDragSelector = options.noDragSelector ?? DEFAULT_NO_DRAG;
+		let basePos = null;
+		let dragFrom = null;
+		let dragging = false;
+		function currentPos() {
+			const rect = root.getBoundingClientRect();
+			return {
+				left: rect.left,
+				top: rect.top
+			};
+		}
+		function clamp(pos, form) {
+			if (options.clamp) return options.clamp(pos, form);
+			return clampToViewport(pos, options.sizeOf(form));
+		}
+		function writeStyle(pos, form = options.form()) {
+			const next = clamp(pos, form);
+			root.style.transform = "";
+			root.style.left = `${Math.round(next.left)}px`;
+			root.style.top = `${Math.round(next.top)}px`;
+			root.style.right = "auto";
+			root.style.bottom = "auto";
+			rememberPos(next);
+			return next;
+		}
+		function rememberPos(pos) {
+			root.dataset.dragLeft = String(Math.round(pos.left));
+			root.dataset.dragTop = String(Math.round(pos.top));
+		}
+		function writeTransform(pos) {
+			const next = clamp(pos, options.form());
+			const dx = next.left - (basePos?.left ?? next.left);
+			const dy = next.top - (basePos?.top ?? next.top);
+			root.style.transform = `translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0)`;
+			rememberPos(next);
+			return next;
+		}
+		const scheduler = createScheduler((pos) => {
+			if (dragging) writeTransform(pos);
+			else writeStyle(pos);
+		});
+		function computeOpenDirection(anchor) {
+			const box = options.sizeOf("collapsed");
+			const centerX = anchor.left + box.width / 2;
+			const centerY = anchor.top + box.height / 2;
+			const openLeft = centerX >= window.innerWidth / 2;
+			return `${centerY >= window.innerHeight / 2 ? "up" : "down"}-${openLeft ? "left" : "right"}`;
+		}
+		function placeForForm(form) {
+			const anchor = options.readPosition() ?? currentPos();
+			root.dataset.openDir = computeOpenDirection(anchor);
+			return writeStyle(anchor, form);
+		}
+		function onPointerDown(event) {
+			if (event.pointerType === "mouse" && event.button !== 0) return;
+			const target = event.composedPath?.()[0] ?? event.target;
+			if (!(event.currentTarget?.dataset?.dragHandle === "self") && target?.closest?.(noDragSelector)) return;
+			basePos = currentPos();
+			dragFrom = {
+				x: event.clientX,
+				y: event.clientY,
+				id: event.pointerId,
+				active: false
+			};
+			try {
+				event.currentTarget.setPointerCapture(event.pointerId);
+			} catch {}
+		}
+		function onPointerMove(event) {
+			if (!dragFrom || event.pointerId !== dragFrom.id || !basePos) return;
+			if (!dragFrom.active) {
+				if (Math.abs(event.clientX - dragFrom.x) + Math.abs(event.clientY - dragFrom.y) <= DRAG_THRESHOLD) return;
+				dragFrom.active = true;
+				dragging = true;
+				root.classList.add("is-dragging");
+				if (event.cancelable) event.preventDefault();
+			}
+			scheduler.queue({
+				left: basePos.left + (event.clientX - dragFrom.x),
+				top: basePos.top + (event.clientY - dragFrom.y)
+			});
+		}
+		function endDrag() {
+			if (!dragFrom) return;
+			const wasActive = dragFrom.active;
+			dragFrom = null;
+			root.classList.remove("is-dragging");
+			if (!wasActive) {
+				dragging = false;
+				return;
+			}
+			scheduler.flushNow();
+			dragging = false;
+			const left = Number(root.dataset.dragLeft);
+			const top = Number(root.dataset.dragTop);
+			const next = writeStyle(Number.isFinite(left) && Number.isFinite(top) ? {
+				left,
+				top
+			} : currentPos());
+			options.writePosition(next);
+			options.onDragEnd?.(next);
+		}
+		for (const handle of handles) {
+			handle.addEventListener("pointerdown", onPointerDown);
+			handle.addEventListener("pointermove", onPointerMove);
+			handle.addEventListener("pointerup", endDrag);
+			handle.addEventListener("pointercancel", endDrag);
+		}
+		const onResize = () => {
+			if (root.hidden || dragFrom) return;
+			clampIntoView();
+		};
+		function clampIntoView() {
+			if (root.hidden || dragFrom) return null;
+			return writeStyle(currentPos());
+		}
+		window.addEventListener("resize", onResize);
+		window.addEventListener("orientationchange", onResize);
+		return {
+			restore: () => placeForForm(options.form()),
+			placeForForm,
+			clampIntoView,
+			openDirection: () => String(root.dataset.openDir || "up-left"),
+			dispose() {
+				for (const handle of handles) {
+					handle.removeEventListener("pointerdown", onPointerDown);
+					handle.removeEventListener("pointermove", onPointerMove);
+					handle.removeEventListener("pointerup", endDrag);
+					handle.removeEventListener("pointercancel", endDrag);
+				}
+				window.removeEventListener("resize", onResize);
+				window.removeEventListener("orientationchange", onResize);
+				scheduler.flushNow();
+			}
+		};
+	}
 	var TOKENS = {
 		"bg-base": "#14141a",
 		"bg-panel": "#1a1a22",
@@ -96,6 +268,7 @@
     }
     :host([hidden]) { display: none; }
     [hidden] { display: none !important; }
+    :host(.is-dragging) { cursor: grabbing; }
 
     #fab {
       position: relative;
@@ -142,7 +315,6 @@
     .ring-track { stroke: ${ref("bg-raised")}; }
     .ring-bar {
       stroke: ${ref("accent")};
-      /* 周长 2πr，r=16 时约 100.5；用 dasharray/dashoffset 表现进度 */
       stroke-dasharray: 100.5;
       stroke-dashoffset: 100.5;
       transition: stroke-dashoffset 0.35s ease;
@@ -157,14 +329,13 @@
       pointer-events: none;
     }
 
-    /* 速度挂在小球下方：球内塞不下又不想挤掉百分比 */
     .speed {
       position: absolute;
       left: 50%;
       top: calc(100% + 4px);
       transform: translateX(-50%);
       padding: 1px 6px;
-      border-radius: 999px;
+      border-radius: 4px;
       white-space: nowrap;
       font-size: ${ref("font-size-xs")};
       font-variant-numeric: tabular-nums;
@@ -174,10 +345,9 @@
       pointer-events: none;
     }
 
+    /* —— 面板 —— */
     #panel {
       position: absolute;
-      right: 0;
-      bottom: calc(${ref("fab-size")} + 12px);
       width: ${ref("panel-width")};
       max-height: ${ref("panel-max-height")};
       display: flex;
@@ -187,19 +357,46 @@
       border: 1px solid ${ref("border-strong")};
       background: ${ref("bg-panel")};
       box-shadow: ${ref("shadow-panel")};
-      animation: panel-in 0.14s ease-out;
+      /* 弹出用 transform + opacity：只走合成层，不触发整页重排 */
+      opacity: 0;
+      transform: translate3d(0, 6px, 0) scale(0.985);
+      transform-origin: bottom right;
+      transition: opacity 160ms ease, transform 160ms ease;
+    }
+    :host([open]) #panel {
+      opacity: 1;
+      transform: translate3d(0, 0, 0) scale(1);
     }
     #panel[hidden] { display: none; }
-    @keyframes panel-in {
-      from { opacity: 0; transform: translateY(6px); }
-      to { opacity: 1; transform: translateY(0); }
+
+    /* 展开方向：由 draggable-panel 按「球相对视口中心」写入 data-open-dir，
+       面板永远朝中心长，从任何位置展开都放得下 */
+    :host([data-open-dir="up-left"]) #panel {
+      right: 0;
+      bottom: calc(${ref("fab-size")} + 12px);
+      transform-origin: bottom right;
+    }
+    :host([data-open-dir="up-right"]) #panel {
+      left: 0;
+      bottom: calc(${ref("fab-size")} + 12px);
+      transform-origin: bottom left;
+    }
+    :host([data-open-dir="down-left"]) #panel {
+      right: 0;
+      top: calc(${ref("fab-size")} + 12px);
+      transform-origin: top right;
+    }
+    :host([data-open-dir="down-right"]) #panel {
+      left: 0;
+      top: calc(${ref("fab-size")} + 12px);
+      transform-origin: top left;
     }
 
     #panel::-webkit-scrollbar { width: 8px; }
     #panel::-webkit-scrollbar-thumb { background: ${ref("border-strong")}; border-radius: 4px; }
     #panel::-webkit-scrollbar-track { background: transparent; }
   </style>
-  <button id="fab" part="fab" type="button" aria-expanded="false" aria-controls="panel" aria-label="打开下载面板">
+  <button id="fab" part="fab" type="button" data-drag-handle="self" aria-expanded="false" aria-controls="panel" aria-label="打开下载面板">
     <svg class="glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
       <polyline points="7 10 12 15 17 10" />
@@ -216,8 +413,9 @@
     <slot></slot>
   </div>
 `;
-	var DRAG_THRESHOLD_PX = 4;
 	var RING_CIRCUMFERENCE = 100.5;
+	var FALLBACK_PANEL_WIDTH = 440;
+	var FALLBACK_PANEL_HEIGHT = 320;
 	var DockElement = class extends HTMLElement {
 		static observedAttributes = [
 			"open",
@@ -233,70 +431,12 @@
 		#percentText = null;
 		#speedText = null;
 		#lastNotified = null;
-		#suppressClick = false;
-		#drag = {
-			active: false,
-			moved: false,
-			pointerId: 0,
-			startX: 0,
-			startY: 0,
-			originLeft: 0,
-			originTop: 0
-		};
+		#dragger = null;
+		#currentPos = null;
+		#lastDragEndAt = 0;
 		#handleClick = () => {
-			if (this.#suppressClick) {
-				this.#suppressClick = false;
-				return;
-			}
+			if (Date.now() - this.#lastDragEndAt < 300) return;
 			this.toggle();
-		};
-		#handlePointerDown = (event) => {
-			if (event.button !== 0) return;
-			const target = (typeof event.composedPath === "function" ? event.composedPath() : [])[0] ?? event.target;
-			if (target?.closest?.("input, select, textarea, a, .list")) return;
-			if (target?.closest?.("button") && !target.closest("#fab")) return;
-			const rect = this.getBoundingClientRect();
-			this.#drag = {
-				active: true,
-				moved: false,
-				pointerId: event.pointerId,
-				startX: event.clientX,
-				startY: event.clientY,
-				originLeft: rect.left,
-				originTop: rect.top
-			};
-			this.setPointerCapture?.(event.pointerId);
-		};
-		#handleViewportChange = () => {
-			if (!this.style.left || !this.style.top) return;
-			const left = Number.parseFloat(this.style.left) || 0;
-			const top = Number.parseFloat(this.style.top) || 0;
-			this.setPosition(left, top);
-		};
-		#handlePointerMove = (event) => {
-			if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
-			const deltaX = event.clientX - this.#drag.startX;
-			const deltaY = event.clientY - this.#drag.startY;
-			if (!this.#drag.moved && Math.abs(deltaX) + Math.abs(deltaY) < DRAG_THRESHOLD_PX) return;
-			this.#drag.moved = true;
-			this.setPosition(this.#drag.originLeft + deltaX, this.#drag.originTop + deltaY);
-		};
-		#handlePointerUp = (event) => {
-			if (!this.#drag.active || event.pointerId !== this.#drag.pointerId) return;
-			const moved = this.#drag.moved;
-			this.#drag.active = false;
-			this.releasePointerCapture?.(event.pointerId);
-			if (!moved) return;
-			this.#suppressClick = true;
-			const rect = this.getBoundingClientRect();
-			this.dispatchEvent(new CustomEvent(eventName("dock-move"), {
-				bubbles: true,
-				composed: true,
-				detail: {
-					left: Math.round(rect.left),
-					top: Math.round(rect.top)
-				}
-			}));
 		};
 		constructor() {
 			super();
@@ -312,22 +452,32 @@
 		}
 		connectedCallback() {
 			this.#fab?.addEventListener("click", this.#handleClick);
-			this.addEventListener("pointerdown", this.#handlePointerDown);
-			this.addEventListener("pointermove", this.#handlePointerMove);
-			this.addEventListener("pointerup", this.#handlePointerUp);
-			this.addEventListener("pointercancel", this.#handlePointerUp);
-			window.addEventListener("resize", this.#handleViewportChange);
-			window.addEventListener("orientationchange", this.#handleViewportChange);
+			this.#dragger = createDraggablePanel({
+				root: this,
+				handles: [this.#fab, this.#panel],
+				sizeOf: (form) => this.#boxOf(form),
+				form: () => this.isOpen ? "expanded" : "collapsed",
+				readPosition: () => this.#currentPos,
+				writePosition: (pos) => {
+					this.#currentPos = pos;
+					this.dispatchEvent(new CustomEvent(eventName("dock-move"), {
+						bubbles: true,
+						composed: true,
+						detail: pos
+					}));
+				},
+				clamp: (pos, form) => this.#clamp(pos, form),
+				onDragEnd: () => {
+					this.#lastDragEndAt = Date.now();
+				}
+			});
+			this.#dragger.restore();
 			this.#sync();
 		}
 		disconnectedCallback() {
 			this.#fab?.removeEventListener("click", this.#handleClick);
-			this.removeEventListener("pointerdown", this.#handlePointerDown);
-			this.removeEventListener("pointermove", this.#handlePointerMove);
-			this.removeEventListener("pointerup", this.#handlePointerUp);
-			this.removeEventListener("pointercancel", this.#handlePointerUp);
-			window.removeEventListener("resize", this.#handleViewportChange);
-			window.removeEventListener("orientationchange", this.#handleViewportChange);
+			this.#dragger?.dispose();
+			this.#dragger = null;
 		}
 		attributeChangedCallback() {
 			this.#sync();
@@ -353,23 +503,42 @@
 			this.setAttribute("speed", state.active ? state.speedLabel ?? "" : "");
 		}
 		setPosition(left, top) {
-			const fabSize = this.#fab?.offsetWidth || 48;
-			const panelWidth = this.#panel && !this.#panel.hidden ? this.#panel.offsetWidth || 0 : 0;
-			const minLeft = Math.max(0, panelWidth - fabSize);
-			const maxLeft = Math.max(minLeft, window.innerWidth - fabSize);
-			const maxTop = Math.max(0, window.innerHeight - fabSize);
-			const clampedLeft = Math.min(maxLeft, Math.max(minLeft, Math.round(left)));
-			const clampedTop = Math.min(maxTop, Math.max(0, Math.round(top)));
-			this.style.left = `${clampedLeft}px`;
-			this.style.top = `${clampedTop}px`;
-			this.style.right = "auto";
-			this.style.bottom = "auto";
+			this.#currentPos = {
+				left,
+				top
+			};
+			this.#dragger?.restore();
 		}
 		resetPosition() {
+			this.#currentPos = null;
 			this.style.left = "";
 			this.style.top = "";
 			this.style.right = "";
 			this.style.bottom = "";
+			this.#dragger?.restore();
+		}
+		#boxOf(form) {
+			const fabSize = this.#fab?.offsetWidth || 48;
+			if (form === "collapsed") return {
+				width: fabSize,
+				height: fabSize
+			};
+			return {
+				width: this.#panel?.offsetWidth || FALLBACK_PANEL_WIDTH,
+				height: this.#panel?.offsetHeight || FALLBACK_PANEL_HEIGHT
+			};
+		}
+		#clamp(pos, form) {
+			const fabSize = this.#fab?.offsetWidth || 48;
+			const box = this.#boxOf(form);
+			const extraWidth = Math.max(0, box.width - fabSize);
+			const minLeft = Math.max(0, extraWidth);
+			const maxLeft = Math.max(minLeft, window.innerWidth - fabSize);
+			const maxTop = Math.max(0, window.innerHeight - fabSize);
+			return {
+				left: Math.min(maxLeft, Math.max(minLeft, Math.round(pos.left))),
+				top: Math.min(maxTop, Math.max(0, Math.round(pos.top)))
+			};
 		}
 		#sync() {
 			const isOpen = this.isOpen;
@@ -392,7 +561,7 @@
 			if (this.#fab) this.#fab.setAttribute("aria-label", downloading ? `下载中 ${percent}%${speedLabel ? `，速度 ${speedLabel}` : ""}，点击查看详情` : "打开下载面板");
 			if (this.#lastNotified === isOpen) return;
 			this.#lastNotified = isOpen;
-			this.#handleViewportChange();
+			this.#dragger?.placeForForm(isOpen ? "expanded" : "collapsed");
 			this.dispatchEvent(new CustomEvent(eventName("dock-toggle"), {
 				bubbles: true,
 				composed: true,
