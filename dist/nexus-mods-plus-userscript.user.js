@@ -721,6 +721,11 @@
 		"errorCode",
 		"errorMessage"
 	];
+	var STOPPED_KEYS = [
+		"gid",
+		"status",
+		"files"
+	];
 	function toNumber$1(value) {
 		const parsed = typeof value === "number" ? value : Number.parseInt(String(value ?? ""), 10);
 		return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
@@ -784,6 +789,15 @@
 	}
 	async function listActive(post, config) {
 		const result = await callRpc(post, config, "aria2.tellActive", [TASK_KEYS]);
+		return (Array.isArray(result) ? result : []).map(parseTask).filter((task) => task !== null);
+	}
+	async function listStopped(post, config, limit = 100) {
+		const size = Math.max(1, Math.trunc(limit));
+		const result = await callRpc(post, config, "aria2.tellStopped", [
+			-size,
+			size,
+			STOPPED_KEYS
+		]);
 		return (Array.isArray(result) ? result : []).map(parseTask).filter((task) => task !== null);
 	}
 	async function removeTask(post, config, gid) {
@@ -1411,6 +1425,53 @@
 			counts.set(reason, (counts.get(reason) ?? 0) + 1);
 		}
 		return [...counts.entries()].map(([reason, count]) => `${reason} ${count}`).join("、");
+	}
+	function backfillFromFinished(input) {
+		const result = {
+			marked: [],
+			already: [],
+			skipped: []
+		};
+		const files = Array.isArray(input.files) ? input.files : [];
+		if (!files.length) return result;
+		const knownIds = new Set(files.map((file) => String(file.fileId)));
+		const seen = new Set();
+		for (const task of Array.isArray(input.tasks) ? input.tasks : []) {
+			if (!task || task.status !== "complete") continue;
+			for (const taskFile of Array.isArray(task.files) ? task.files : []) {
+				const parsed = parseNexusCdnUrl(taskFile?.uri ?? "");
+				if (!parsed) {
+					result.skipped.push({
+						gid: task.gid,
+						reason: "不是 N 网 CDN 直链"
+					});
+					continue;
+				}
+				if (String(parsed.modId) !== String(input.modId)) {
+					result.skipped.push({
+						gid: task.gid,
+						reason: "不属于当前 mod"
+					});
+					continue;
+				}
+				const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+				if (!fileId || !knownIds.has(String(fileId))) {
+					result.skipped.push({
+						gid: task.gid,
+						reason: "文件列表里没有这个文件"
+					});
+					continue;
+				}
+				if (seen.has(String(fileId))) continue;
+				seen.add(String(fileId));
+				if (input.isDownloaded(String(fileId))) {
+					result.already.push(String(fileId));
+					continue;
+				}
+				result.marked.push(String(fileId));
+			}
+		}
+		return result;
 	}
 	var GONE_THRESHOLD = 3;
 	function createSender(post, config, options = {}) {
@@ -2967,6 +3028,7 @@
 		return (error?.message ?? String(error)) || "下载失败";
 	}
 	var ARIA2_PROBE_TIMEOUT_MS = 5e3;
+	var FINISHED_LOOKBACK = 100;
 	async function probeAria2(url, token) {
 		const timeout = new Promise((_resolve, reject) => {
 			setTimeout(() => reject(new Error("探测超时")), ARIA2_PROBE_TIMEOUT_MS);
@@ -3010,6 +3072,14 @@
 		let pictureUrl = "";
 		let viewerDownloaded = false;
 		let activeDirectory = null;
+		const fileNameCache = new Map();
+		function fileNameFor(file, resolvedUrl) {
+			const cached = fileNameCache.get(file.fileId);
+			if (cached) return cached;
+			const name = buildFileName(file, resolvedUrl);
+			fileNameCache.set(file.fileId, name);
+			return name;
+		}
 		let rememberedHandle = null;
 		let rootExpired = false;
 		panel.setSummary("正在读取文件列表…");
@@ -3028,6 +3098,7 @@
 		function maybeClaimActiveTasks() {
 			if (!filesReady || !aria2Connected) return;
 			claimActiveTasks();
+			backfillFinishedTasks();
 		}
 		if (deps.aria2Ready !== void 0) {
 			aria2State = deps.aria2Ready ? "ready" : "offline";
@@ -3246,7 +3317,7 @@
 					fileId: file.fileId,
 					gameId
 				});
-				const fileName = buildFileName(file, url);
+				const fileName = fileNameFor(file, url);
 				if (target.channel === "fsa" && target.directory) {
 					panel.setStatus("正在下载…");
 					const result = await downloadFile(target.directory, {
@@ -3356,7 +3427,7 @@
 					fileId: file.fileId,
 					gameId
 				});
-				const fileName = buildFileName(file, url);
+				const fileName = fileNameFor(file, url);
 				const root = settings.archiveRoot.trim().replace(/\/+$/, "");
 				const dir = root ? `${root}/${folderPrefix}` : void 0;
 				const gid = await aria2Sender.send({
@@ -3494,6 +3565,34 @@
 				panel.setStatus(`已恢复 ${recovered} 个 aria2 任务的进度`, "ok");
 			}
 			if (skipped.length) console.debug("[aria2] 认领跳过：", summarizeSkipReasons(skipped));
+		}
+		async function backfillFinishedTasks() {
+			if (!aria2Sender || !settings.aria2Url || aria2State !== "ready" || !currentFiles.length) return;
+			let stopped = [];
+			try {
+				stopped = deps.listStoppedTasks ? await deps.listStoppedTasks() : await listStopped(createGmPost(), {
+					url: settings.aria2Url,
+					token: settings.aria2Token
+				}, FINISHED_LOOKBACK);
+			} catch {
+				return;
+			}
+			const done = loadDownloaded();
+			const result = backfillFromFinished({
+				tasks: stopped,
+				files: currentFiles,
+				modId: context.modId,
+				isDownloaded: (fileId) => Boolean(done[fileId])
+			});
+			for (const fileId of result.marked) {
+				markDownloaded(fileId);
+				panel.rowOf(fileId)?.setAttribute("state", "done");
+			}
+			if (result.marked.length) {
+				renderRows(currentFiles);
+				panel.setStatus(`已补记 ${result.marked.length} 个 aria2 完成的文件`, "ok");
+			}
+			if (result.skipped.length) console.debug("[aria2] 回填跳过：", summarizeSkipReasons(result.skipped));
 		}
 		async function handleTool(tool) {
 			switch (tool) {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { claimTasks, pickFileIdByUrl, summarizeSkipReasons, type ClaimFile } from '../src/channel/aria2-claim';
+import { backfillFromFinished, claimTasks, pickFileIdByUrl, summarizeSkipReasons, type ClaimFile } from '../src/channel/aria2-claim';
 import type { Aria2Task } from '../src/channel/aria2-tasks';
 
 /**
@@ -136,5 +136,87 @@ describe('跳过原因汇总', () => {
   it('缺原因时归到「未知原因」，不会出现 undefined', () => {
     const text = summarizeSkipReasons([{ gid: 'a', reason: '' }]);
     expect(text).toContain('未知原因');
+  });
+});
+
+describe('已完成任务回填', () => {
+  const stoppedTask = (uri: string, status = 'complete', gid = 'g1'): Aria2Task => ({
+    gid,
+    status,
+    completedLength: 100,
+    totalLength: 100,
+    downloadSpeed: 0,
+    files: [{ path: '/x', uri }],
+    errorMessage: '',
+  });
+
+  const cdnLeaf = (leaf: string, modId = MOD_ID): string =>
+    `https://files.nexus-cdn.com/5577/${modId}/${encodeURIComponent(leaf)}?md5=sig`;
+
+  it('完成的任务被补记，返回需要标记的 fileId', () => {
+    const result = backfillFromFinished({
+      tasks: [stoppedTask(cdnLeaf(`Chenxing Eternal Watch-${MOD_ID}-2101-2-0-1762702023.zip`))],
+      files: FILES,
+      modId: MOD_ID,
+      isDownloaded: () => false,
+    });
+    expect(result.marked).toEqual(['2101']);
+    expect(result.already).toEqual([]);
+  });
+
+  it('已有记录的文件进 already，不重复标记（幂等）', () => {
+    const result = backfillFromFinished({
+      tasks: [stoppedTask(cdnLeaf(`Chenxing Eternal Watch-${MOD_ID}-2101-2-0-1762702023.zip`))],
+      files: FILES,
+      modId: MOD_ID,
+      isDownloaded: (fileId) => fileId === '2101',
+    });
+    expect(result.marked).toEqual([]);
+    expect(result.already).toEqual(['2101']);
+  });
+
+  it('中断与删除的任务不标记（文件可能只写了一半）', () => {
+    const result = backfillFromFinished({
+      tasks: [
+        stoppedTask(cdnLeaf(`Chenxing Eternal Watch-${MOD_ID}-2101-2-0-1762702023.zip`), 'error'),
+        stoppedTask(cdnLeaf(`Chenxing Eternal Watch-${MOD_ID}-2102-2-0-1762702023.zip`), 'removed', 'g2'),
+      ],
+      files: FILES,
+      modId: MOD_ID,
+      isDownloaded: () => false,
+    });
+    expect(result.marked).toEqual([]);
+  });
+
+  it('别的 mod 的任务被跳过并记账', () => {
+    const result = backfillFromFinished({
+      tasks: [stoppedTask(cdnLeaf('Other Mod-999-1-1-0-1762702023.zip', '999'))],
+      files: FILES,
+      modId: MOD_ID,
+      isDownloaded: () => false,
+    });
+    expect(result.marked).toEqual([]);
+    expect(result.skipped.map((item) => item.reason)).toContain('不属于当前 mod');
+  });
+
+  it('同一个文件出现在多条记录里只处理一次', () => {
+    const uri = cdnLeaf(`Chenxing Eternal Watch-${MOD_ID}-2101-2-0-1762702023.zip`);
+    const result = backfillFromFinished({
+      tasks: [stoppedTask(uri, 'complete', 'g1'), stoppedTask(uri, 'complete', 'g2')],
+      files: FILES,
+      modId: MOD_ID,
+      isDownloaded: () => false,
+    });
+    expect(result.marked).toEqual(['2101']);
+  });
+
+  it('文件列表为空时什么都不做（避免把记录写到空列表上）', () => {
+    const result = backfillFromFinished({
+      tasks: [stoppedTask(cdnLeaf(`Chenxing Eternal Watch-${MOD_ID}-2101-2-0-1762702023.zip`))],
+      files: [],
+      modId: MOD_ID,
+      isDownloaded: () => false,
+    });
+    expect(result).toEqual({ marked: [], already: [], skipped: [] });
   });
 });

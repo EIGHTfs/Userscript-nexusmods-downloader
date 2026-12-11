@@ -135,3 +135,69 @@ export function summarizeSkipReasons(skipped: ClaimSkipped[]): string {
   }
   return [...counts.entries()].map(([reason, count]) => `${reason} ${count}`).join('、');
 }
+
+/** 回填结果：marked 需要写记录并点亮徽章，already 说明本来就记着（幂等） */
+export interface BackfillResult {
+  marked: string[];
+  already: string[];
+  skipped: ClaimSkipped[];
+}
+
+/**
+ * 从 aria2 的「已完成」记录回填「已下载」标记。
+ *
+ * 为什么需要：任务一结束就离开活动列表，所以「关页面期间下完了」永远认领不到。
+ * 这里扫最近一批已完成记录，把匹配得上的文件补记成已下载。
+ *
+ * 取记录的 offset 必须是**负数**：`tellStopped(0, n)` 拿到的是最早那批，
+ * 要最近的必须从末尾倒数，否则补记的全是陈年旧账。
+ */
+export function backfillFromFinished(input: {
+  /** aria2.tellStopped 的结果（最近一批） */
+  tasks: Aria2Task[];
+  files: ClaimFile[];
+  modId: string | number;
+  /** 本地是否已有该文件的下载记录 */
+  isDownloaded: (fileId: string) => boolean;
+}): BackfillResult {
+  const result: BackfillResult = { marked: [], already: [], skipped: [] };
+  const files = Array.isArray(input.files) ? input.files : [];
+  if (!files.length) return result;
+
+  const knownIds = new Set(files.map((file) => String(file.fileId)));
+  const seen = new Set<string>();
+
+  for (const task of Array.isArray(input.tasks) ? input.tasks : []) {
+    // 只认完整结束的任务：中断与删除的不能标已下载（文件可能只写了一半）
+    if (!task || task.status !== 'complete') continue;
+
+    for (const taskFile of Array.isArray(task.files) ? task.files : []) {
+      const uri = taskFile?.uri ?? '';
+      const parsed = parseNexusCdnUrl(uri);
+      if (!parsed) {
+        result.skipped.push({ gid: task.gid, reason: '不是 N 网 CDN 直链' });
+        continue;
+      }
+      if (String(parsed.modId) !== String(input.modId)) {
+        result.skipped.push({ gid: task.gid, reason: '不属于当前 mod' });
+        continue;
+      }
+      const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+      if (!fileId || !knownIds.has(String(fileId))) {
+        result.skipped.push({ gid: task.gid, reason: '文件列表里没有这个文件' });
+        continue;
+      }
+      // 同一个文件可能出现在多条记录里（重下过），只处理一次
+      if (seen.has(String(fileId))) continue;
+      seen.add(String(fileId));
+
+      if (input.isDownloaded(String(fileId))) {
+        result.already.push(String(fileId));
+        continue;
+      }
+      result.marked.push(String(fileId));
+    }
+  }
+
+  return result;
+}

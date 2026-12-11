@@ -9,9 +9,9 @@ import { formatBytes, formatSpeed, percentOf } from '../core/format';
 import { SpeedMeter, formatSourceLabel } from '../core/speed-meter';
 import { imageBatchLimit, aria2Connections, loadSettings, type Settings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
-import { claimTasks, summarizeSkipReasons } from '../channel/aria2-claim';
+import { backfillFromFinished, claimTasks, summarizeSkipReasons } from '../channel/aria2-claim';
 import { createSender, type Aria2SenderLike } from '../channel/aria2-send';
-import { type Aria2Task, listActive, ping } from '../channel/aria2-tasks';
+import { type Aria2Task, listActive, listStopped, ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadWithRetry } from '../channel/browser';
 import { downloadWithoutArchive } from '../channel/fallback';
 import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
@@ -56,6 +56,8 @@ export interface DetailDeps {
   probeAria2?: () => Promise<boolean>;
   /** 取 aria2 当前活动任务：默认走真实 RPC；测试可注入 */
   listActiveTasks?: () => Promise<Aria2Task[]>;
+  /** 取 aria2 已完成任务（最近一批）：默认走真实 RPC；测试可注入 */
+  listStoppedTasks?: () => Promise<Aria2Task[]>;
   href?: string;
 }
 
@@ -94,6 +96,14 @@ function describeError(error: unknown): string {
 
 /** 探测超时：比正式请求短，别让面板一直挂着等 aria2 */
 const ARIA2_PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * 回填时扫多少条已完成记录。
+ *
+ * 100 条实测约 170KB / 3ms，足够覆盖「关页面期间下完」的常见情况；
+ * 再多就要考虑分页，收益不大。
+ */
+const FINISHED_LOOKBACK = 100;
 
 /**
  * 探测 aria2 是否连得上。
@@ -169,6 +179,23 @@ export async function mountDetailPanel(
 
   /** 本次会话里已确认可写的目录 */
   let activeDirectory: FileSystemDirectoryHandle | null = null;
+
+  /**
+   * 落盘文件名缓存（fileId → 名字）。
+   *
+   * 浏览器通道与 aria2 是两条独立入口，若各算一次名字，同一文件可能因为
+   * 直链签名不同而得到两个名字；先下后发就会在磁盘上留下两份。
+   * 名字只在这里算一次，其余地方都取缓存。
+   */
+  const fileNameCache = new Map<string, string>();
+
+  function fileNameFor(file: ModFileEntry, resolvedUrl: string): string {
+    const cached = fileNameCache.get(file.fileId);
+    if (cached) return cached;
+    const name = buildFileName(file, resolvedUrl);
+    fileNameCache.set(file.fileId, name);
+    return name;
+  }
   /** 从库里读到、可能已失效的旧句柄：下载时在手势里续一次权限 */
   let rememberedHandle: FileSystemDirectoryHandle | null = null;
   /** 旧句柄存在但权限失效，界面要提示「需重新授权」 */
@@ -217,6 +244,8 @@ export async function mountDetailPanel(
   function maybeClaimActiveTasks(): void {
     if (!filesReady || !aria2Connected) return;
     void claimActiveTasks();
+    // 已完成的任务不在活动列表里，得单独扫一遍补记
+    void backfillFinishedTasks();
   }
 
   if (deps.aria2Ready !== undefined) {
@@ -479,7 +508,7 @@ export async function mountDetailPanel(
         { fetchImpl: deps.fetchImpl },
         { domain: context.domain, modId: context.modId, fileId: file.fileId, gameId },
       );
-      const fileName = buildFileName(file, url);
+      const fileName = fileNameFor(file, url);
 
       if (target.channel === 'fsa' && target.directory) {
         panel.setStatus('正在下载…');
@@ -628,7 +657,7 @@ export async function mountDetailPanel(
         { fetchImpl: deps.fetchImpl },
         { domain: context.domain, modId: context.modId, fileId: file.fileId, gameId },
       );
-      const fileName = buildFileName(file, url);
+      const fileName = fileNameFor(file, url);
       // aria2 的 dir 必须是绝对路径；没配就交给它自己的 --dir，别传相对路径
       const root = settings.archiveRoot.trim().replace(/\/+$/, '');
       const dir = root ? `${root}/${folderPrefix}` : undefined;
@@ -789,6 +818,49 @@ export async function mountDetailPanel(
     if (skipped.length) {
       // 明细只进控制台：状态行里几十条跳过原因没人看得完
       console.debug('[aria2] 认领跳过：', summarizeSkipReasons(skipped));
+    }
+  }
+
+  /**
+   * 补记「已完成」的任务。
+   *
+   * 活动任务认领不到已完成的：任务一结束就离开活动列表。
+   * 所以「关页面期间下完了」只能靠扫最近一批已完成记录补回来。
+   */
+  async function backfillFinishedTasks(): Promise<void> {
+    if (!aria2Sender || !settings.aria2Url || aria2State !== 'ready' || !currentFiles.length) return;
+
+    let stopped: Aria2Task[] = [];
+    try {
+      stopped = deps.listStoppedTasks
+        ? await deps.listStoppedTasks()
+        : await listStopped(
+            createGmPost(),
+            { url: settings.aria2Url, token: settings.aria2Token },
+            FINISHED_LOOKBACK,
+          );
+    } catch {
+      return;
+    }
+
+    const done = loadDownloaded();
+    const result = backfillFromFinished({
+      tasks: stopped,
+      files: currentFiles,
+      modId: context.modId,
+      isDownloaded: (fileId) => Boolean(done[fileId]),
+    });
+
+    for (const fileId of result.marked) {
+      markDownloaded(fileId);
+      panel.rowOf(fileId)?.setAttribute('state', 'done');
+    }
+    if (result.marked.length) {
+      renderRows(currentFiles);
+      panel.setStatus(`已补记 ${result.marked.length} 个 aria2 完成的文件`, 'ok');
+    }
+    if (result.skipped.length) {
+      console.debug('[aria2] 回填跳过：', summarizeSkipReasons(result.skipped));
     }
   }
 
