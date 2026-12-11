@@ -67,6 +67,56 @@ export function parseNexusFileNameVersion(
   };
 }
 
+export interface CdnFileNameParts {
+  modId: string;
+  fileId: string;
+  version: string;
+  stamp: string;
+}
+
+/**
+ * 从 CDN 文件名里拆出 modId / fileId / 版本 / 时间戳。
+ *
+ * 站点生成的名字形如 `标题-<modId>-<fileId>-<版本>-<时间戳>.zip`。
+ * 刷新页面后要靠它把 aria2 里正在跑的任务匹配回当前文件列表 ——
+ * 任务里只有下载地址，没有我们自己的 fileId。
+ */
+export function parseCdnFileNameParts(fileName: string): CdnFileNameParts | null {
+  // 版本段可能自带连字符（如 2-0），所以用 [\d.-]+ 而不是纯数字；
+  // 末尾锚定「长数字 + 扩展名」把回溯压住，否则会把 modId/fileId 整体右移一格。
+  const matched = /-(\d+)-(\d+)-([\d.-]+)-(\d{9,})\.\w+$/i.exec(String(fileName ?? ''));
+  if (!matched) return null;
+  return { modId: matched[1], fileId: matched[2], version: matched[3], stamp: matched[4] };
+}
+
+export interface CdnNameParts {
+  name: string;
+  fileId: string;
+  version: string;
+}
+
+/**
+ * 用已知 modId 精确拆解 CDN 文件名：`标题-<modId>-<fileId>-<版本>-<时间戳>.ext`。
+ *
+ * 为什么不复用上面那个不带 modId 的版本：它的版本段是贪婪匹配，
+ * 遇到 `fileId=2101`、`version=2.0` 时会把 fileId 一起吃进版本（解析成 2101.2.0），
+ * 结果永远匹配不上文件列表。modId 既然已知，就该拿它当锚点把 fileId 单独切出来。
+ */
+export function parseCdnNameWithModId(fileName: string, modId: string | number): CdnNameParts | null {
+  const withoutExt = String(fileName ?? '').replace(/\.[a-z0-9]{1,8}$/i, '');
+  const id = String(modId ?? '').replace(/\D/g, '');
+  if (!id) return null;
+
+  const matched = new RegExp(`^(.*?)-${id}-(\\d+)-([\\d.-]+)-(\\d{9,})$`).exec(withoutExt);
+  if (!matched) return null;
+  return {
+    name: matched[1],
+    fileId: matched[2],
+    // 版本在文件名里用连字符分段（2-0），还原成站点显示的 2.0
+    version: matched[3].split('-').join('.'),
+  };
+}
+
 /** 归一化文件名：压缩空白、统一小写，用于「这两个名字是不是同一个」的比较 */
 export function normalizeFileName(raw: string): string {
   return String(raw ?? '').replace(/\s+/g, ' ').trim().toLowerCase();

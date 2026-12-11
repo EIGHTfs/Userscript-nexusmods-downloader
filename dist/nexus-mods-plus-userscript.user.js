@@ -664,6 +664,42 @@
 			return "";
 		}
 	}
+	function parseNexusCdnUrl(url) {
+		const raw = String(url ?? "");
+		const matched = /nexus-cdn\.com\/(\d+)\/(\d+)\//i.exec(raw);
+		if (!matched) return null;
+		return {
+			gameId: matched[1],
+			modId: matched[2],
+			fileName: fileNameFromUrl(raw)
+		};
+	}
+	function parseNexusFileNameVersion(fileName, modId) {
+		const withoutExt = String(fileName ?? "").replace(/\.[a-z0-9]{1,8}$/i, "");
+		const digitsModId = String(modId ?? "").replace(/\D/g, "");
+		const anchor = digitsModId ? `-(${digitsModId})-` : "-(\\d+)-";
+		const matched = new RegExp(`^(.*?)${anchor}(\\d+(?:-\\d+)*)-(\\d{9,})$`).exec(withoutExt);
+		if (!matched) return null;
+		return {
+			name: matched[1],
+			version: matched[3].split("-").join(".")
+		};
+	}
+	function parseCdnNameWithModId(fileName, modId) {
+		const withoutExt = String(fileName ?? "").replace(/\.[a-z0-9]{1,8}$/i, "");
+		const id = String(modId ?? "").replace(/\D/g, "");
+		if (!id) return null;
+		const matched = new RegExp(`^(.*?)-${id}-(\\d+)-([\\d.-]+)-(\\d{9,})$`).exec(withoutExt);
+		if (!matched) return null;
+		return {
+			name: matched[1],
+			fileId: matched[2],
+			version: matched[3].split("-").join(".")
+		};
+	}
+	function normalizeFileName(raw) {
+		return String(raw ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+	}
 	function extensionOf(value) {
 		const leaf = String(value ?? "").split(/[?#]/)[0].split("/").pop() ?? "";
 		const matched = /\.([A-Za-z0-9]{1,8})$/.exec(leaf);
@@ -739,6 +775,10 @@
 		} catch {
 			return null;
 		}
+	}
+	async function listActive(post, config) {
+		const result = await callRpc(post, config, "aria2.tellActive", [TASK_KEYS]);
+		return (Array.isArray(result) ? result : []).map(parseTask).filter((task) => task !== null);
 	}
 	async function removeTask(post, config, gid) {
 		await callRpc(post, config, "aria2.remove", [gid]);
@@ -1281,6 +1321,90 @@
 		if (aria2) return `${aria2} aria2`;
 		if (browser) return `${browser} 浏览器`;
 		return "";
+	}
+	function pickFileIdByUrl(files, fileName, modId) {
+		const list = Array.isArray(files) ? files : [];
+		const target = normalizeFileName(fileName);
+		if (!list.length || !target) return "";
+		const precise = modId === void 0 ? null : parseCdnNameWithModId(fileName, modId);
+		if (precise) {
+			const byId = list.find((file) => String(file.fileId) === precise.fileId);
+			if (byId) return byId.fileId;
+		}
+		const sameAsUri = list.filter((file) => normalizeFileName(file.uri ?? "") === target);
+		if (sameAsUri.length) return sameAsUri[0].fileId;
+		const parsed = precise ?? parseNexusFileNameVersion(fileName, modId);
+		if (!parsed) return "";
+		const baseName = normalizeFileName(parsed.name);
+		const sameNameVersion = list.filter((file) => normalizeFileName(file.name) === baseName && String(file.version) === parsed.version);
+		if (sameNameVersion.length) return sameNameVersion[0].fileId;
+		const prefixVersion = list.filter((file) => {
+			const apiName = normalizeFileName(file.name);
+			return Boolean(apiName) && baseName.startsWith(apiName) && String(file.version) === parsed.version;
+		});
+		if (prefixVersion.length === 1) return prefixVersion[0].fileId;
+		return "";
+	}
+	function claimTasks(input) {
+		const files = Array.isArray(input.files) ? input.files : [];
+		const claimed = [];
+		const skipped = [];
+		if (!files.length) return {
+			claimed,
+			skipped
+		};
+		const knownIds = new Set(files.map((file) => String(file.fileId)));
+		for (const task of Array.isArray(input.tasks) ? input.tasks : []) {
+			const parsed = parseNexusCdnUrl(task.files?.[0]?.uri ?? "");
+			if (!parsed) {
+				skipped.push({
+					gid: task.gid,
+					reason: "不是 N 网 CDN 直链"
+				});
+				continue;
+			}
+			if (String(parsed.modId) !== String(input.modId)) {
+				skipped.push({
+					gid: task.gid,
+					reason: "不属于当前 mod"
+				});
+				continue;
+			}
+			const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+			if (!fileId) {
+				skipped.push({
+					gid: task.gid,
+					reason: "匹配不到 fileId"
+				});
+				continue;
+			}
+			if (!knownIds.has(String(fileId))) {
+				skipped.push({
+					gid: task.gid,
+					reason: "不在当前文件列表"
+				});
+				continue;
+			}
+			claimed.push({
+				gid: task.gid,
+				fileId,
+				status: task.status,
+				completed: task.status === "complete",
+				fileName: parsed.fileName
+			});
+		}
+		return {
+			claimed,
+			skipped
+		};
+	}
+	function summarizeSkipReasons(skipped) {
+		const counts = new Map();
+		for (const item of Array.isArray(skipped) ? skipped : []) {
+			const reason = item?.reason || "未知原因";
+			counts.set(reason, (counts.get(reason) ?? 0) + 1);
+		}
+		return [...counts.entries()].map(([reason, count]) => `${reason} ${count}`).join("、");
 	}
 	var GONE_THRESHOLD = 3;
 	function createSender(post, config, options = {}) {
@@ -2020,7 +2144,11 @@
 	PANEL_TEMPLATE.innerHTML = `
   <style>
     :host {
-      display: block;
+      /* 必须自己参与父级的 flex 收缩：内容一多才不会把面板顶穿。
+         写成 block 时高度由内容撑开，max-height 只能从外面裁掉，
+         列表本身永远不会滚动 —— 文件一多面板就直接超出屏幕。 */
+      display: flex;
+      flex-direction: column;
       min-height: 0;
       font: ${ref("font-body")};
       color: ${ref("text")};
@@ -3107,6 +3235,25 @@
 				panel.setStatus(describeError(error), "error");
 			}
 		}
+		function onAria2Update(file, row, task) {
+			if (task.status === "complete") {
+				finishAria2(file, row, {
+					ok: true,
+					message: `aria2 已完成：${file.name}`
+				});
+				return;
+			}
+			if (task.status === "error" || task.status === "removed") {
+				finishAria2(file, row, {
+					ok: false,
+					message: `aria2 中断：${task.errorMessage || task.status}`
+				});
+				return;
+			}
+			const percent = percentOf(task.completedLength, task.totalLength);
+			row?.setProgress(percent, `${formatBytes(task.completedLength)} / ${formatBytes(task.totalLength)} · ${percent}%`);
+			trackTask(file.fileId, task.completedLength, task.totalLength, "aria2");
+		}
 		function finishAria2(file, row, outcome) {
 			const entry = aria2Tasks.get(file.fileId);
 			if (entry) {
@@ -3157,25 +3304,7 @@
 					dir,
 					out: fileName
 				});
-				const handle = aria2Sender.watch(gid, (task) => {
-					if (task.status === "complete") {
-						finishAria2(file, row, {
-							ok: true,
-							message: `aria2 已完成：${fileName}`
-						});
-						return;
-					}
-					if (task.status === "error" || task.status === "removed") {
-						finishAria2(file, row, {
-							ok: false,
-							message: `aria2 中断：${task.errorMessage || task.status}`
-						});
-						return;
-					}
-					const percent = percentOf(task.completedLength, task.totalLength);
-					row?.setProgress(percent, `${formatBytes(task.completedLength)} / ${formatBytes(task.totalLength)} · ${percent}%`);
-					trackTask(file.fileId, task.completedLength, task.totalLength, "aria2");
-				});
+				const handle = aria2Sender.watch(gid, (task) => onAria2Update(file, row, task));
 				aria2Tasks.set(file.fileId, {
 					gid,
 					stop: handle.stop
@@ -3261,6 +3390,51 @@
 			}
 			panel.setStatus(`已交给 aria2 ${sent}/${urls.length} 张图片${dir ? `（${dir}）` : ""}`, sent === urls.length ? "ok" : "error");
 		}
+		async function claimActiveTasks() {
+			if (!aria2Sender || !settings.aria2Url || aria2State !== "ready") return;
+			let tasks = [];
+			try {
+				tasks = deps.listActiveTasks ? await deps.listActiveTasks() : await listActive(createGmPost(), {
+					url: settings.aria2Url,
+					token: settings.aria2Token
+				});
+			} catch {
+				return;
+			}
+			const { claimed, skipped } = claimTasks({
+				tasks,
+				files: currentFiles,
+				modId: context.modId
+			});
+			let recovered = 0;
+			for (const item of claimed) {
+				const file = currentFiles.find((entry) => entry.fileId === item.fileId);
+				if (!file) continue;
+				const row = panel.rowOf(item.fileId);
+				if (item.completed) {
+					markDownloaded(item.fileId);
+					row?.setAttribute("state", "done");
+					recovered += 1;
+					continue;
+				}
+				if (aria2Tasks.has(item.fileId)) continue;
+				const task = tasks.find((entry) => entry.gid === item.gid);
+				if (!task) continue;
+				row?.setAttribute("state", "downloading");
+				const handle = aria2Sender.watch(item.gid, (update) => onAria2Update(file, row, update));
+				aria2Tasks.set(item.fileId, {
+					gid: item.gid,
+					stop: handle.stop
+				});
+				onAria2Update(file, row, task);
+				recovered += 1;
+			}
+			if (recovered) {
+				renderRows(currentFiles);
+				panel.setStatus(`已恢复 ${recovered} 个 aria2 任务的进度`, "ok");
+			}
+			if (skipped.length) console.debug("[aria2] 认领跳过：", summarizeSkipReasons(skipped));
+		}
 		async function handleTool(tool) {
 			switch (tool) {
 				case "refresh":
@@ -3300,6 +3474,7 @@
 		});
 		await reload();
 		restoreDirectory();
+		claimActiveTasks();
 		syncAuthState();
 		return {
 			reload,

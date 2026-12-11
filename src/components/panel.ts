@@ -67,7 +67,11 @@ const PANEL_TEMPLATE = document.createElement('template');
 PANEL_TEMPLATE.innerHTML = `
   <style>
     :host {
-      display: block;
+      /* 必须自己参与父级的 flex 收缩：内容一多才不会把面板顶穿。
+         写成 block 时高度由内容撑开，max-height 只能从外面裁掉，
+         列表本身永远不会滚动 —— 文件一多面板就直接超出屏幕。 */
+      display: flex;
+      flex-direction: column;
       min-height: 0;
       font: ${ref('font-body')};
       color: ${ref('text')};

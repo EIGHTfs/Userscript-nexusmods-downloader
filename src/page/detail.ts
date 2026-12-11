@@ -9,8 +9,9 @@ import { formatBytes, formatSpeed, percentOf } from '../core/format';
 import { SpeedMeter, formatSourceLabel } from '../core/speed-meter';
 import { imageBatchLimit, aria2Connections, loadSettings, type Settings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
+import { claimTasks, summarizeSkipReasons } from '../channel/aria2-claim';
 import { createSender, type Aria2SenderLike } from '../channel/aria2-send';
-import { type Aria2Task, ping } from '../channel/aria2-tasks';
+import { type Aria2Task, listActive, ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadWithRetry } from '../channel/browser';
 import { downloadWithoutArchive } from '../channel/fallback';
 import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
@@ -51,6 +52,8 @@ export interface DetailDeps {
   settings?: Settings;
   /** aria2 是否已连上：给了就跳过真实探测（测试用） */
   aria2Ready?: boolean;
+  /** 取 aria2 当前活动任务：默认走真实 RPC；测试可注入 */
+  listActiveTasks?: () => Promise<Aria2Task[]>;
   href?: string;
 }
 
@@ -512,6 +515,30 @@ export async function mountDetailPanel(
   }
 
   /**
+   * aria2 任务的统一更新入口。
+   *
+   * 发送后订阅与刷新后认领都走这里：进度回显与收尾只有一份实现，
+   * 否则两条路径各写一遍必然漏掉其中一半动作。
+   */
+  function onAria2Update(file: ModFileEntry, row: FileRowElement | undefined, task: Aria2Task): void {
+    if (task.status === 'complete') {
+      finishAria2(file, row, { ok: true, message: `aria2 已完成：${file.name}` });
+      return;
+    }
+    if (task.status === 'error' || task.status === 'removed') {
+      finishAria2(file, row, { ok: false, message: `aria2 中断：${task.errorMessage || task.status}` });
+      return;
+    }
+    const percent = percentOf(task.completedLength, task.totalLength);
+    row?.setProgress(
+      percent,
+      `${formatBytes(task.completedLength)} / ${formatBytes(task.totalLength)} · ${percent}%`,
+    );
+    // 来源标成 aria2：与浏览器通道共用同一张总进度表，界面上能分清谁在下
+    trackTask(file.fileId, task.completedLength, task.totalLength, 'aria2');
+  }
+
+  /**
    * aria2 任务收尾：摘登记、写已下载、点亮行、清总进度 —— 全部只在这里。
    *
    * 这几件事分散在发送与轮询两处各写一遍，必然漏掉一两个，
@@ -579,23 +606,7 @@ export async function mountDetailPanel(
       const dir = root ? `${root}/${folderPrefix}` : undefined;
 
       const gid = await aria2Sender.send({ url, dir, out: fileName });
-      const handle = aria2Sender.watch(gid, (task: Aria2Task) => {
-        if (task.status === 'complete') {
-          finishAria2(file, row, { ok: true, message: `aria2 已完成：${fileName}` });
-          return;
-        }
-        if (task.status === 'error' || task.status === 'removed') {
-          finishAria2(file, row, { ok: false, message: `aria2 中断：${task.errorMessage || task.status}` });
-          return;
-        }
-        const percent = percentOf(task.completedLength, task.totalLength);
-        row?.setProgress(
-          percent,
-          `${formatBytes(task.completedLength)} / ${formatBytes(task.totalLength)} · ${percent}%`,
-        );
-        // 来源标成 aria2：与浏览器通道共用同一张总进度表，界面上能分清谁在下
-        trackTask(file.fileId, task.completedLength, task.totalLength, 'aria2');
-      });
+      const handle = aria2Sender.watch(gid, (task: Aria2Task) => onAria2Update(file, row, task));
       aria2Tasks.set(file.fileId, { gid, stop: handle.stop });
       panel.setStatus(`已交给 aria2（gid ${gid}）`, 'ok');
     } catch (error) {
@@ -695,6 +706,64 @@ export async function mountDetailPanel(
     );
   }
 
+  /**
+   * 认领 aria2 里已经在跑的任务。
+   *
+   * 刷新页面后本地的订阅表是空的，但 aria2 那边的下载还在继续。
+   * 不认领的话界面上什么都看不到 —— 用户会以为任务丢了，甚至再发一遍造成重复下载。
+   * 匹配规则与跳过原因分类都在 channel/aria2-claim 里，这一层只负责接订阅与画界面。
+   */
+  async function claimActiveTasks(): Promise<void> {
+    if (!aria2Sender || !settings.aria2Url || aria2State !== 'ready') return;
+
+    let tasks: Aria2Task[] = [];
+    try {
+      tasks = deps.listActiveTasks
+        ? await deps.listActiveTasks()
+        : await listActive(createGmPost(), { url: settings.aria2Url, token: settings.aria2Token });
+    } catch {
+      // 认领是锦上添花：连不上不该影响文件列表显示
+      return;
+    }
+
+    const { claimed, skipped } = claimTasks({ tasks, files: currentFiles, modId: context.modId });
+    let recovered = 0;
+
+    for (const item of claimed) {
+      const file = currentFiles.find((entry) => entry.fileId === item.fileId);
+      if (!file) continue;
+      const row = panel.rowOf(item.fileId);
+
+      // 已完成但页面还不知道：补记录 + 点亮徽章，与手动下载完工同一套收尾
+      if (item.completed) {
+        markDownloaded(item.fileId);
+        row?.setAttribute('state', 'done');
+        recovered += 1;
+        continue;
+      }
+
+      if (aria2Tasks.has(item.fileId)) continue;
+      const task = tasks.find((entry) => entry.gid === item.gid);
+      if (!task) continue;
+
+      row?.setAttribute('state', 'downloading');
+      const handle = aria2Sender.watch(item.gid, (update) => onAria2Update(file, row, update));
+      aria2Tasks.set(item.fileId, { gid: item.gid, stop: handle.stop });
+      // 立刻按已有进度画一次，不必等第一次轮询
+      onAria2Update(file, row, task);
+      recovered += 1;
+    }
+
+    if (recovered) {
+      renderRows(currentFiles);
+      panel.setStatus(`已恢复 ${recovered} 个 aria2 任务的进度`, 'ok');
+    }
+    if (skipped.length) {
+      // 明细只进控制台：状态行里几十条跳过原因没人看得完
+      console.debug('[aria2] 认领跳过：', summarizeSkipReasons(skipped));
+    }
+  }
+
   async function handleTool(tool: ToolAction | 'settings'): Promise<void> {
     switch (tool) {
       case 'refresh':
@@ -741,6 +810,8 @@ export async function mountDetailPanel(
   await reload();
   // 恢复上次授权的目录（不阻塞首屏：面板先显示文件列表，句柄在后台恢复）
   void restoreDirectory();
+  // 认领 aria2 里已经在跑的任务：刷新后进度要能接回来，且不能卡住首屏
+  void claimActiveTasks();
   syncAuthState();
   return { reload, files: () => currentFiles, panel };
 }

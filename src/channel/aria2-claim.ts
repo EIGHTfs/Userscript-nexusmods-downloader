@@ -1,0 +1,137 @@
+import { normalizeFileName, parseCdnNameWithModId, parseNexusCdnUrl, parseNexusFileNameVersion } from '../core/url';
+import type { Aria2Task } from './aria2-tasks';
+
+/**
+ * 认领 aria2 里的任务，把进度接回页面。
+ *
+ * 为什么需要：刷新页面后本地订阅表是空的，但 aria2 那边的下载还在跑。
+ * 不认领的话界面一片空白，用户以为任务丢了，甚至再发一遍造成重复下载。
+ *
+ * 这里的匹配规则与跳过原因是照既有实现原样搬过来的，不重新设计：
+ * 三级匹配、complete 单独补账、跳过原因分类计数。
+ */
+
+/** 认领时只关心这几个字段，调用方传文件列表即可 */
+export interface ClaimFile {
+  fileId: string;
+  name: string;
+  version: string;
+  uri?: string;
+}
+
+export interface ClaimedTask {
+  gid: string;
+  fileId: string;
+  status: string;
+  /** 已完成但页面还不知道：调用方要补记「已下载」并点亮徽章 */
+  completed: boolean;
+  /** CDN 真名，状态行与命名兜底都用它 */
+  fileName: string;
+}
+
+export interface ClaimSkipped {
+  gid: string;
+  reason: string;
+}
+
+export interface ClaimResult {
+  claimed: ClaimedTask[];
+  skipped: ClaimSkipped[];
+}
+
+/**
+ * 按 CDN 文件名找出对应的 fileId（从严到宽）。
+ *
+ * 一级：用已知 modId 精确切出 fileId，直接对号（最可靠，不受版本写法影响）；
+ * 二级：接口给的 uri 与文件名一致；
+ * 三级：解析出的「标题 + 版本」与文件完全一致；
+ * 四级：接口名是解析名的前缀且版本一致 —— 且必须唯一，
+ *       同前缀的多个文件宁可认不出，也不能认错（认错会把进度画到别的文件上）。
+ */
+export function pickFileIdByUrl(files: ClaimFile[], fileName: string, modId?: string | number): string {
+  const list = Array.isArray(files) ? files : [];
+  const target = normalizeFileName(fileName);
+  if (!list.length || !target) return '';
+
+  // 一级：精确 fileId（modId 已知时最准）
+  const precise = modId === undefined ? null : parseCdnNameWithModId(fileName, modId);
+  if (precise) {
+    const byId = list.find((file) => String(file.fileId) === precise.fileId);
+    if (byId) return byId.fileId;
+  }
+
+  const sameAsUri = list.filter((file) => normalizeFileName(file.uri ?? '') === target);
+  if (sameAsUri.length) return sameAsUri[0].fileId;
+
+  const parsed = precise ?? parseNexusFileNameVersion(fileName, modId);
+  if (!parsed) return '';
+
+  const baseName = normalizeFileName(parsed.name);
+  const sameNameVersion = list.filter(
+    (file) => normalizeFileName(file.name) === baseName && String(file.version) === parsed.version,
+  );
+  if (sameNameVersion.length) return sameNameVersion[0].fileId;
+
+  const prefixVersion = list.filter((file) => {
+    const apiName = normalizeFileName(file.name);
+    return Boolean(apiName) && baseName.startsWith(apiName) && String(file.version) === parsed.version;
+  });
+  if (prefixVersion.length === 1) return prefixVersion[0].fileId;
+  return '';
+}
+
+/** 把活动任务匹配回当前文件列表；认不出的一律记账，不静默丢弃 */
+export function claimTasks(input: {
+  tasks: Aria2Task[];
+  files: ClaimFile[];
+  modId: string | number;
+}): ClaimResult {
+  const files = Array.isArray(input.files) ? input.files : [];
+  const claimed: ClaimedTask[] = [];
+  const skipped: ClaimSkipped[] = [];
+  if (!files.length) return { claimed, skipped };
+
+  const knownIds = new Set(files.map((file) => String(file.fileId)));
+
+  for (const task of Array.isArray(input.tasks) ? input.tasks : []) {
+    // 一个任务可能有多条源地址，取第一条即可判断归属
+    const uri = task.files?.[0]?.uri ?? '';
+    const parsed = parseNexusCdnUrl(uri);
+    if (!parsed) {
+      skipped.push({ gid: task.gid, reason: '不是 N 网 CDN 直链' });
+      continue;
+    }
+    if (String(parsed.modId) !== String(input.modId)) {
+      skipped.push({ gid: task.gid, reason: '不属于当前 mod' });
+      continue;
+    }
+    const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+    if (!fileId) {
+      skipped.push({ gid: task.gid, reason: '匹配不到 fileId' });
+      continue;
+    }
+    if (!knownIds.has(String(fileId))) {
+      skipped.push({ gid: task.gid, reason: '不在当前文件列表' });
+      continue;
+    }
+    claimed.push({
+      gid: task.gid,
+      fileId,
+      status: task.status,
+      completed: task.status === 'complete',
+      fileName: parsed.fileName,
+    });
+  }
+
+  return { claimed, skipped };
+}
+
+/** 跳过原因归类计数：几十条明细直接铺在状态行里没人看得完 */
+export function summarizeSkipReasons(skipped: ClaimSkipped[]): string {
+  const counts = new Map<string, number>();
+  for (const item of Array.isArray(skipped) ? skipped : []) {
+    const reason = item?.reason || '未知原因';
+    counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([reason, count]) => `${reason} ${count}`).join('、');
+}
