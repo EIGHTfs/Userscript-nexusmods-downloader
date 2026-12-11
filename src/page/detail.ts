@@ -26,6 +26,7 @@ import { isModDetailPage, parsePageContext, type PageContext } from './context';
 import { DownloadUrlError, resolveDownloadUrl } from './download-url';
 import { type GqlTransport, type ModFileEntry, createGqlTransport, fetchDetailFiles } from './gql';
 import { collectImageUrls, imageFileName } from './images';
+import { matchDownloadedByName, readDownloadedFileNames } from './downloaded-mark';
 import { pickViewer } from './viewer';
 
 /**
@@ -176,6 +177,8 @@ export async function mountDetailPanel(
   let folderPrefix = '';
   let pictureUrl = '';
   let viewerDownloaded = false;
+  /** 站点在文件页上标的「已下载」文件名（已归一化），与本地记录互补 */
+  let pageDownloaded = new Set<string>();
 
   /** 本次会话里已确认可写的目录 */
   let activeDirectory: FileSystemDirectoryHandle | null = null;
@@ -349,11 +352,16 @@ export async function mountDetailPanel(
         name: file.name || `文件 ${file.fileId}`,
         version: file.version,
         sizeLabel: file.sizeInBytes ? formatBytes(file.sizeInBytes) : '',
-        downloaded: Boolean(done[file.fileId]),
+        category: file.category,
+        // 本地记录 + 站点自己的「已下载」标记：换设备或清过存储时本地是空的，
+        // 站点标记能把「这台机器没下过、但你其实下过」的情况补上
+        downloaded: Boolean(done[file.fileId]) || matchDownloadedByName(file.name, pageDownloaded),
         aria2State,
       })),
     );
-    const doneCount = files.filter((file) => done[file.fileId]).length;
+    const doneCount = files.filter(
+      (file) => done[file.fileId] || matchDownloadedByName(file.name, pageDownloaded),
+    ).length;
     const parts = [`${files.length} 个文件`];
     if (doneCount) parts.push(`已下载 ${doneCount} 个`);
     // 站点自己算的「我下载过这个 mod」，与本地记录互补：换设备也能看到
@@ -369,6 +377,8 @@ export async function mountDetailPanel(
       gameId = detail.gameId;
       pictureUrl = detail.pictureUrl;
       viewerDownloaded = detail.viewerDownloaded;
+      // 站点的逐文件「已下载」标记：每次重读，切页/刷新后站点会重画这段 DOM
+      pageDownloaded = readDownloadedFileNames();
       // 归档目录：游戏名/Mod名；接口没给名字时退回 modId，至少不会把文件扔在根目录
       folderPrefix = archiveFolderPath(detail.gameName, detail.modName || `Mod ${context.modId}`);
       renderRows(currentFiles);

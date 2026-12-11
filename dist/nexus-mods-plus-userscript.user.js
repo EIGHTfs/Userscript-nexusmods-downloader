@@ -2993,6 +2993,29 @@
 		if (leaf && IMAGE_EXTENSION.test(leaf.split("?")[0])) return leaf;
 		return `image-${index + 1}.jpg`;
 	}
+	var DOWNLOADED_ICON = "i.material-icons[title*=\"downloaded\" i]";
+	function isFileRowDownloaded(row) {
+		if (!row) return false;
+		if (row.classList.contains("stat-downloaded")) return true;
+		return Boolean(row.querySelector(DOWNLOADED_ICON));
+	}
+	function readDownloadedFileNames(root = document) {
+		const names = new Set();
+		for (const row of root.querySelectorAll("li")) {
+			if (!isFileRowDownloaded(row)) continue;
+			const text = (row.querySelector("p")?.textContent ?? "").trim();
+			if (!text) continue;
+			names.add(normalizeFileName(text));
+		}
+		return names;
+	}
+	function matchDownloadedByName(fileName, downloadedNames) {
+		const target = normalizeFileName(fileName);
+		if (!target || !downloadedNames.size) return false;
+		if (downloadedNames.has(target)) return true;
+		for (const name of downloadedNames) if (name.includes(target) || target.includes(name)) return true;
+		return false;
+	}
 	function pickViewerName(root = document) {
 		const node = root.querySelector(".user-profile-menu-username");
 		if (!node) return "";
@@ -3071,6 +3094,7 @@
 		let folderPrefix = "";
 		let pictureUrl = "";
 		let viewerDownloaded = false;
+		let pageDownloaded = new Set();
 		let activeDirectory = null;
 		const fileNameCache = new Map();
 		function fileNameFor(file, resolvedUrl) {
@@ -3178,10 +3202,11 @@
 				name: file.name || `文件 ${file.fileId}`,
 				version: file.version,
 				sizeLabel: file.sizeInBytes ? formatBytes(file.sizeInBytes) : "",
-				downloaded: Boolean(done[file.fileId]),
+				category: file.category,
+				downloaded: Boolean(done[file.fileId]) || matchDownloadedByName(file.name, pageDownloaded),
 				aria2State
 			})));
-			const doneCount = files.filter((file) => done[file.fileId]).length;
+			const doneCount = files.filter((file) => done[file.fileId] || matchDownloadedByName(file.name, pageDownloaded)).length;
 			const parts = [`${files.length} 个文件`];
 			if (doneCount) parts.push(`已下载 ${doneCount} 个`);
 			if (viewerDownloaded) parts.push("你下载过这个 mod");
@@ -3195,6 +3220,7 @@
 				gameId = detail.gameId;
 				pictureUrl = detail.pictureUrl;
 				viewerDownloaded = detail.viewerDownloaded;
+				pageDownloaded = readDownloadedFileNames();
 				folderPrefix = archiveFolderPath(detail.gameName, detail.modName || `Mod ${context.modId}`);
 				renderRows(currentFiles);
 				syncAuthState();
