@@ -258,8 +258,10 @@
 		"role-author-fg": "#60a5fa",
 		"role-author-border": "rgba(96, 165, 250, 0.5)",
 		"role-author-bg": "rgba(96, 165, 250, 0.12)",
-		"row-height": `96px`,
-		"list-min-height": `192px`,
+		"row-height": `89px`,
+		"list-min-height": `178px`,
+		"list-max-height": `445px`,
+		"list-max-height-landscape": `267px`,
 		"shadow-panel": "0 18px 44px rgba(0, 0, 0, 0.58)",
 		"shadow-fab": "0 6px 18px rgba(0, 0, 0, 0.45)",
 		"shadow-fab-hover": "0 10px 26px rgba(0, 0, 0, 0.55)",
@@ -374,8 +376,11 @@
 
     /* —— 面板 —— */
     #panel {
-      position: absolute;
-      width: ${ref("panel-width")};
+      /* 固定定位、位置由 #placePanel 计算：相对球定位在窄屏上必然溢出左边 */
+      position: fixed;
+      /* 宽度取「设计宽度」与「视口减边距」的较小值：
+         固定 440px 在窄屏（如 420px）上会直接溢出左边界 */
+      width: min(${ref("panel-width")}, calc(100vw - 24px));
       /* 让 max-height 把边框算进去，否则实际高度会比上限多出 2px 顶出屏幕 */
       box-sizing: border-box;
       /* 上限 = 可见高度 −（球高 + 球与面板间距 + 底部边距）。
@@ -404,26 +409,6 @@
 
     /* 展开方向：由 draggable-panel 按「球相对视口中心」写入 data-open-dir，
        面板永远朝中心长，从任何位置展开都放得下 */
-    :host([data-open-dir="up-left"]) #panel {
-      right: 0;
-      bottom: calc(${ref("fab-size")} + 12px);
-      transform-origin: bottom right;
-    }
-    :host([data-open-dir="up-right"]) #panel {
-      left: 0;
-      bottom: calc(${ref("fab-size")} + 12px);
-      transform-origin: bottom left;
-    }
-    :host([data-open-dir="down-left"]) #panel {
-      right: 0;
-      top: calc(${ref("fab-size")} + 12px);
-      transform-origin: top right;
-    }
-    :host([data-open-dir="down-right"]) #panel {
-      left: 0;
-      top: calc(${ref("fab-size")} + 12px);
-      transform-origin: top left;
-    }
 
     #panel::-webkit-scrollbar { width: 8px; }
     #panel::-webkit-scrollbar-thumb { background: ${ref("border-strong")}; border-radius: 4px; }
@@ -466,7 +451,33 @@
 		#lastNotified = null;
 		#dragger = null;
 		#currentPos = null;
+		#placePanel() {
+			const shell = this.#panel;
+			const fab = this.#fab;
+			if (!shell || !fab || shell.hidden) return;
+			const fabRect = fab.getBoundingClientRect();
+			const width = shell.offsetWidth;
+			const height = shell.offsetHeight;
+			const margin = 12;
+			const gap = 12;
+			const idealLeft = fabRect.right - width;
+			const left = Math.min(Math.max(margin, idealLeft), Math.max(margin, window.innerWidth - width - margin));
+			const openDown = fabRect.top < window.innerHeight / 2;
+			const idealTop = openDown ? fabRect.bottom + gap : fabRect.top - gap - height;
+			const top = Math.min(Math.max(margin, idealTop), Math.max(margin, window.innerHeight - height - margin));
+			shell.style.left = `${Math.round(left)}px`;
+			shell.style.top = `${Math.round(top)}px`;
+			shell.dataset.openDir = openDown ? "down" : "up";
+		}
+		#handleResize = () => {
+			this.#placePanel();
+		};
 		#lastDragEndAt = 0;
+		#handleOutsidePointerDown = (event) => {
+			if (!this.isOpen) return;
+			if ((typeof event.composedPath === "function" ? event.composedPath() : []).includes(this)) return;
+			this.close();
+		};
 		#handleClick = () => {
 			if (Date.now() - this.#lastDragEndAt < 300) return;
 			this.toggle();
@@ -505,16 +516,21 @@
 						detail: pos
 					}));
 				},
-				clamp: (pos, form) => this.#clamp(pos, form),
+				clamp: (pos) => this.#clamp(pos),
 				onDragEnd: () => {
 					this.#lastDragEndAt = Date.now();
+					this.#placePanel();
 				}
 			});
 			this.#dragger.restore();
+			document.addEventListener("pointerdown", this.#handleOutsidePointerDown, true);
+			window.addEventListener("resize", this.#handleResize);
 			this.#sync();
 		}
 		disconnectedCallback() {
 			this.#fab?.removeEventListener("click", this.#handleClick);
+			document.removeEventListener("pointerdown", this.#handleOutsidePointerDown, true);
+			window.removeEventListener("resize", this.#handleResize);
 			this.#dragger?.dispose();
 			this.#dragger = null;
 		}
@@ -567,17 +583,8 @@
 				height: this.#panel?.offsetHeight || FALLBACK_PANEL_HEIGHT
 			};
 		}
-		#clamp(pos, form) {
-			const fabSize = this.#fab?.offsetWidth || 48;
-			const box = this.#boxOf(form);
-			const extraWidth = Math.max(0, box.width - fabSize);
-			const minLeft = Math.max(0, extraWidth);
-			const maxLeft = Math.max(minLeft, window.innerWidth - fabSize);
-			const maxTop = Math.max(0, window.innerHeight - fabSize);
-			return {
-				left: Math.min(maxLeft, Math.max(minLeft, Math.round(pos.left))),
-				top: Math.min(maxTop, Math.max(0, Math.round(pos.top)))
-			};
+		#clamp(pos) {
+			return clampToViewport(pos, this.#boxOf("collapsed"));
 		}
 		#sync() {
 			const isOpen = this.isOpen;
@@ -601,6 +608,7 @@
 			if (this.#lastNotified === isOpen) return;
 			this.#lastNotified = isOpen;
 			this.#dragger?.placeForForm(isOpen ? "expanded" : "collapsed");
+			this.#placePanel();
 			this.dispatchEvent(new CustomEvent(eventName("dock-toggle"), {
 				bubbles: true,
 				composed: true,
@@ -1973,7 +1981,8 @@
       padding: 8px ${ref("pad")};
     }
 
-    /* 徽章行：没有徽章时也保留高度，避免有无徽章的行高低不一 */
+    /* 徽章行：分类与「已下载」各占一格；没有徽章时也保留高度，
+       免得有无徽章的行高低不一，列表滚动时看着跳 */
     .badges {
       display: flex;
       align-items: center;
@@ -2097,6 +2106,7 @@
       <span class="category" hidden></span>
       <span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span>
     </div>
+    <div class="name"></div>
 
     <div class="name"></div>
 
@@ -2282,11 +2292,16 @@
       padding: 10px ${ref("pad")} 6px;
       background: linear-gradient(180deg, ${ref("bg-raised")}, ${ref("bg-panel")});
     }
+    /* 顶部是两个徽章：mod 标题 + 用户名，样式同一套，都靠左排 */
     .summary {
-      flex: 1;
+      flex: 0 1 auto;
       min-width: 0;
-      font-size: ${ref("font-size-sm")};
-      font-variant-numeric: tabular-nums;
+      padding: 1px 8px;
+      border-radius: 4px;
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text")};
+      border: 1px solid ${ref("border-strong")};
+      background: ${ref("bg-raised")};
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -2328,6 +2343,8 @@
 
     .gear {
       flex: none;
+      /* 齿轮推到最右：左边是两个徽章 */
+      margin-left: auto;
       width: 24px;
       height: 24px;
       padding: 0;
@@ -2438,10 +2455,14 @@
       flex: 1;
       /* 保底能完整看到 N 行：横屏竖向空间再紧也不压没，超出的靠滚动 */
       min-height: ${ref("list-min-height")};
+      /* 上限：竖屏 5 行；横屏在下面覆盖成 3 行 */
+      max-height: ${ref("list-max-height")};
       min-width: 0;
       overflow: auto;
       overscroll-behavior: contain;
     }
+    /* 横屏竖向空间紧张：列表最多 3 行，面板整体高度随之被压下来 */
+    :host([layout="landscape"]) .list { max-height: ${ref("list-max-height-landscape")}; }
     .list::-webkit-scrollbar { width: 8px; }
     .list::-webkit-scrollbar-thumb { background: ${ref("border-strong")}; border-radius: 999px; }
     .list::-webkit-scrollbar-track { background: transparent; }
@@ -3094,6 +3115,13 @@
 		let folderPrefix = "";
 		let pictureUrl = "";
 		let viewerDownloaded = false;
+		let modName = "";
+		let stats = {
+			total: 0,
+			downloaded: 0,
+			viewerDownloaded: false,
+			modName: ""
+		};
 		let pageDownloaded = new Set();
 		let activeDirectory = null;
 		const fileNameCache = new Map();
@@ -3207,10 +3235,13 @@
 				aria2State
 			})));
 			const doneCount = files.filter((file) => done[file.fileId] || matchDownloadedByName(file.name, pageDownloaded)).length;
-			const parts = [`${files.length} 个文件`];
-			if (doneCount) parts.push(`已下载 ${doneCount} 个`);
-			if (viewerDownloaded) parts.push("你下载过这个 mod");
-			panel.setSummary(parts.join(" · "));
+			stats = {
+				total: files.length,
+				downloaded: doneCount,
+				viewerDownloaded,
+				modName
+			};
+			panel.setSummary(modName || `${files.length} 个文件`);
 		}
 		async function reload() {
 			panel.setStatus("正在读取文件列表…");
@@ -3220,6 +3251,7 @@
 				gameId = detail.gameId;
 				pictureUrl = detail.pictureUrl;
 				viewerDownloaded = detail.viewerDownloaded;
+				modName = detail.modName || `Mod ${context.modId}`;
 				pageDownloaded = readDownloadedFileNames();
 				folderPrefix = archiveFolderPath(detail.gameName, detail.modName || `Mod ${context.modId}`);
 				renderRows(currentFiles);
@@ -3663,6 +3695,7 @@
 		return {
 			reload,
 			files: () => currentFiles,
+			stats: () => stats,
 			panel
 		};
 	}

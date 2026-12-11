@@ -47,7 +47,8 @@ ROW_TEMPLATE.innerHTML = `
       padding: 8px ${ref('pad')};
     }
 
-    /* 徽章行：没有徽章时也保留高度，避免有无徽章的行高低不一 */
+    /* 徽章行：分类与「已下载」各占一格；没有徽章时也保留高度，
+       免得有无徽章的行高低不一，列表滚动时看着跳 */
     .badges {
       display: flex;
       align-items: center;
@@ -171,6 +172,7 @@ ROW_TEMPLATE.innerHTML = `
       <span class="category" hidden></span>
       <span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span>
     </div>
+    <div class="name"></div>
 
     <div class="name"></div>
 

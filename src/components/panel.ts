@@ -104,11 +104,16 @@ PANEL_TEMPLATE.innerHTML = `
       padding: 10px ${ref('pad')} 6px;
       background: linear-gradient(180deg, ${ref('bg-raised')}, ${ref('bg-panel')});
     }
+    /* 顶部是两个徽章：mod 标题 + 用户名，样式同一套，都靠左排 */
     .summary {
-      flex: 1;
+      flex: 0 1 auto;
       min-width: 0;
-      font-size: ${ref('font-size-sm')};
-      font-variant-numeric: tabular-nums;
+      padding: 1px 8px;
+      border-radius: 4px;
+      font-size: ${ref('font-size-xs')};
+      color: ${ref('text')};
+      border: 1px solid ${ref('border-strong')};
+      background: ${ref('bg-raised')};
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -150,6 +155,8 @@ PANEL_TEMPLATE.innerHTML = `
 
     .gear {
       flex: none;
+      /* 齿轮推到最右：左边是两个徽章 */
+      margin-left: auto;
       width: 24px;
       height: 24px;
       padding: 0;
@@ -260,10 +267,14 @@ PANEL_TEMPLATE.innerHTML = `
       flex: 1;
       /* 保底能完整看到 N 行：横屏竖向空间再紧也不压没，超出的靠滚动 */
       min-height: ${ref('list-min-height')};
+      /* 上限：竖屏 5 行；横屏在下面覆盖成 3 行 */
+      max-height: ${ref('list-max-height')};
       min-width: 0;
       overflow: auto;
       overscroll-behavior: contain;
     }
+    /* 横屏竖向空间紧张：列表最多 3 行，面板整体高度随之被压下来 */
+    :host([layout="landscape"]) .list { max-height: ${ref('list-max-height-landscape')}; }
     .list::-webkit-scrollbar { width: 8px; }
     .list::-webkit-scrollbar-thumb { background: ${ref('border-strong')}; border-radius: 999px; }
     .list::-webkit-scrollbar-track { background: transparent; }

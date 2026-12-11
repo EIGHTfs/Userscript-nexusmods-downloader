@@ -66,11 +66,23 @@ describe('详情页装配', () => {
     expect(rows[0].shadowRoot?.querySelector('.name')?.textContent).toBe('Mods');
   });
 
-  it('汇总行显示文件数与已下载数', async () => {
+  it('顶部显示 mod 标题徽章（不是统计文本）', async () => {
     const dock = makeContainer();
     const controller = await mountDetailPanel(dock, { href: DETAIL_HREF, gqlTransport: makeTransport() });
     const summary = controller?.panel.shadowRoot?.querySelector('.summary');
-    expect(summary?.textContent).toContain('2 个文件');
+    expect(summary?.textContent).toBe('Test Mod');
+  });
+
+  it('统计信息保留在 stats() 里但不显示在界面', async () => {
+    const dock = makeContainer();
+    const controller = await mountDetailPanel(dock, { href: DETAIL_HREF, gqlTransport: makeTransport() });
+    const stats = controller?.stats();
+
+    expect(stats?.total).toBe(2);
+    expect(stats?.modName).toBe('Test Mod');
+    // 界面上不该再出现「2 个文件」这类统计文本
+    const summary = controller?.panel.shadowRoot?.querySelector('.summary');
+    expect(summary?.textContent).not.toContain('个文件');
   });
 
   it('不是详情页时返回 null 且什么都不挂', async () => {

@@ -65,7 +65,18 @@ export interface DetailDeps {
 export interface DetailController {
   reload: () => Promise<void>;
   files: () => ModFileEntry[];
+  /** 统计快照：目前不上 UI，留给以后的筛选/角标接线 */
+  stats: () => DetailStats;
   panel: PanelElement;
+}
+
+/** 文件列表的统计信息 */
+export interface DetailStats {
+  total: number;
+  downloaded: number;
+  /** 站点自己记的「你下载过这个 mod」 */
+  viewerDownloaded: boolean;
+  modName: string;
 }
 
 /**
@@ -177,6 +188,10 @@ export async function mountDetailPanel(
   let folderPrefix = '';
   let pictureUrl = '';
   let viewerDownloaded = false;
+  /** mod 标题：顶部那行要显示它（与站点一致），而不是统计文本 */
+  let modName = '';
+  /** 统计信息：先算着不上 UI，留给以后的筛选/角标接线 */
+  let stats: DetailStats = { total: 0, downloaded: 0, viewerDownloaded: false, modName: '' };
   /** 站点在文件页上标的「已下载」文件名（已归一化），与本地记录互补 */
   let pageDownloaded = new Set<string>();
 
@@ -362,11 +377,10 @@ export async function mountDetailPanel(
     const doneCount = files.filter(
       (file) => done[file.fileId] || matchDownloadedByName(file.name, pageDownloaded),
     ).length;
-    const parts = [`${files.length} 个文件`];
-    if (doneCount) parts.push(`已下载 ${doneCount} 个`);
-    // 站点自己算的「我下载过这个 mod」，与本地记录互补：换设备也能看到
-    if (viewerDownloaded) parts.push('你下载过这个 mod');
-    panel.setSummary(parts.join(' · '));
+    // 统计先算好留着：顶部要显示 mod 标题（与站点一致），这些数字暂时不上 UI，
+    // 以后做筛选/角标时直接接 stats() 就行，不用再翻一遍列表
+    stats = { total: files.length, downloaded: doneCount, viewerDownloaded, modName };
+    panel.setSummary(modName || `${files.length} 个文件`);
   }
 
   async function reload(): Promise<void> {
@@ -377,6 +391,7 @@ export async function mountDetailPanel(
       gameId = detail.gameId;
       pictureUrl = detail.pictureUrl;
       viewerDownloaded = detail.viewerDownloaded;
+      modName = detail.modName || `Mod ${context.modId}`;
       // 站点的逐文件「已下载」标记：每次重读，切页/刷新后站点会重画这段 DOM
       pageDownloaded = readDownloadedFileNames();
       // 归档目录：游戏名/Mod名；接口没给名字时退回 modId，至少不会把文件扔在根目录
@@ -922,5 +937,5 @@ export async function mountDetailPanel(
   void restoreDirectory();
   // 认领由 reload 与 aria2 探测两侧共同触发（见 maybeClaimActiveTasks），这里不再单独调用
   syncAuthState();
-  return { reload, files: () => currentFiles, panel };
+  return { reload, files: () => currentFiles, stats: () => stats, panel };
 }

@@ -1,5 +1,5 @@
 import { eventName, tag } from '../core/brand';
-import { createDraggablePanel, type DraggablePanelHandle, type PanelForm, type Point } from '../ui/draggable-panel';
+import { clampToViewport, createDraggablePanel, type DraggablePanelHandle, type PanelForm, type Point } from '../ui/draggable-panel';
 import { ref } from '../ui/tokens';
 
 /**
@@ -110,8 +110,11 @@ DOCK_TEMPLATE.innerHTML = `
 
     /* —— 面板 —— */
     #panel {
-      position: absolute;
-      width: ${ref('panel-width')};
+      /* 固定定位、位置由 #placePanel 计算：相对球定位在窄屏上必然溢出左边 */
+      position: fixed;
+      /* 宽度取「设计宽度」与「视口减边距」的较小值：
+         固定 440px 在窄屏（如 420px）上会直接溢出左边界 */
+      width: min(${ref('panel-width')}, calc(100vw - 24px));
       /* 让 max-height 把边框算进去，否则实际高度会比上限多出 2px 顶出屏幕 */
       box-sizing: border-box;
       /* 上限 = 可见高度 −（球高 + 球与面板间距 + 底部边距）。
@@ -140,26 +143,6 @@ DOCK_TEMPLATE.innerHTML = `
 
     /* 展开方向：由 draggable-panel 按「球相对视口中心」写入 data-open-dir，
        面板永远朝中心长，从任何位置展开都放得下 */
-    :host([data-open-dir="up-left"]) #panel {
-      right: 0;
-      bottom: calc(${ref('fab-size')} + 12px);
-      transform-origin: bottom right;
-    }
-    :host([data-open-dir="up-right"]) #panel {
-      left: 0;
-      bottom: calc(${ref('fab-size')} + 12px);
-      transform-origin: bottom left;
-    }
-    :host([data-open-dir="down-left"]) #panel {
-      right: 0;
-      top: calc(${ref('fab-size')} + 12px);
-      transform-origin: top right;
-    }
-    :host([data-open-dir="down-right"]) #panel {
-      left: 0;
-      top: calc(${ref('fab-size')} + 12px);
-      transform-origin: top left;
-    }
 
     #panel::-webkit-scrollbar { width: 8px; }
     #panel::-webkit-scrollbar-thumb { background: ${ref('border-strong')}; border-radius: 4px; }
@@ -204,8 +187,60 @@ export class DockElement extends HTMLElement {
   /** 当前位置（锚点 = 收起态球的位置）；由外部恢复或拖动更新 */
   #currentPos: Point | null = null;
 
+  /**
+   * 面板定位：贴着球展开，同时整体夹在视口内。
+   *
+   * 不用 CSS 相对球定位（right: 0 那套）：窄屏上面板几乎和视口一样宽，
+   * 球稍偏左就会把面板推出屏幕左边（实测 420px 视口下溢出 15px）。
+   * 这里先按球算一个理想位置，再整体夹回视口。
+   */
+  #placePanel(): void {
+    const shell = this.#panel;
+    const fab = this.#fab;
+    if (!shell || !fab || shell.hidden) return;
+
+    const fabRect = fab.getBoundingClientRect();
+    const width = shell.offsetWidth;
+    const height = shell.offsetHeight;
+    const margin = 12;
+    const gap = 12;
+
+    // 水平：优先与球右边缘对齐（面板向左展开），放不下就贴左边距
+    const idealLeft = fabRect.right - width;
+    const left = Math.min(Math.max(margin, idealLeft), Math.max(margin, window.innerWidth - width - margin));
+
+    // 垂直：球在上半屏就向下展开，否则向上
+    const openDown = fabRect.top < window.innerHeight / 2;
+    const idealTop = openDown ? fabRect.bottom + gap : fabRect.top - gap - height;
+    const top = Math.min(Math.max(margin, idealTop), Math.max(margin, window.innerHeight - height - margin));
+
+    shell.style.left = `${Math.round(left)}px`;
+    shell.style.top = `${Math.round(top)}px`;
+    // 方向只影响动画的展开原点
+    shell.dataset.openDir = openDown ? 'down' : 'up';
+  }
+
+  /** 视口变化（含横竖屏切换）时重算面板位置 */
+  #handleResize = (): void => {
+    this.#placePanel();
+  };
+
   /** 当前是拖动后的点击尾巴就忽略：拖动松手时浏览器会补发一次 click */
   #lastDragEndAt = 0;
+
+  /**
+   * 点面板外面收起。
+   *
+   * 面板占屏面积不小，没有这个交互时用户要专门去点球才能关。
+   * 用捕获阶段监听：页面自己的点击处理可能 stopPropagation，冒泡阶段会收不到。
+   */
+  #handleOutsidePointerDown = (event: PointerEvent): void => {
+    if (!this.isOpen) return;
+    const path = typeof event.composedPath === 'function' ? event.composedPath() : [];
+    // 点在浮层内部（含球、面板）时不做处理：球自己会 toggle，面板内部要能正常操作
+    if (path.includes(this)) return;
+    this.close();
+  };
 
   #handleClick = (): void => {
     if (Date.now() - this.#lastDragEndAt < 300) return;
@@ -242,17 +277,24 @@ export class DockElement extends HTMLElement {
         this.#currentPos = pos;
         this.dispatchEvent(new CustomEvent<Point>(eventName('dock-move'), { bubbles: true, composed: true, detail: pos }));
       },
-      clamp: (pos, form) => this.#clamp(pos, form),
+      clamp: (pos) => this.#clamp(pos),
       onDragEnd: () => {
         this.#lastDragEndAt = Date.now();
+        // 球移动后面板要跟着重新定位（贴球展开 + 夹回视口）
+        this.#placePanel();
       },
     });
     this.#dragger.restore();
+    // 捕获阶段：页面自己的点击处理可能 stopPropagation
+    document.addEventListener('pointerdown', this.#handleOutsidePointerDown, true);
+    window.addEventListener('resize', this.#handleResize);
     this.#sync();
   }
 
   disconnectedCallback(): void {
     this.#fab?.removeEventListener('click', this.#handleClick);
+    document.removeEventListener('pointerdown', this.#handleOutsidePointerDown, true);
+    window.removeEventListener('resize', this.#handleResize);
     this.#dragger?.dispose();
     this.#dragger = null;
   }
@@ -319,20 +361,14 @@ export class DockElement extends HTMLElement {
   }
 
   /**
-   * 夹取规则：球本身要整颗在屏内；展开时面板朝左/右长，所以左侧空间要够。
-   * 这与「球多大就留多大」不同——面板比球宽得多，只按球夹会让面板溢出左边。
+   * 夹取规则：只夹球本身。
+   *
+   * 不要按「展开时扣掉面板宽度」来夹 —— 那样球会被锁在屏幕右半边，
+   * 表现为「展开后往左拖不动」。面板是朝视口中心展开的（见 draggable-panel 的
+   * computeOpenDirection），球在左边时面板朝右长，本来就不会溢出。
    */
-  #clamp(pos: Point, form: PanelForm): Point {
-    const fabSize = this.#fab?.offsetWidth || 48;
-    const box = this.#boxOf(form);
-    const extraWidth = Math.max(0, box.width - fabSize);
-    const minLeft = Math.max(0, extraWidth);
-    const maxLeft = Math.max(minLeft, window.innerWidth - fabSize);
-    const maxTop = Math.max(0, window.innerHeight - fabSize);
-    return {
-      left: Math.min(maxLeft, Math.max(minLeft, Math.round(pos.left))),
-      top: Math.min(maxTop, Math.max(0, Math.round(pos.top))),
-    };
+  #clamp(pos: Point): Point {
+    return clampToViewport(pos, this.#boxOf('collapsed'));
   }
 
   #sync(): void {
@@ -370,6 +406,8 @@ export class DockElement extends HTMLElement {
     this.#lastNotified = isOpen;
     // 开合后有效盒子变了（球 ↔ 面板），重新定位一次并按新形态判断展开方向
     this.#dragger?.placeForForm(isOpen ? 'expanded' : 'collapsed');
+    // 面板位置由 JS 算（贴球 + 夹回视口），开合与视口变化时都要重算
+    this.#placePanel();
     this.dispatchEvent(
       new CustomEvent(eventName('dock-toggle'), {
         bubbles: true,

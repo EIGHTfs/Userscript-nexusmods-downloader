@@ -13,8 +13,8 @@
  */
 import { PREFIX } from '../core/brand';
 
-/** 单个文件行的最小高度：徽章行 + 标题行 + 进度条行 + 操作行，再加内边距与间距 */
-export const ROW_HEIGHT_PX = 96;
+/** 单个文件行的实测高度：徽章行 + 标题行 + 进度条行 + 操作行，再加内边距与间距 */
+export const ROW_HEIGHT_PX = 89;
 
 /**
  * 文件列表至少完整显示这么多行。
@@ -23,6 +23,16 @@ export const ROW_HEIGHT_PX = 96;
  * 列表不能跟着被压没，否则用户看不到任何文件。少于这个行数时改为滚动，而不是继续压。
  */
 export const MIN_VISIBLE_ROWS = 2;
+
+/**
+ * 列表最多完整显示几行，超出就滚动。
+ *
+ * 横屏竖向空间紧张（手机横持往往只有 380px 上下），只给 3 行；
+ * 竖屏高度富余，给 5 行。两者都远大于保底的 2 行，
+ * 所以「保底 2 行 < 实际高度 ≤ 上限」这条区间在任何方向下都成立。
+ */
+export const MAX_VISIBLE_ROWS_LANDSCAPE = 3;
+export const MAX_VISIBLE_ROWS_PORTRAIT = 5;
 
 export const TOKENS = {
   // —— 表面与边框：三层递进，靠明度差区分层级，不靠边框粗细 ——
@@ -80,6 +90,9 @@ export const TOKENS = {
   'row-height': `${ROW_HEIGHT_PX}px`,
   // 列表区保底高度：横屏竖向空间紧张时也要能完整看到这么多行，其余靠滚动
   'list-min-height': `${MIN_VISIBLE_ROWS * ROW_HEIGHT_PX}px`,
+  // 列表区上限：竖屏 5 行 / 横屏 3 行（横屏用下面的覆盖）
+  'list-max-height': `${MAX_VISIBLE_ROWS_PORTRAIT * ROW_HEIGHT_PX}px`,
+  'list-max-height-landscape': `${MAX_VISIBLE_ROWS_LANDSCAPE * ROW_HEIGHT_PX}px`,
 
   // —— 阴影：面板要压住底下内容，球要浮起来 ——
   'shadow-panel': '0 18px 44px rgba(0, 0, 0, 0.58)',
