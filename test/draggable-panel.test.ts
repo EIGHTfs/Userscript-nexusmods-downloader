@@ -116,6 +116,84 @@ describe('拖动', () => {
   });
 });
 
+describe('方向判定', () => {
+  function makeHorizontalDragger(save: (pos: Point) => void) {
+    const root = makeRoot();
+    const dragger = createDraggablePanel({
+      root,
+      handles: [{ element: root, axis: 'horizontal' }],
+      sizeOf: () => SIZE,
+      form: () => 'collapsed',
+      readPosition: () => null,
+      writePosition: save,
+    });
+    return { root, dragger };
+  }
+
+  it('判成水平手势时拖动面板', async () => {
+    const saved: Point[] = [];
+    const { root, dragger } = makeHorizontalDragger((pos) => saved.push(pos));
+
+    firePointer(root, 'pointerdown', 100, 100);
+    firePointer(root, 'pointermove', 160, 110);
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+    firePointer(root, 'pointerup', 160, 110);
+
+    expect(saved).toHaveLength(1);
+    expect(saved[0].left).toBe(60);
+    dragger.dispose();
+  });
+
+  it('判成垂直手势时彻底让给内部滚动：不拖、不写位置', () => {
+    const saved: Point[] = [];
+    const { root, dragger } = makeHorizontalDragger((pos) => saved.push(pos));
+
+    firePointer(root, 'pointerdown', 100, 100);
+    // 先垂直移动：判定为垂直后，本次按下不再参与拖动
+    firePointer(root, 'pointermove', 104, 160);
+    // 即使之后又横向移动，也不该开始拖（否则会和滚动抢手势）
+    firePointer(root, 'pointermove', 180, 160);
+    firePointer(root, 'pointerup', 180, 160);
+
+    expect(saved).toHaveLength(0);
+    dragger.dispose();
+  });
+
+  it('两轴都没超过阈值时不动，保持点击语义', () => {
+    const saved: Point[] = [];
+    const { root, dragger } = makeHorizontalDragger((pos) => saved.push(pos));
+
+    firePointer(root, 'pointerdown', 100, 100);
+    firePointer(root, 'pointermove', 102, 102);
+    firePointer(root, 'pointerup', 102, 102);
+
+    expect(saved).toHaveLength(0);
+    dragger.dispose();
+  });
+
+  it('free 模式下垂直方向也能拖（悬浮球）', async () => {
+    const root = makeRoot();
+    const saved: Point[] = [];
+    const dragger = createDraggablePanel({
+      root,
+      handles: [{ element: root, axis: 'free' }],
+      sizeOf: () => SIZE,
+      form: () => 'collapsed',
+      readPosition: () => null,
+      writePosition: (pos) => saved.push(pos),
+    });
+
+    firePointer(root, 'pointerdown', 100, 100);
+    firePointer(root, 'pointermove', 104, 180);
+    await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
+    firePointer(root, 'pointerup', 104, 180);
+
+    expect(saved).toHaveLength(1);
+    expect(saved[0].top).toBe(80);
+    dragger.dispose();
+  });
+});
+
 describe('展开方向', () => {
   it('球在右下角时朝左上展开', () => {
     const root = makeRoot();

@@ -74,23 +74,8 @@ PANEL_TEMPLATE.innerHTML = `
     .side { display: flex; flex-direction: column; }
     .main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
-    /* 横屏：左侧固定宽度的信息栏 + 右侧文件列表。
-       只切结构，不复制一份模板——所以不会出现两套 DOM 同步问题 */
-    :host([layout="landscape"]) .layout {
-      display: grid;
-      grid-template-columns: 232px 1fr;
-      align-items: stretch;
-    }
-    :host([layout="landscape"]) .side {
-      border-right: 1px solid ${ref('border')};
-      overflow: auto;
-      min-width: 0;
-    }
-    :host([layout="landscape"]) .side::-webkit-scrollbar { width: 6px; }
-    :host([layout="landscape"]) .side::-webkit-scrollbar-thumb {
-      background: ${ref('border-strong')};
-      border-radius: 999px;
-    }
+    /* 布局属性只作为入口保留：横竖屏不改结构，只影响可用高度（高度由视口与列表保底行数决定）。
+       将来若要「横屏更密」这类差异化，在这里加选择器即可，不用动 JS。 */
 
     .head {
       display: flex;
@@ -179,11 +164,6 @@ PANEL_TEMPLATE.innerHTML = `
       min-width: 0;
     }
     .auth[data-ok="yes"] { color: ${ref('success')}; }
-    :host([layout="landscape"]) .auth {
-      margin-left: 0;
-      width: 100%;
-      padding-bottom: 6px;
-    }
 
     .status {
       padding: 4px ${ref('pad')};
@@ -238,7 +218,9 @@ PANEL_TEMPLATE.innerHTML = `
 
     .list {
       flex: 1;
-      min-height: 0;
+      /* 保底能完整看到 N 行：横屏竖向空间再紧也不压没，超出的靠滚动 */
+      min-height: ${ref('list-min-height')};
+      min-width: 0;
       overflow: auto;
       overscroll-behavior: contain;
     }

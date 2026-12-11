@@ -23,11 +23,27 @@ export interface Point {
 
 export type PanelForm = 'collapsed' | 'expanded';
 
+/** 把手的拖动方向策略 */
+export type DragAxisMode = 'free' | 'horizontal';
+
+export interface HandleSpec {
+  element: HTMLElement;
+  /**
+   * free（默认）：任意方向都拖动，用于悬浮球这类纯把手。
+   * horizontal：只有判定为水平手势才拖，垂直手势让给内部滚动 ——
+   *   面板里装着可滚动列表，两者必须分开，否则要么拖不动、要么滚不了。
+   */
+  axis?: DragAxisMode;
+}
+
 export interface DraggablePanelOptions {
   /** 被拖动的定位元素（position: fixed） */
   root: HTMLElement;
-  /** 可拖的把手；空值会被忽略，调用方不必判空 */
-  handles: Array<HTMLElement | null | undefined>;
+  /**
+   * 可拖的把手。可以只给元素，也可以带 axis 指定方向策略。
+   * 空值会被忽略，调用方不必判空。
+   */
+  handles: Array<HandleSpec | HTMLElement | null | undefined>;
   /** 某个形态下的盒子尺寸（用于夹取），由调用方从自己的尺寸常量里算 */
   sizeOf: (form: PanelForm) => { width: number; height: number };
   /** 当前形态 */
@@ -111,12 +127,22 @@ function createScheduler(write: (pos: Point) => void) {
 
 export function createDraggablePanel(options: DraggablePanelOptions): DraggablePanelHandle {
   const { root } = options;
-  const handles = options.handles.filter((handle): handle is HTMLElement => Boolean(handle));
+  const specs: HandleSpec[] = options.handles
+    .filter((item): item is HandleSpec | HTMLElement => Boolean(item))
+    .map((item) => ('element' in item ? item : { element: item }));
   const noDragSelector = options.noDragSelector ?? DEFAULT_NO_DRAG;
 
   /** 拖动开始时缓存的起点与尺寸：拖动过程中它们不变，逐帧读会强制重排 */
   let basePos: Point | null = null;
-  let dragFrom: { x: number; y: number; id: number; active: boolean } | null = null;
+  let dragFrom: {
+    x: number;
+    y: number;
+    id: number;
+    active: boolean;
+    axis: DragAxisMode;
+    /** 判成垂直手势后，本次按下彻底让给内部滚动，不再参与拖动 */
+    abandoned: boolean;
+  } | null = null;
   /** 拖动中走 transform，其余时候写 left/top */
   let dragging = false;
 
@@ -185,15 +211,23 @@ export function createDraggablePanel(options: DraggablePanelOptions): DraggableP
 
   function onPointerDown(event: PointerEvent): void {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
+    const current = event.currentTarget as HTMLElement | null;
     const target = (event.composedPath?.()[0] ?? event.target) as HTMLElement | null;
     // 把手自己可能就是按钮（悬浮球），它必须能拖；内部其他控件不拖
-    const selfHandle = (event.currentTarget as HTMLElement | null)?.dataset?.dragHandle === 'self';
+    const selfHandle = current?.dataset?.dragHandle === 'self';
     if (!selfHandle && target?.closest?.(noDragSelector)) return;
 
     basePos = currentPos();
-    dragFrom = { x: event.clientX, y: event.clientY, id: event.pointerId, active: false };
+    dragFrom = {
+      x: event.clientX,
+      y: event.clientY,
+      id: event.pointerId,
+      active: false,
+      axis: current?.dataset?.dragAxis === 'horizontal' ? 'horizontal' : 'free',
+      abandoned: false,
+    };
     try {
-      (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+      current?.setPointerCapture(event.pointerId);
     } catch {
       // 部分环境不支持指针捕获：靠事件冒泡也能工作
     }
@@ -201,20 +235,32 @@ export function createDraggablePanel(options: DraggablePanelOptions): DraggableP
 
   function onPointerMove(event: PointerEvent): void {
     if (!dragFrom || event.pointerId !== dragFrom.id || !basePos) return;
+    if (dragFrom.abandoned) return;
+
+    const totalDx = event.clientX - dragFrom.x;
+    const totalDy = event.clientY - dragFrom.y;
 
     if (!dragFrom.active) {
-      const distance = Math.abs(event.clientX - dragFrom.x) + Math.abs(event.clientY - dragFrom.y);
-      // 还没超过阈值：先不动，轻点仍然是一次正常 click
-      if (distance <= DRAG_THRESHOLD) return;
+      // 方向判定：两轴都没超过阈值就不动作（保持点击语义）；
+      // 否则哪边绝对值大就是哪个轴 —— 与常见触屏手势约定一致
+      const horizontal = Math.abs(totalDx);
+      const vertical = Math.abs(totalDy);
+      if (Math.max(horizontal, vertical) < DRAG_THRESHOLD) return;
+      if (dragFrom.axis === 'horizontal' && horizontal <= vertical) {
+        // 判成垂直手势：这次按下交给内部列表滚动，绝不 preventDefault
+        dragFrom.abandoned = true;
+        return;
+      }
       dragFrom.active = true;
       dragging = true;
       root.classList.add('is-dragging');
+      // 判定成拖动后才阻止默认行为，否则一开始就拦会把列表滚动彻底废掉
       if (event.cancelable) event.preventDefault();
     }
 
     scheduler.queue({
-      left: basePos.left + (event.clientX - dragFrom.x),
-      top: basePos.top + (event.clientY - dragFrom.y),
+      left: basePos.left + totalDx,
+      top: basePos.top + totalDy,
     });
   }
 
@@ -240,11 +286,13 @@ export function createDraggablePanel(options: DraggablePanelOptions): DraggableP
     options.onDragEnd?.(next);
   }
 
-  for (const handle of handles) {
-    handle.addEventListener('pointerdown', onPointerDown as EventListener);
-    handle.addEventListener('pointermove', onPointerMove as EventListener);
-    handle.addEventListener('pointerup', endDrag);
-    handle.addEventListener('pointercancel', endDrag);
+  for (const spec of specs) {
+    // 方向策略写在 data 属性上：监听器每个把手只挂一份，onPointerDown 里读当前把手
+    if (spec.axis) spec.element.dataset.dragAxis = spec.axis;
+    spec.element.addEventListener('pointerdown', onPointerDown as EventListener);
+    spec.element.addEventListener('pointermove', onPointerMove as EventListener);
+    spec.element.addEventListener('pointerup', endDrag);
+    spec.element.addEventListener('pointercancel', endDrag);
   }
 
   const onResize = (): void => {
@@ -266,11 +314,11 @@ export function createDraggablePanel(options: DraggablePanelOptions): DraggableP
     clampIntoView,
     openDirection: () => String(root.dataset.openDir || 'up-left'),
     dispose(): void {
-      for (const handle of handles) {
-        handle.removeEventListener('pointerdown', onPointerDown as EventListener);
-        handle.removeEventListener('pointermove', onPointerMove as EventListener);
-        handle.removeEventListener('pointerup', endDrag);
-        handle.removeEventListener('pointercancel', endDrag);
+      for (const spec of specs) {
+        spec.element.removeEventListener('pointerdown', onPointerDown as EventListener);
+        spec.element.removeEventListener('pointermove', onPointerMove as EventListener);
+        spec.element.removeEventListener('pointerup', endDrag);
+        spec.element.removeEventListener('pointercancel', endDrag);
       }
       window.removeEventListener('resize', onResize);
       window.removeEventListener('orientationchange', onResize);

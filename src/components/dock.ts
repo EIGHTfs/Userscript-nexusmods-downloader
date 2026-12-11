@@ -224,7 +224,11 @@ export class DockElement extends HTMLElement {
     // 球与面板空白区都能拖；面板内的按钮/列表/输入框由 noDragSelector 排除
     this.#dragger = createDraggablePanel({
       root: this,
-      handles: [this.#fab, this.#panel],
+      // 球任意方向都拖；面板里装着可滚动列表，只认水平手势，垂直手势留给列表滚动
+      handles: [
+        this.#fab ? { element: this.#fab, axis: 'free' as const } : null,
+        this.#panel ? { element: this.#panel, axis: 'horizontal' as const } : null,
+      ],
       sizeOf: (form) => this.#boxOf(form),
       form: () => (this.isOpen ? 'expanded' : 'collapsed'),
       readPosition: () => this.#currentPos,

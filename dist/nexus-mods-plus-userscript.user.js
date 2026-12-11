@@ -69,7 +69,7 @@
 	}
 	function createDraggablePanel(options) {
 		const { root } = options;
-		const handles = options.handles.filter((handle) => Boolean(handle));
+		const specs = options.handles.filter((item) => Boolean(item)).map((item) => "element" in item ? item : { element: item });
 		const noDragSelector = options.noDragSelector ?? DEFAULT_NO_DRAG;
 		let basePos = null;
 		let dragFrom = null;
@@ -125,31 +125,43 @@
 		}
 		function onPointerDown(event) {
 			if (event.pointerType === "mouse" && event.button !== 0) return;
+			const current = event.currentTarget;
 			const target = event.composedPath?.()[0] ?? event.target;
-			if (!(event.currentTarget?.dataset?.dragHandle === "self") && target?.closest?.(noDragSelector)) return;
+			if (!(current?.dataset?.dragHandle === "self") && target?.closest?.(noDragSelector)) return;
 			basePos = currentPos();
 			dragFrom = {
 				x: event.clientX,
 				y: event.clientY,
 				id: event.pointerId,
-				active: false
+				active: false,
+				axis: current?.dataset?.dragAxis === "horizontal" ? "horizontal" : "free",
+				abandoned: false
 			};
 			try {
-				event.currentTarget.setPointerCapture(event.pointerId);
+				current?.setPointerCapture(event.pointerId);
 			} catch {}
 		}
 		function onPointerMove(event) {
 			if (!dragFrom || event.pointerId !== dragFrom.id || !basePos) return;
+			if (dragFrom.abandoned) return;
+			const totalDx = event.clientX - dragFrom.x;
+			const totalDy = event.clientY - dragFrom.y;
 			if (!dragFrom.active) {
-				if (Math.abs(event.clientX - dragFrom.x) + Math.abs(event.clientY - dragFrom.y) <= DRAG_THRESHOLD) return;
+				const horizontal = Math.abs(totalDx);
+				const vertical = Math.abs(totalDy);
+				if (Math.max(horizontal, vertical) < DRAG_THRESHOLD) return;
+				if (dragFrom.axis === "horizontal" && horizontal <= vertical) {
+					dragFrom.abandoned = true;
+					return;
+				}
 				dragFrom.active = true;
 				dragging = true;
 				root.classList.add("is-dragging");
 				if (event.cancelable) event.preventDefault();
 			}
 			scheduler.queue({
-				left: basePos.left + (event.clientX - dragFrom.x),
-				top: basePos.top + (event.clientY - dragFrom.y)
+				left: basePos.left + totalDx,
+				top: basePos.top + totalDy
 			});
 		}
 		function endDrag() {
@@ -172,11 +184,12 @@
 			options.writePosition(next);
 			options.onDragEnd?.(next);
 		}
-		for (const handle of handles) {
-			handle.addEventListener("pointerdown", onPointerDown);
-			handle.addEventListener("pointermove", onPointerMove);
-			handle.addEventListener("pointerup", endDrag);
-			handle.addEventListener("pointercancel", endDrag);
+		for (const spec of specs) {
+			if (spec.axis) spec.element.dataset.dragAxis = spec.axis;
+			spec.element.addEventListener("pointerdown", onPointerDown);
+			spec.element.addEventListener("pointermove", onPointerMove);
+			spec.element.addEventListener("pointerup", endDrag);
+			spec.element.addEventListener("pointercancel", endDrag);
 		}
 		const onResize = () => {
 			if (root.hidden || dragFrom) return;
@@ -194,11 +207,11 @@
 			clampIntoView,
 			openDirection: () => String(root.dataset.openDir || "up-left"),
 			dispose() {
-				for (const handle of handles) {
-					handle.removeEventListener("pointerdown", onPointerDown);
-					handle.removeEventListener("pointermove", onPointerMove);
-					handle.removeEventListener("pointerup", endDrag);
-					handle.removeEventListener("pointercancel", endDrag);
+				for (const spec of specs) {
+					spec.element.removeEventListener("pointerdown", onPointerDown);
+					spec.element.removeEventListener("pointermove", onPointerMove);
+					spec.element.removeEventListener("pointerup", endDrag);
+					spec.element.removeEventListener("pointercancel", endDrag);
 				}
 				window.removeEventListener("resize", onResize);
 				window.removeEventListener("orientationchange", onResize);
@@ -231,8 +244,10 @@
 		"gap-sm": "6px",
 		"pad": "12px",
 		"panel-width": "440px",
-		"panel-max-height": "72vh",
+		"panel-max-height": "calc(100vh - 24px)",
 		"fab-size": "48px",
+		"row-height": `64px`,
+		"list-min-height": `128px`,
 		"shadow-panel": "0 18px 44px rgba(0, 0, 0, 0.58)",
 		"shadow-fab": "0 6px 18px rgba(0, 0, 0, 0.45)",
 		"shadow-fab-hover": "0 10px 26px rgba(0, 0, 0, 0.55)",
@@ -454,7 +469,13 @@
 			this.#fab?.addEventListener("click", this.#handleClick);
 			this.#dragger = createDraggablePanel({
 				root: this,
-				handles: [this.#fab, this.#panel],
+				handles: [this.#fab ? {
+					element: this.#fab,
+					axis: "free"
+				} : null, this.#panel ? {
+					element: this.#panel,
+					axis: "horizontal"
+				} : null],
 				sizeOf: (form) => this.#boxOf(form),
 				form: () => this.isOpen ? "expanded" : "collapsed",
 				readPosition: () => this.#currentPos,
@@ -1604,6 +1625,8 @@
       background: ${ref("accent")};
     }
     /* 版本与体积必须分开站：挤在一起会读成「v118.0MB」这种假版本号 */
+    /* 主体允许被压缩：否则名称的省略号永远不触发，按钮组会被挤出容器裁掉 */
+    .main { flex: 1; min-width: 0; }
     .meta {
       display: flex;
       gap: ${ref("gap")};
@@ -1636,7 +1659,7 @@
       font-variant-numeric: tabular-nums;
     }
 
-    .actions { display: flex; gap: ${ref("gap-sm")}; align-items: center; }
+    .actions { display: flex; flex: none; gap: ${ref("gap-sm")}; align-items: center; }
     button {
       display: inline-flex;
       align-items: center;
@@ -1675,7 +1698,7 @@
     }
     .download:hover:not(:disabled) { background: ${ref("accent")}; color: ${ref("on-accent")}; }
   </style>
-  <div part="main">
+  <div class="main" part="main">
     <div class="title"><span class="name"></span><span class="category" hidden></span><span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span></div>
     <div class="meta"><span class="version"></span><span class="size"></span></div>
   </div>
@@ -1821,23 +1844,8 @@
     .side { display: flex; flex-direction: column; }
     .main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
-    /* 横屏：左侧固定宽度的信息栏 + 右侧文件列表。
-       只切结构，不复制一份模板——所以不会出现两套 DOM 同步问题 */
-    :host([layout="landscape"]) .layout {
-      display: grid;
-      grid-template-columns: 232px 1fr;
-      align-items: stretch;
-    }
-    :host([layout="landscape"]) .side {
-      border-right: 1px solid ${ref("border")};
-      overflow: auto;
-      min-width: 0;
-    }
-    :host([layout="landscape"]) .side::-webkit-scrollbar { width: 6px; }
-    :host([layout="landscape"]) .side::-webkit-scrollbar-thumb {
-      background: ${ref("border-strong")};
-      border-radius: 999px;
-    }
+    /* 布局属性只作为入口保留：横竖屏不改结构，只影响可用高度（高度由视口与列表保底行数决定）。
+       将来若要「横屏更密」这类差异化，在这里加选择器即可，不用动 JS。 */
 
     .head {
       display: flex;
@@ -1926,11 +1934,6 @@
       min-width: 0;
     }
     .auth[data-ok="yes"] { color: ${ref("success")}; }
-    :host([layout="landscape"]) .auth {
-      margin-left: 0;
-      width: 100%;
-      padding-bottom: 6px;
-    }
 
     .status {
       padding: 4px ${ref("pad")};
@@ -1985,7 +1988,9 @@
 
     .list {
       flex: 1;
-      min-height: 0;
+      /* 保底能完整看到 N 行：横屏竖向空间再紧也不压没，超出的靠滚动 */
+      min-height: ${ref("list-min-height")};
+      min-width: 0;
       overflow: auto;
       overscroll-behavior: contain;
     }

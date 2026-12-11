@@ -73,6 +73,8 @@ ROW_TEMPLATE.innerHTML = `
       background: ${ref('accent')};
     }
     /* 版本与体积必须分开站：挤在一起会读成「v118.0MB」这种假版本号 */
+    /* 主体允许被压缩：否则名称的省略号永远不触发，按钮组会被挤出容器裁掉 */
+    .main { flex: 1; min-width: 0; }
     .meta {
       display: flex;
       gap: ${ref('gap')};
@@ -105,7 +107,7 @@ ROW_TEMPLATE.innerHTML = `
       font-variant-numeric: tabular-nums;
     }
 
-    .actions { display: flex; gap: ${ref('gap-sm')}; align-items: center; }
+    .actions { display: flex; flex: none; gap: ${ref('gap-sm')}; align-items: center; }
     button {
       display: inline-flex;
       align-items: center;
@@ -144,7 +146,7 @@ ROW_TEMPLATE.innerHTML = `
     }
     .download:hover:not(:disabled) { background: ${ref('accent')}; color: ${ref('on-accent')}; }
   </style>
-  <div part="main">
+  <div class="main" part="main">
     <div class="title"><span class="name"></span><span class="category" hidden></span><span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span></div>
     <div class="meta"><span class="version"></span><span class="size"></span></div>
   </div>
