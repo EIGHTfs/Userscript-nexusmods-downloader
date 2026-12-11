@@ -3,62 +3,68 @@ import { progressGradient } from '../core/format';
 import { ref } from '../ui/tokens';
 
 /**
- * 单个文件一行：标题、版本/体积、两个下载按钮、行内进度、已下载徽章
- * （自定义元素，标签名由 tag() 生成，注释里不写死具体名字）。
+ * 单个文件行。
  *
- * 为什么不干脆在面板里拼字符串：进度是每秒都在变的东西，
- * 拼字符串就得整表重渲（还会丢焦点）；做成组件后只动自己这一行的一份 DOM。
- *
- * 组件仍是**纯消费者**：点按钮只派发事件，不自己发请求、不自己写存储，
- * 通道选择与状态机都在外层，便于单独测试与替换。
+ * 四段结构，从上到下：徽章 / 标题 / 进度条 / 操作。
+ * 这样每段各占一行，长标题不会把按钮挤出去，进度条也不会挤在文字中间。
+ * 行高固定（见 ROW_HEIGHT_PX），列表才能算出「保底两行」的高度。
  */
 
-/** 行状态：面板只用这几种，避免各处自己发明字符串 */
-export type FileRowState = 'idle' | 'queued' | 'downloading' | 'done' | 'error';
+/** aria2 按钮的三种状态：不显示 / 连不上（置灰）/ 可用 */
+export type Aria2State = 'hidden' | 'offline' | 'ready';
+
+/** 下载状态：决定按钮文案、徽章与进度条是否可见 */
+export type RowState = 'idle' | 'downloading' | 'done' | 'error';
+
+export interface FileRowInfo {
+  name: string;
+  version?: string;
+  sizeLabel?: string;
+  downloaded?: boolean;
+  aria2State?: Aria2State;
+  /** 站点给的文件分类：MAIN / OPTIONAL / ARCHIVED 等，空则不显示 */
+  category?: string;
+}
 
 const ROW_TEMPLATE = document.createElement('template');
 ROW_TEMPLATE.innerHTML = `
   <style>
     :host {
-      display: grid;
-      grid-template-columns: 1fr auto;
-      gap: ${ref('gap-sm')} ${ref('pad')};
-      padding: 10px ${ref('pad')};
-      border-bottom: 1px solid ${ref('border')};
+      display: block;
       font: ${ref('font-body')};
       color: ${ref('text')};
-      transition: background 0.14s ease;
+      border-bottom: 1px solid ${ref('border')};
     }
     :host([hidden]) { display: none; }
-    /* 组件里只要给元素设了 display（badge 是 inline-flex、progress 是 grid），
-       [hidden] 就不再隐藏它 —— 统一补一条兜底，以后新增元素也不用逐个记得 */
     [hidden] { display: none !important; }
-    :host(:hover) { background: ${ref('bg-row')}; }
-    /* 已下载的整行压暗，扫一眼就知道不用再下 */
-    :host([state="done"]) > div { opacity: 0.6; }
-    :host([state="done"]:hover) { background: transparent; }
+    :host(:last-child) { border-bottom: none; }
 
-    .title { display: flex; align-items: center; gap: ${ref('gap-sm')}; min-width: 0; }
-    .name {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-weight: 500;
+    /* 四段各占一行：徽章 / 标题 / 进度条 / 操作 */
+    .row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px ${ref('pad')};
     }
-    /* 分类标签（MAIN / OPTIONAL / ARCHIVED）：方角小标签，弱化存在感，
-       只用来快速区分「主文件/可选/归档」 */
+
+    /* 徽章行：没有徽章时也保留高度，避免有无徽章的行高低不一 */
+    .badges {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      min-height: 15px;
+    }
     .category {
       flex: none;
       padding: 0 5px;
       border-radius: 3px;
       border: 1px solid ${ref('border-strong')};
       font-size: 10px;
-      line-height: 15px;
+      line-height: 14px;
       letter-spacing: 0.04em;
       color: ${ref('text-dim')};
       text-transform: uppercase;
     }
-    /* 已下载：圆角矩形（不是全圆胶囊），与分类标签同一视觉体系 */
     .badge {
       flex: none;
       display: inline-flex;
@@ -67,25 +73,32 @@ ROW_TEMPLATE.innerHTML = `
       padding: 0 6px;
       border-radius: 4px;
       font-size: ${ref('font-size-xs')};
-      line-height: 17px;
-      letter-spacing: 0.02em;
+      line-height: 15px;
       color: ${ref('on-accent')};
       background: ${ref('accent')};
     }
-    /* 版本与体积必须分开站：挤在一起会读成「v118.0MB」这种假版本号 */
-    /* 主体允许被压缩：否则名称的省略号永远不触发，按钮组会被挤出容器裁掉 */
-    .main { flex: 1; min-width: 0; }
-    .meta {
-      display: flex;
-      gap: ${ref('gap')};
-      color: ${ref('text-muted')};
-      font-size: ${ref('font-size-sm')};
-    }
-    .meta .version { color: ${ref('text-dim')}; }
+    .badge svg { width: 10px; height: 10px; }
 
-    .progress { grid-column: 1 / -1; display: grid; grid-template-columns: 1fr auto; gap: ${ref('gap')}; align-items: center; }
+    /* 标题行：独占一行，长了就省略，不挤压其它段 */
+    .name {
+      font-weight: 500;
+      line-height: 1.35;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* 进度条行：没有进度时整行隐藏（用 hidden，不占位） */
+    .progress {
+      display: flex;
+      align-items: center;
+      gap: ${ref('gap-sm')};
+    }
+    .progress[hidden] { display: none; }
     .bar {
+      flex: 1;
       height: 5px;
+      min-width: 0;
       border-radius: 999px;
       background: ${ref('bg-raised')};
       overflow: hidden;
@@ -95,101 +108,94 @@ ROW_TEMPLATE.innerHTML = `
       height: 100%;
       width: 0%;
       border-radius: 999px;
-      background: linear-gradient(90deg, ${ref('accent')}, ${ref('accent-hover')});
-      transition: width 0.3s ease;
+      transition: width 0.25s ease;
     }
-    :host([state="error"]) .bar > i { background: ${ref('danger')}; }
-    :host([state="done"]) .bar > i { background: ${ref('success')}; }
     .pct {
+      flex: none;
       font-size: ${ref('font-size-xs')};
       color: ${ref('text-muted')};
-      white-space: nowrap;
       font-variant-numeric: tabular-nums;
     }
 
-    .actions { display: flex; flex: none; gap: ${ref('gap-sm')}; align-items: center; }
+    /* 操作行：按钮靠右，宽度不参与压缩 */
+    .actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: ${ref('gap-sm')};
+      min-height: 26px;
+    }
+    .meta {
+      margin-right: auto;
+      font-size: ${ref('font-size-xs')};
+      color: ${ref('text-dim')};
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    /* 版本与体积之间的分隔点，避免写进文本节点 */
+    .size:not(:empty)::before { content: ' · '; }
     button {
       display: inline-flex;
       align-items: center;
-      gap: 5px;
-      padding: 5px 11px;
+      gap: 4px;
+      flex: none;
+      padding: 3px 10px;
       border-radius: ${ref('radius-sm')};
       border: 1px solid ${ref('border-strong')};
       background: ${ref('bg-raised')};
       color: ${ref('text')};
       font: inherit;
-      font-size: ${ref('font-size-sm')};
-      /* 面板一变窄按钮就会折成两行，按钮文案不该换行 */
+      font-size: ${ref('font-size-xs')};
       white-space: nowrap;
       cursor: pointer;
-      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
     }
-    /* 图标跟着按钮文字色走：主按钮 hover 变深底时图标自动转成对比色 */
-    button svg {
-      flex: none;
-      width: 14px;
-      height: 14px;
-    }
-    .badge svg {
-      width: 11px;
-      height: 11px;
-    }
-    button:hover:not(:disabled) { background: ${ref('bg-hover')}; border-color: ${ref('accent')}; }
+    button:hover:not(:disabled) { border-color: ${ref('accent')}; }
     button:focus-visible { outline: 2px solid ${ref('accent')}; outline-offset: 1px; }
-    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button svg { width: 13px; height: 13px; flex: none; }
 
-    /* 主按钮：橙色描边 + 淡橙底，和次要按钮拉开层级 */
-    .download:not(:disabled) {
-      color: ${ref('accent-hover')};
-      background: ${ref('accent-soft')};
+    /* 一键下载：主操作，用强调色 */
+    .download {
       border-color: ${ref('accent')};
+      color: ${ref('accent-hover')};
     }
-    .download:hover:not(:disabled) { background: ${ref('accent')}; color: ${ref('on-accent')}; }
+    :host([state="downloading"]) .download { opacity: 0.5; cursor: progress; }
+    :host([state="done"]) .download { border-color: ${ref('border-strong')}; color: ${ref('text-muted')}; }
+    :host([state="error"]) .download { border-color: ${ref('danger')}; color: ${ref('danger')}; }
   </style>
-  <div class="main" part="main">
-    <div class="title"><span class="name"></span><span class="category" hidden></span><span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span></div>
-    <div class="meta"><span class="version"></span><span class="size"></span></div>
-  </div>
-  <div class="actions" part="actions">
-    <button class="download" type="button">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-        <polyline points="7 10 12 15 17 10" />
-        <line x1="12" y1="15" x2="12" y2="3" />
-      </svg>
-      <span>一键下载</span>
-    </button>
-    <button class="aria2" type="button">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <line x1="22" y1="2" x2="11" y2="13" />
-        <polygon points="22 2 15 22 11 13 2 9 22 2" />
-      </svg>
-      <span>aria2</span>
-    </button>
-  </div>
-  <div class="progress" part="progress" hidden>
-    <div class="bar"><i></i></div>
-    <span class="pct"></span>
+
+  <div class="row">
+    <div class="badges">
+      <span class="category" hidden></span>
+      <span class="badge" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>已下载</span>
+    </div>
+
+    <div class="name"></div>
+
+    <div class="progress" hidden>
+      <div class="bar"><i></i></div>
+      <span class="pct"></span>
+    </div>
+
+    <div class="actions">
+      <span class="meta"><span class="version"></span><span class="size"></span></span>
+      <button class="download" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
+        </svg>
+        <span class="download-label">一键下载</span>
+      </button>
+      <button class="aria2" type="button" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="22" y1="2" x2="11" y2="13" /><polygon points="22 2 15 22 11 13 2 9 22 2" />
+        </svg>
+        <span>aria2</span>
+      </button>
+    </div>
   </div>
 `;
-
-/**
- * aria2 按钮的三种状态：
- *   hidden  —— 根本没配 aria2，不显示按钮（不让用户点了才知道）
- *   offline —— 配了但连不上：按钮留着但置灰，鼠标停留能看到原因
- *   ready   —— 可用
- */
-export type Aria2State = 'hidden' | 'offline' | 'ready';
-
-export interface FileRowInfo {
-  name: string;
-  version?: string;
-  sizeLabel?: string;
-  downloaded?: boolean;
-  aria2State?: Aria2State;
-  /** 站点给的文件分类：MAIN / OPTIONAL / ARCHIVED / OLD_VERSION 等，空则不显示 */
-  category?: string;
-}
 
 export class FileRowElement extends HTMLElement {
   static readonly observedAttributes = ['state', 'name', 'version', 'size', 'aria2-state', 'category'];
@@ -197,60 +203,79 @@ export class FileRowElement extends HTMLElement {
   #name: HTMLElement | null = null;
   #version: HTMLElement | null = null;
   #size: HTMLElement | null = null;
+  #category: HTMLElement | null = null;
   #badge: HTMLElement | null = null;
-  #progressBox: HTMLElement | null = null;
+  #progress: HTMLElement | null = null;
   #bar: HTMLElement | null = null;
   #percent: HTMLElement | null = null;
-  #downloadButton: HTMLButtonElement | null = null;
-  #aria2Button: HTMLButtonElement | null = null;
-
-  #handleDownload = (): void => {
-    this.#emit('browser');
-  };
-  #handleAria2 = (): void => {
-    this.#emit('aria2');
-  };
+  #download: HTMLButtonElement | null = null;
+  #downloadLabel: HTMLElement | null = null;
+  #aria2: HTMLButtonElement | null = null;
 
   constructor() {
     super();
     const root = this.attachShadow({ mode: 'open' });
     root.append(ROW_TEMPLATE.content.cloneNode(true));
-    this.#name = root.querySelector('.name');
-    this.#version = root.querySelector('.version');
-    this.#size = root.querySelector('.size');
-    this.#badge = root.querySelector('.badge');
-    this.#progressBox = root.querySelector('.progress');
-    this.#bar = root.querySelector('.bar > i');
-    this.#percent = root.querySelector('.pct');
-    this.#downloadButton = root.querySelector('button.download');
-    this.#aria2Button = root.querySelector('button.aria2');
+    this.#name = root.querySelector('.name') as HTMLElement | null;
+    this.#version = root.querySelector('.version') as HTMLElement | null;
+    this.#size = root.querySelector('.size') as HTMLElement | null;
+    this.#category = root.querySelector('.category') as HTMLElement | null;
+    this.#badge = root.querySelector('.badge') as HTMLElement | null;
+    this.#progress = root.querySelector('.progress') as HTMLElement | null;
+    this.#bar = root.querySelector('.bar > i') as HTMLElement | null;
+    this.#percent = root.querySelector('.pct') as HTMLElement | null;
+    this.#download = root.querySelector('button.download') as HTMLButtonElement | null;
+    this.#downloadLabel = root.querySelector('.download-label') as HTMLElement | null;
+    this.#aria2 = root.querySelector('button.aria2') as HTMLButtonElement | null;
   }
 
+  #handleDownload = (): void => {
+    this.dispatchEvent(
+      new CustomEvent(eventName('file-download'), {
+        bubbles: true,
+        composed: true,
+        detail: { channel: 'browser', row: this },
+      }),
+    );
+  };
+
+  #handleAria2 = (): void => {
+    this.dispatchEvent(
+      new CustomEvent(eventName('file-download'), {
+        bubbles: true,
+        composed: true,
+        detail: { channel: 'aria2', row: this },
+      }),
+    );
+  };
+
   connectedCallback(): void {
-    this.#downloadButton?.addEventListener('click', this.#handleDownload);
-    this.#aria2Button?.addEventListener('click', this.#handleAria2);
+    this.#download?.addEventListener('click', this.#handleDownload);
+    this.#aria2?.addEventListener('click', this.#handleAria2);
     this.#render();
   }
 
   disconnectedCallback(): void {
-    this.#downloadButton?.removeEventListener('click', this.#handleDownload);
-    this.#aria2Button?.removeEventListener('click', this.#handleAria2);
+    this.#download?.removeEventListener('click', this.#handleDownload);
+    this.#aria2?.removeEventListener('click', this.#handleAria2);
   }
 
   attributeChangedCallback(): void {
     this.#render();
   }
 
-  /** 一次填完基础信息；属性用来做初始渲染，进度这类高频变化走方法，避免每秒写一轮属性 */
+  /** 一次填完基础信息；进度这类高频变化走方法，避免每帧写一轮属性 */
   setInfo(info: FileRowInfo): void {
     this.setAttribute('name', info.name);
     this.setAttribute('version', info.version ?? '');
     this.setAttribute('size', info.sizeLabel ?? '');
     this.setAttribute('aria2-state', info.aria2State ?? 'hidden');
+    if (info.category) this.setAttribute('category', info.category);
+    else this.removeAttribute('category');
 
     // 正在下载的行不许被重渲染打回 idle：
     // 面板会因为「刷新列表」「探测结果回来」「窗口尺寸变化后重排」等原因重新渲染，
-    // 一旦把状态覆盖掉，行内进度条会当场消失（用户看到的正是这个现象）。
+    // 一旦把状态覆盖掉，行内进度条会当场消失。
     // 但如果这次明确说「已下载」，那就是真的下完了，允许切到 done。
     if (this.getAttribute('state') !== 'downloading' || info.downloaded) {
       this.setAttribute('state', info.downloaded ? 'done' : 'idle');
@@ -259,10 +284,10 @@ export class FileRowElement extends HTMLElement {
 
   /** 进度：percent 为 null 表示总大小还没探到，只显示文案不显示比例 */
   setProgress(percent: number | null, label: string): void {
-    if (!this.#progressBox) return;
+    if (!this.#progress) return;
     // 主动显示而不是「看状态决定」：状态可能被重渲染改掉，
     // 而进度是这一行正在发生的事实，不该被别处的刷新顺手抹掉
-    this.#progressBox.hidden = false;
+    this.#progress.hidden = false;
     if (this.#bar) {
       const clamped = percent === null ? 100 : Math.max(0, Math.min(100, percent));
       this.#bar.style.width = `${clamped}%`;
@@ -272,36 +297,48 @@ export class FileRowElement extends HTMLElement {
     if (this.#percent) this.#percent.textContent = label;
   }
 
-  #emit(channel: 'browser' | 'aria2'): void {
-    this.dispatchEvent(
-      new CustomEvent(eventName('file-download'), {
-        bubbles: true,
-        composed: true,
-        detail: { channel, row: this },
-      }),
-    );
+  /** 下载完成后收起进度条（保留徽章与按钮） */
+  #hideProgress(): void {
+    if (this.#progress) this.#progress.hidden = true;
   }
 
   #render(): void {
-    const state = (this.getAttribute('state') as FileRowState | null) ?? 'idle';
-    if (this.#name) this.#name.textContent = this.getAttribute('name') ?? '';
-    if (this.#version) {
-      const version = this.getAttribute('version') ?? '';
-      this.#version.textContent = version ? `v${version}` : '';
+    const state = (this.getAttribute('state') ?? 'idle') as RowState;
+    const name = this.getAttribute('name') ?? '';
+    const version = this.getAttribute('version') ?? '';
+    const size = this.getAttribute('size') ?? '';
+    const category = this.getAttribute('category') ?? '';
+    const aria2State = (this.getAttribute('aria2-state') ?? 'hidden') as Aria2State;
+
+    if (this.#name) this.#name.textContent = name;
+    if (this.#version) this.#version.textContent = version ? `v${version}` : '';
+    // 体积只放数值，前面的分隔点交给 CSS，避免文本节点里混进空格
+    if (this.#size) this.#size.textContent = size;
+
+    if (this.#category) {
+      this.#category.hidden = !category;
+      this.#category.textContent = category;
     }
-    if (this.#size) this.#size.textContent = this.getAttribute('size') ?? '';
     if (this.#badge) this.#badge.hidden = state !== 'done';
-    if (this.#progressBox) this.#progressBox.hidden = state !== 'downloading';
 
-    const busy = state === 'downloading' || state === 'queued';
-    if (this.#downloadButton) this.#downloadButton.disabled = busy || state === 'done';
+    // 下载中显式显示进度条；其余状态收起（进度条只表达「正在下」）
+    if (state === 'downloading') {
+      if (this.#progress) this.#progress.hidden = false;
+    } else {
+      this.#hideProgress();
+    }
 
-    // aria2 三态：没配就藏起来；配了连不上就置灰并说明原因，而不是让人点了才报错
-    const aria2State = (this.getAttribute('aria2-state') as Aria2State | null) ?? 'hidden';
-    if (this.#aria2Button) {
-      this.#aria2Button.hidden = aria2State === 'hidden';
-      this.#aria2Button.disabled = busy || aria2State === 'offline';
-      this.#aria2Button.title = aria2State === 'offline' ? 'aria2 连不上：检查设置里的地址与 token' : '';
+    if (this.#downloadLabel) {
+      this.#downloadLabel.textContent = state === 'downloading' ? '下载中…' : state === 'error' ? '重试' : '一键下载';
+    }
+    // 下完就禁用：避免重复点触发第二次请求（要重下需先清掉已下载记录）
+    if (this.#download) this.#download.disabled = state === 'downloading' || state === 'done';
+
+    if (this.#aria2) {
+      this.#aria2.hidden = aria2State === 'hidden';
+      // 连不上时置灰并说明原因：让用户一眼看出是配置问题，而不是点了才报错
+      this.#aria2.disabled = aria2State !== 'ready' || state === 'downloading';
+      this.#aria2.title = aria2State === 'offline' ? 'aria2 连不上：请检查设置里的地址与 token' : '';
     }
   }
 }

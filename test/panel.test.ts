@@ -63,7 +63,8 @@ describe('file-row 组件', () => {
   });
 
   it('点「→ aria2」派发 aria2 通道事件', () => {
-    const row = createRow(SAMPLE[0]);
+    // aria2 连得上时按钮才可点：连不上是置灰的（置灰的按钮点不出事件，这正是期望行为）
+    const row = createRow({ ...SAMPLE[0], aria2State: 'ready' });
     const listener = vi.fn();
     document.addEventListener(eventName('file-download'), listener);
 
@@ -196,7 +197,7 @@ describe('panel 组件', () => {
   });
 
   it('把行事件转发成带 fileId 的面板事件', () => {
-    const panel = createPanel(SAMPLE);
+    const panel = createPanel(SAMPLE.map((file) => ({ ...file, aria2State: 'ready' as const })));
     const listener = vi.fn();
     document.addEventListener(eventName('download'), listener);
 

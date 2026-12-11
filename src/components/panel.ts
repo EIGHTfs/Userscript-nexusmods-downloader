@@ -72,7 +72,10 @@ PANEL_TEMPLATE.innerHTML = `
          列表本身永远不会滚动 —— 文件一多面板就直接超出屏幕。 */
       display: flex;
       flex-direction: column;
+      /* 作为面板容器的子项：允许被压缩，且压缩后自己裁掉溢出 */
+      flex: 1 1 auto;
       min-height: 0;
+      overflow: hidden;
       font: ${ref('font-body')};
       color: ${ref('text')};
     }
@@ -83,10 +86,12 @@ PANEL_TEMPLATE.innerHTML = `
     .layout {
       display: flex;
       flex-direction: column;
-      height: 100%;
+      /* 用 flex 而不是 height:100%：父级高度由 max-height 决定时百分比高度算不出来 */
+      flex: 1;
       min-height: 0;
     }
-    .side { display: flex; flex-direction: column; }
+    /* 信息区高度固定：收缩全部由列表承担，否则头部/工具条会被压扁 */
+    .side { display: flex; flex-direction: column; flex: none; }
     .main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 
     /* 布局属性只作为入口保留：横竖屏不改结构，只影响可用高度（高度由视口与列表保底行数决定）。

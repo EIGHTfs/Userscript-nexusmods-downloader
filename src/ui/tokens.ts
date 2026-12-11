@@ -13,8 +13,8 @@
  */
 import { PREFIX } from '../core/brand';
 
-/** 单个文件行的最小高度：名称一行 + 版本/体积一行，再加内边距 */
-export const ROW_HEIGHT_PX = 64;
+/** 单个文件行的最小高度：徽章行 + 标题行 + 进度条行 + 操作行，再加内边距与间距 */
+export const ROW_HEIGHT_PX = 96;
 
 /**
  * 文件列表至少完整显示这么多行。

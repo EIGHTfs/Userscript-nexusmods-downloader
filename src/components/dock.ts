@@ -112,7 +112,13 @@ DOCK_TEMPLATE.innerHTML = `
     #panel {
       position: absolute;
       width: ${ref('panel-width')};
-      max-height: ${ref('panel-max-height')};
+      /* 让 max-height 把边框算进去，否则实际高度会比上限多出 2px 顶出屏幕 */
+      box-sizing: border-box;
+      /* 上限 = 可见高度 −（球高 + 球与面板间距 + 底部边距）。
+         面板贴着球向上长，这三段都要扣掉，否则顶部会顶出屏幕；
+         同时这个上限要大于「固定区 + 保底两行」，列表才不会被压没。 */
+      max-height: calc(100vh - ${ref('fab-size')} - 36px);
+      max-height: calc(100dvh - ${ref('fab-size')} - 36px);
       display: flex;
       flex-direction: column;
       overflow: hidden;
