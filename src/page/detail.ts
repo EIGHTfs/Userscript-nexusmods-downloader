@@ -10,7 +10,7 @@ import { imageBatchLimit, aria2Connections, loadSettings, type Settings } from '
 import { createGmPost } from '../channel/aria2-rpc';
 import { createSender, type Aria2SenderLike } from '../channel/aria2-send';
 import { type Aria2Task, ping } from '../channel/aria2-tasks';
-import { type DownloadPlan, type DownloadResult, downloadToFolder } from '../channel/browser';
+import { type DownloadPlan, type DownloadResult, downloadWithRetry } from '../channel/browser';
 import { downloadWithoutArchive } from '../channel/fallback';
 import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
 import { clearRootHandle, hasRootPermission, loadRootHandle, requestRootPermission, saveRootHandle } from '../channel/handle-store';
@@ -117,7 +117,8 @@ export async function mountDetailPanel(
   const context: PageContext = parsed;
 
   const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
-  const downloadFile = deps.downloadFile ?? downloadToFolder;
+  // 默认带退避重试：卡死与断流靠磁盘断点续，不会把已下好的部分丢掉
+  const downloadFile = deps.downloadFile ?? downloadWithRetry;
   const pickDirectory =
     deps.pickDirectory ??
     // 必须用绑定过真实 window 的选择器：直接调会抛 Illegal invocation
@@ -416,7 +417,22 @@ export async function mountDetailPanel(
     return { channel: 'none', directory: null };
   }
 
+  /** 同文件连点保护：重复触发会反复要直链，白耗站点配额并可能触发限流 */
+  const REPEAT_GUARD_MS = 30_000;
+  const recentDownloads = new Map<string, number>();
+
+  function isTooSoon(fileId: string): boolean {
+    const last = recentDownloads.get(fileId);
+    return last !== undefined && Date.now() - last < REPEAT_GUARD_MS;
+  }
+
   async function startDownload(file: ModFileEntry, row: FileRowElement | undefined): Promise<void> {
+    if (isTooSoon(file.fileId)) {
+      panel.setStatus('刚刚已发起过同一个文件，请稍候再试', 'info');
+      return;
+    }
+    recentDownloads.set(file.fileId, Date.now());
+
     row?.setAttribute('state', 'downloading');
     row?.setProgress(0, '准备中…');
     panel.setStatus('正在获取下载地址…');
@@ -447,6 +463,10 @@ export async function mountDetailPanel(
               const percent = percentOf(done, total);
               row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
               trackTask(file.fileId, done, total, 'browser');
+            },
+            onRetry: (attempt, maxAttempts, reason) => {
+              // 明确告诉用户是在重试而不是卡死：重试会从已落盘的位置继续
+              panel.setStatus(`第 ${attempt}/${maxAttempts} 次重试（${reason}）`, 'info');
             },
           },
         );
@@ -480,6 +500,8 @@ export async function mountDetailPanel(
       renderRows(currentFiles);
       panel.setStatus(fallbackResult.message, 'ok');
     } catch (error) {
+      // 失败后解除连点保护：用户想立刻重试不该被 30 秒挡在外面（断点还在）
+      recentDownloads.delete(file.fileId);
       untrackTask(file.fileId);
       row?.setAttribute('state', 'error');
       panel.setStatus(describeError(error), 'error');

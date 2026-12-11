@@ -1512,6 +1512,37 @@
 		}
 		return finalize(written, totalBytes, segments);
 	}
+	function isRetryableDownloadError(error) {
+		if ((error?.name ?? "") === "AbortError") return false;
+		const message = String(error?.message ?? error ?? "");
+		if (!message) return true;
+		if (/HTTP (400|401|403|404|410|416)/.test(message)) return false;
+		if (/已取消|取消授权|用户取消/.test(message)) return false;
+		if (/ETag 变化/.test(message)) return false;
+		if (/起点/.test(message)) return true;
+		return true;
+	}
+	async function downloadWithRetry(root, plan, hooks = {}, options = {}) {
+		const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
+		const backoffMs = Math.max(0, options.backoffMs ?? 1e3);
+		let attempt = 0;
+		for (;;) {
+			attempt += 1;
+			try {
+				return await downloadToFolder(root, plan, hooks);
+			} catch (error) {
+				if (!isRetryableDownloadError(error) || attempt >= maxAttempts) throw error;
+				hooks.onRetry?.(attempt, maxAttempts, String(error?.message ?? error));
+				if (backoffMs > 0) await new Promise((resolve, reject) => {
+					const timer = setTimeout(resolve, backoffMs * attempt);
+					hooks.signal?.addEventListener("abort", () => {
+						clearTimeout(timer);
+						reject(new DOMException("已取消", "AbortError"));
+					}, { once: true });
+				});
+			}
+		}
+	}
 	async function downloadWithoutArchive(url, fileName) {
 		if (!url) return {
 			ok: false,
@@ -2698,7 +2729,7 @@
 		if (!isModDetailPage(parsed)) return null;
 		const context = parsed;
 		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
-		const downloadFile = deps.downloadFile ?? downloadToFolder;
+		const downloadFile = deps.downloadFile ?? downloadWithRetry;
 		const pickDirectory = deps.pickDirectory ?? (() => {
 			const picker = pickerApi();
 			if (!picker) throw new Error("当前环境不提供目录选择器");
@@ -2918,7 +2949,18 @@
 				directory: null
 			};
 		}
+		const REPEAT_GUARD_MS = 3e4;
+		const recentDownloads = new Map();
+		function isTooSoon(fileId) {
+			const last = recentDownloads.get(fileId);
+			return last !== void 0 && Date.now() - last < REPEAT_GUARD_MS;
+		}
 		async function startDownload(file, row) {
+			if (isTooSoon(file.fileId)) {
+				panel.setStatus("刚刚已发起过同一个文件，请稍候再试", "info");
+				return;
+			}
+			recentDownloads.set(file.fileId, Date.now());
 			row?.setAttribute("state", "downloading");
 			row?.setProgress(0, "准备中…");
 			panel.setStatus("正在获取下载地址…");
@@ -2939,11 +2981,16 @@
 						directoryPath: folderPrefix,
 						fileName,
 						totalBytes: file.sizeInBytes || void 0
-					}, { onProgress: (done, total) => {
-						const percent = percentOf(done, total);
-						row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
-						trackTask(file.fileId, done, total, "browser");
-					} });
+					}, {
+						onProgress: (done, total) => {
+							const percent = percentOf(done, total);
+							row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
+							trackTask(file.fileId, done, total, "browser");
+						},
+						onRetry: (attempt, maxAttempts, reason) => {
+							panel.setStatus(`第 ${attempt}/${maxAttempts} 次重试（${reason}）`, "info");
+						}
+					});
 					markDownloaded(file.fileId);
 					row?.setAttribute("state", "done");
 					untrackTask(file.fileId);
@@ -2969,6 +3016,7 @@
 				renderRows(currentFiles);
 				panel.setStatus(fallbackResult.message, "ok");
 			} catch (error) {
+				recentDownloads.delete(file.fileId);
 				untrackTask(file.fileId);
 				row?.setAttribute("state", "error");
 				panel.setStatus(describeError(error), "error");

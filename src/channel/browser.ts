@@ -27,6 +27,8 @@ export interface DownloadHooks {
   onProgress?: (done: number, total: number) => void;
   /** 每次落盘后回调累计已写字节数：外层据此更新断点，不必自己推算 */
   onSegmentDone?: (writtenBytes: number) => void;
+  /** 一次尝试失败、准备重试前回调；用于把「正在重试」写到界面上 */
+  onRetry?: (attempt: number, maxAttempts: number, reason: string) => void;
   signal?: AbortSignal;
   /** 判定卡死的静默时长，测试里可以缩短 */
   stallMs?: number;
@@ -315,4 +317,73 @@ export async function downloadToFolder(
   }
 
   return finalize(written, totalBytes, segments);
+}
+
+/** 重试上限：超过就交给用户决定（断点仍在，重试会接着下） */
+export const DOWNLOAD_MAX_ATTEMPTS = 3;
+
+/**
+ * 这次失败值不值得重试。
+ *
+ * 只有「换个时机可能成功」的才重试：网络抖动、服务器临时错误、长时间没数据。
+ * 鉴权失败、文件不存在、用户主动取消，重试只会浪费时间并掩盖真实原因。
+ */
+export function isRetryableDownloadError(error: unknown): boolean {
+  const name = (error as Error | null)?.name ?? '';
+  if (name === 'AbortError') return false;
+
+  const message = String((error as Error | null)?.message ?? error ?? '');
+  if (!message) return true;
+
+  // 明确的终止性错误：重试没有意义
+  if (/HTTP (400|401|403|404|410|416)/.test(message)) return false;
+  if (/已取消|取消授权|用户取消/.test(message)) return false;
+  if (/ETag 变化/.test(message)) return false;
+  // 起点不一致属于协议层异常，重试通常能拿到正确起点
+  if (/起点/.test(message)) return true;
+
+  // 其余（停滞、断流、5xx、网络错误）都当作可重试
+  return true;
+}
+
+/**
+ * 带退避重试的下载。
+ *
+ * 重试靠的是磁盘断点：`downloadToFolder` 每次都从文件实际大小继续，
+ * 所以第二次尝试不会把已经下好的部分丢掉。
+ * 退避间隔按尝试次数线性增长（1s、2s…），避免网络刚恢复就被下一次尝试打回去。
+ */
+export async function downloadWithRetry(
+  root: FileSystemDirectoryHandle,
+  plan: DownloadPlan,
+  hooks: DownloadHooks = {},
+  options: { maxAttempts?: number; backoffMs?: number } = {},
+): Promise<DownloadResult> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? DOWNLOAD_MAX_ATTEMPTS);
+  const backoffMs = Math.max(0, options.backoffMs ?? 1000);
+
+  let attempt = 0;
+  for (;;) {
+    attempt += 1;
+    try {
+      return await downloadToFolder(root, plan, hooks);
+    } catch (error) {
+      if (!isRetryableDownloadError(error) || attempt >= maxAttempts) throw error;
+      // 交给界面提示「正在重试」，用户不会以为卡死了
+      hooks.onRetry?.(attempt, maxAttempts, String((error as Error | null)?.message ?? error));
+      if (backoffMs > 0) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, backoffMs * attempt);
+          hooks.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(new DOMException('已取消', 'AbortError'));
+            },
+            { once: true },
+          );
+        });
+      }
+    }
+  }
 }
