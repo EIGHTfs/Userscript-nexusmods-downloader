@@ -106,8 +106,14 @@ DOCK_TEMPLATE.innerHTML = `
 
     /* —— 面板 —— */
     #panel {
-      /* 固定定位、位置由 #placePanel 计算：相对球定位在窄屏上必然溢出左边 */
-      position: fixed;
+      /*
+       * 相对 dock 定位（不是 fixed）。
+       *
+       * 用 fixed 会踩一个坑：dock 拖动时带 transform，它立刻成为 fixed 元素的 containing block，
+       * 面板的 left/top 会从「视口坐标」被当成「相对 dock 坐标」→ 拖起来的瞬间位置突变。
+       * 改成 absolute 后，面板天然跟着 dock 走，拖动过程不需要任何额外换算。
+       */
+      position: absolute;
       /* 宽度取「设计宽度」与「视口减边距」的较小值：
          固定 440px 在窄屏（如 420px）上会直接溢出左边界 */
       width: min(${ref('panel-width')}, calc(100vw - 24px));
@@ -198,24 +204,25 @@ export class DockElement extends HTMLElement {
     const fab = this.#fab;
     if (!shell || !fab || shell.hidden) return;
 
+    // dock 此刻没有 transform（只在松手/开合/窗口变化时调用），rect 就是真实位置
+    const dockRect = this.getBoundingClientRect();
     const fabRect = fab.getBoundingClientRect();
     const width = shell.offsetWidth;
     const height = shell.offsetHeight;
     const margin = 12;
     const gap = 12;
 
-    // 水平：优先与球右边缘对齐（面板向左展开），放不下就贴左边距
+    // 先在「视口坐标」里算出面板该在哪
     const idealLeft = fabRect.right - width;
-    const left = Math.min(Math.max(margin, idealLeft), Math.max(margin, window.innerWidth - width - margin));
+    const viewLeft = Math.min(Math.max(margin, idealLeft), Math.max(margin, window.innerWidth - width - margin));
 
-    // 垂直：球在上半屏就向下展开，否则向上
     const openDown = fabRect.top < window.innerHeight / 2;
     const idealTop = openDown ? fabRect.bottom + gap : fabRect.top - gap - height;
-    const top = Math.min(Math.max(margin, idealTop), Math.max(margin, window.innerHeight - height - margin));
+    const viewTop = Math.min(Math.max(margin, idealTop), Math.max(margin, window.innerHeight - height - margin));
 
-    shell.style.left = `${Math.round(left)}px`;
-    shell.style.top = `${Math.round(top)}px`;
-    // 方向只影响动画的展开原点
+    // 面板是 relative-to-dock 的绝对定位：换算成相对坐标
+    shell.style.left = `${Math.round(viewLeft - dockRect.left)}px`;
+    shell.style.top = `${Math.round(viewTop - dockRect.top)}px`;
     shell.dataset.openDir = openDown ? 'down' : 'up';
   }
 

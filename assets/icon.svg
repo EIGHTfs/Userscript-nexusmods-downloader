@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <!-- 底色：与面板一致的深色圆角块 -->
+  <rect width="64" height="64" rx="15" fill="#1c1c22" />
+  <rect x="1" y="1" width="62" height="62" rx="14" fill="none" stroke="#e8a33d" stroke-opacity="0.45" stroke-width="2" />
+
+  <!-- 下载箭头：脚本的主动作 -->
+  <path d="M32 15v20" stroke="#e8a33d" stroke-width="5" stroke-linecap="round" />
+  <path d="M21 26l11 11 11-11" stroke="#e8a33d" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none" />
+
+  <!-- 底部托盘：表达「归档到目录」，而不是只下载到默认位置 -->
+  <rect x="17" y="45" width="30" height="7" rx="3.5" fill="#e8a33d" fill-opacity="0.55" />
+</svg>

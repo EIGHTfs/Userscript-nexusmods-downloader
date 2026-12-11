@@ -3,47 +3,55 @@ import { normalizeFileName } from '../core/url';
 /**
  * 从文件页 DOM 读「哪些文件已经下载过」。
  *
- * 为什么需要：本地记录只记「这台机器用这个脚本下过的」，换设备/清过存储就没了；
- * 站点自己在文件行上标了「已下载」，两者互补才准确。
+ * 真实结构（取自站点页面的离线存档）：
  *
- * 站点给两种信号，任一命中即算：
- *   1. 行容器带 `stat-downloaded` 类；
- *   2. 行内有 `material-icons` 且 title 含 downloaded。
- * 文件行本身**没有 fileId**，只有文件名，所以只能按名字回匹配。
+ *     <p>Shadow_Ka skimpy</p>
+ *     <i class="material-icons" title="You downloaded this mod file on 14 Jan 2024">cloud_download</i>
+ *     <div class="file-download-stats ...">
+ *
+ * 也就是说：逐文件标记只体现在图标的 `title` 上，文件名在同一容器的 `<p>` 里。
+ *
+ * 两个坑（都踩过）：
+ *   1. `li.stat-downloaded` 是 **mod 统计栏**（"Downloaded 3,099"），不是文件行。
+ *      按它判断会把整个 mod 的下载量当成「某个文件已下载」。
+ *   2. 不是每个 mod 都有逐文件标记：没下载过（或未登录）时页面上只有一句
+ *      "You last downloaded a file from this mod on ..."，那是 mod 级的，不能拿来标单行。
  */
 
-/** 行内有这个图标就说明下载过（站点用 title 标注，不是文本） */
+/** 逐文件标记：图标 title 含 downloaded（真实值是 "You downloaded this mod file on <日期>"） */
 const DOWNLOADED_ICON = 'i.material-icons[title*="downloaded" i]';
 
-/** 单个文件行是否已被标记为下载过 */
-export function isFileRowDownloaded(row: Element | null | undefined): boolean {
-  if (!row) return false;
-  if (row.classList.contains('stat-downloaded')) return true;
-  return Boolean(row.querySelector(DOWNLOADED_ICON));
+/** 从图标所在位置往前找文件名 */
+function nameOfIcon(icon: Element): string {
+  // 图标紧跟在文件名 <p> 之后，优先取相邻兄弟；取不到再退回容器内的第一个 <p>
+  const sibling = icon.previousElementSibling;
+  if (sibling?.tagName === 'P') return (sibling.textContent ?? '').trim();
+  const inContainer = icon.parentElement?.querySelector('p');
+  return (inContainer?.textContent ?? '').trim();
 }
 
-/**
- * 读出一组「已下载」的文件名（已归一化）。
- *
- * 只扫 `li`：站点的文件列表是 li 结构，扫全页会把侧栏、推荐位里的文字也吃进来。
- */
+/** 读出一组「已下载」的文件名（已归一化，便于与接口标题比对） */
 export function readDownloadedFileNames(root: ParentNode = document): Set<string> {
   const names = new Set<string>();
-  for (const row of root.querySelectorAll('li')) {
-    if (!isFileRowDownloaded(row)) continue;
-    // 文件名在行内的 <p> 里
-    const text = (row.querySelector('p')?.textContent ?? '').trim();
-    if (!text) continue;
-    names.add(normalizeFileName(text));
+  for (const icon of root.querySelectorAll(DOWNLOADED_ICON)) {
+    const text = nameOfIcon(icon);
+    if (text) names.add(normalizeFileName(text));
   }
   return names;
+}
+
+/** 某个容器/行是否带「已下载」标记 */
+export function isFileRowDownloaded(row: Element | null | undefined): boolean {
+  if (!row) return false;
+  if (row.matches(DOWNLOADED_ICON)) return true;
+  return Boolean(row.querySelector(DOWNLOADED_ICON));
 }
 
 /**
  * 用页面信号判断某个文件是否已下载过。
  *
- * 名字用「包含」比对：行里可能带版本后缀（`Some Mod 1.2`），
- * 而接口给的是干净标题；完全相等会把绝大多数漏掉。
+ * 名字用「包含」比对：行里可能带版本后缀（`Some Mod 1.2`），而接口给的是干净标题；
+ * 完全相等会把绝大多数漏掉。
  */
 export function matchDownloadedByName(fileName: string, downloadedNames: Set<string>): boolean {
   const target = normalizeFileName(fileName);

@@ -7,38 +7,38 @@ import {
 } from '../src/page/downloaded-mark';
 
 /**
- * 页面「已下载」信号识别。
+ * 页面「已下载」信号识别，按站点真实结构写的。
  *
- * 站点在文件行上用两种信号：行容器带 stat-downloaded 类，或行内有
- * material-icons 且 title 含 downloaded。文件行没有 fileId，只能按文件名回匹配。
+ * 真实片段（离线存档里取的）：
+ *   <p>Shadow_Ka skimpy</p>
+ *   <i class="material-icons" title="You downloaded this mod file on 14 Jan 2024">cloud_download</i>
+ *
+ * 同时钉住一个曾经的误判：`li.stat-downloaded` 是 mod 统计栏，不是文件行。
  */
 
 beforeEach(() => {
   document.body.innerHTML = '';
 });
 
-function row(html: string): Element {
-  const list = document.createElement('ul');
-  list.innerHTML = html;
-  document.body.append(list);
-  return list.firstElementChild as Element;
+/** 按真实结构造一个文件行 */
+function fileRow(name: string, downloaded: boolean): Element {
+  const marker = downloaded
+    ? `<i class="material-icons" title="You downloaded this mod file on 14 Jan 2024">cloud_download</i>`
+    : '';
+  document.body.insertAdjacentHTML(
+    'beforeend',
+    `<div class="file-row"><p>${name}</p>${marker}<div class="file-download-stats"></div></div>`,
+  );
+  return document.body.lastElementChild as Element;
 }
 
-describe('单行判定', () => {
-  it('行容器带 stat-downloaded 即算已下载', () => {
-    expect(isFileRowDownloaded(row('<li class="stat-downloaded"><p>Some Mod</p></li>'))).toBe(true);
+describe('单个文件是否已下载', () => {
+  it('带 downloaded 图标的行算已下载', () => {
+    expect(isFileRowDownloaded(fileRow('Shadow_Ka skimpy', true))).toBe(true);
   });
 
-  it('行内有 title 含 downloaded 的图标也算', () => {
-    expect(
-      isFileRowDownloaded(
-        row('<li><p>Some Mod</p><i class="material-icons" title="downloaded"></i></li>'),
-      ),
-    ).toBe(true);
-  });
-
-  it('两种信号都没有就是没下载过', () => {
-    expect(isFileRowDownloaded(row('<li><p>Some Mod</p></li>'))).toBe(false);
+  it('没有标记的行不算', () => {
+    expect(isFileRowDownloaded(fileRow('Another File', false))).toBe(false);
   });
 
   it('null / undefined 不抛错', () => {
@@ -48,23 +48,22 @@ describe('单行判定', () => {
 });
 
 describe('整页扫描', () => {
-  it('把带信号的行名收进集合（已归一化）', () => {
-    document.body.innerHTML = `
-      <ul>
-        <li class="stat-downloaded"><p>Downloaded Mod</p></li>
-        <li><p>Fresh Mod</p></li>
-        <li><p>Icon Mod</p><i class="material-icons" title="downloaded"></i></li>
-      </ul>
-    `;
+  it('收集带标记行的文件名（已归一化）', () => {
+    fileRow('Shadow_Ka skimpy', true);
+    fileRow('Fresh File', false);
     const names = readDownloadedFileNames();
-    expect(names.has('downloaded mod')).toBe(true);
-    expect(names.has('icon mod')).toBe(true);
-    expect(names.has('fresh mod')).toBe(false);
+    expect(names.has('shadow_ka skimpy')).toBe(true);
+    expect(names.has('fresh file')).toBe(false);
   });
 
-  it('没有 <p> 的行不会被误收', () => {
-    document.body.innerHTML = `<ul><li class="stat-downloaded"></li></ul>`;
+  it('mod 统计栏（li.stat-downloaded）不会被当成文件已下载', () => {
+    // 真实页面里这个类出现在 mod 统计栏：<li class="stat-downloaded"><div>Downloaded</div><div>3,099</div>
+    document.body.insertAdjacentHTML(
+      'beforeend',
+      `<ul class="stats"><li class="stat-downloaded"><div class="statitem"><div class="titlestat">Downloaded</div><div class="statvalue">3,099</div></div></li></ul>`,
+    );
     expect(readDownloadedFileNames().size).toBe(0);
+    expect(isFileRowDownloaded(document.querySelector('li.stat-downloaded'))).toBe(false);
   });
 
   it('空页面返回空集合', () => {
@@ -72,21 +71,21 @@ describe('整页扫描', () => {
   });
 });
 
-describe('与接口名回匹配', () => {
+describe('与接口标题回匹配', () => {
   it('完全一致时命中', () => {
-    expect(matchDownloadedByName('Some Mod', new Set(['some mod']))).toBe(true);
+    expect(matchDownloadedByName('Shadow_Ka skimpy', new Set(['shadow_ka skimpy']))).toBe(true);
   });
 
   it('行名带版本后缀时也能命中', () => {
-    expect(matchDownloadedByName('Some Mod', new Set(['some mod 1.2']))).toBe(true);
+    expect(matchDownloadedByName('Shadow_Ka skimpy', new Set(['shadow_ka skimpy 1.2']))).toBe(true);
   });
 
   it('对不上时返回 false（不硬猜）', () => {
-    expect(matchDownloadedByName('Some Mod', new Set(['other mod']))).toBe(false);
+    expect(matchDownloadedByName('Shadow_Ka skimpy', new Set(['other file']))).toBe(false);
   });
 
   it('空集合与空名字都返回 false', () => {
-    expect(matchDownloadedByName('Some Mod', new Set())).toBe(false);
-    expect(matchDownloadedByName('', new Set(['some mod']))).toBe(false);
+    expect(matchDownloadedByName('Shadow_Ka skimpy', new Set())).toBe(false);
+    expect(matchDownloadedByName('', new Set(['shadow_ka skimpy']))).toBe(false);
   });
 });

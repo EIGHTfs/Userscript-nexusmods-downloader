@@ -1,5 +1,16 @@
+import { readFileSync } from 'node:fs';
 import { defineConfig } from 'vite';
 import monkey from 'vite-plugin-monkey';
+
+/**
+ * 脚本图标：内联成 data URI。
+ *
+ * 用内联而不是外链 URL：离线安装、或仓库改名/私有化时图标照样显示。
+ * 读 SVG 再转 base64，而不是把 base64 串硬编码在这里 —— 换图标只改 assets/icon.svg。
+ */
+const ICON_DATA_URI = `data:image/svg+xml;base64,${readFileSync(
+  new URL('./assets/icon.svg', import.meta.url),
+).toString('base64')}`;
 
 /**
  * 构建配置。
@@ -20,6 +31,7 @@ export default defineConfig({
           '': '按 mod 建文件夹归档文件与图片，支持 aria2 远程下载、断点续传与已下载标记。',
           en: 'Per-mod folders for files and images, aria2 remote downloads, resumable transfers and downloaded markers for Nexus Mods.',
         },
+        icon: ICON_DATA_URI,
         match: ['https://www.nexusmods.com/*'],
         'run-at': 'document-start',
         grant: [

@@ -9,9 +9,9 @@ import { formatBytes, formatSpeed, percentOf } from '../core/format';
 import { SpeedMeter, formatSourceLabel } from '../core/speed-meter';
 import { imageBatchLimit, aria2Connections, loadSettings, type Settings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
-import { type ClaimFile, backfillFromFinished, claimTasks, pickFileIdByUrl, summarizeSkipReasons } from '../channel/aria2-claim';
+import { type ClaimFile, claimTasks, pickFileIdByUrl, summarizeSkipReasons } from '../channel/aria2-claim';
 import { createSender, type Aria2SenderLike } from '../channel/aria2-send';
-import { type Aria2Task, getGlobalStat, listActive, listStopped, listStoppedRange, ping } from '../channel/aria2-tasks';
+import { type Aria2Task, getGlobalStat, listActive, listStoppedRange, ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadWithRetry } from '../channel/browser';
 import { downloadWithoutArchive } from '../channel/fallback';
 import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
@@ -57,8 +57,8 @@ export interface DetailDeps {
   probeAria2?: () => Promise<boolean>;
   /** 取 aria2 当前活动任务：默认走真实 RPC；测试可注入 */
   listActiveTasks?: () => Promise<Aria2Task[]>;
-  /** 取 aria2 已完成任务（最近一批）：默认走真实 RPC；测试可注入 */
-  listStoppedTasks?: () => Promise<Aria2Task[]>;
+  /** 取 aria2 全部已完成记录：默认走真实 RPC；测试可注入 */
+  aria2History?: () => Promise<Aria2Task[]>;
   href?: string;
 }
 
@@ -112,20 +112,13 @@ function describeError(error: unknown): string {
 const ARIA2_PROBE_TIMEOUT_MS = 5_000;
 
 /**
- * 回填时扫多少条已完成记录。
+ * 回填条数硬上限。
  *
- * 100 条实测约 170KB / 3ms，足够覆盖「关页面期间下完」的常见情况；
- * 再多就要考虑分页，收益不大。
+ * 两条触发路径都取「全部已完成记录」：下载可能很久以前就完成了，
+ * 只取最近一批会正好漏掉「早就下完、但本地记录丢了」的文件。
+ * 这个上限只防极端情况（历史记录异常多）把一次刷新拖慢。
  */
-const FINISHED_LOOKBACK = 100;
-
-/**
- * 手动回填时扫多少条。
- *
- * 比自动回填大一个数量级：自动是刷新时顺手做，手动是用户主动补救
- * 「很久以前下完、但记录丢了」的情况。1000 与 aria2 默认 --max-download-result 对齐。
- */
-const BACKFILL_LOOKBACK = 1000;
+const BACKFILL_HARD_LIMIT = 2000;
 
 /**
  * 探测 aria2 是否连得上。
@@ -272,8 +265,8 @@ export async function mountDetailPanel(
   function maybeClaimActiveTasks(): void {
     if (!filesReady || !aria2Connected) return;
     void claimActiveTasks();
-    // 已完成的任务不在活动列表里，得单独扫一遍补记
-    void backfillFinishedTasks();
+    // 已完成的任务不在活动列表里：自动路径扫全部完成记录、只筛当前 mod，静默执行
+    void backfillAll({ silent: true, onlyCurrentMod: true });
   }
 
   if (deps.aria2Ready !== undefined) {
@@ -859,85 +852,41 @@ export async function mountDetailPanel(
   }
 
   /**
-   * 补记「已完成」的任务。
+   * 回填：把 aria2 历史里「已完成但本地没记录」的文件补成已下载。
    *
-   * 活动任务认领不到已完成的：任务一结束就离开活动列表。
-   * 所以「关页面期间下完了」只能靠扫最近一批已完成记录补回来。
+   * 两条触发路径共用这一套实现，只是参数不同：
+   *   - 自动（刷新页面时）：扫全部已完成记录，**只筛当前 mod**，静默不刷状态行；
+   *   - 手动（设置面板的按钮）：扫全部已完成记录，**跨所有 mod**，
+   *     并按 gameId/modId 分组各查一次文件列表（失败也缓存），结果分「新增 / 已存在 / 跳过 / 失败」。
+   *
+   * 为什么必须取「全部」而不是最近 N 条：下载可能很久以前就完成了，
+   * 只取最近一批会正好漏掉「早就下完、但本地记录丢了」的文件。
    */
-  async function backfillFinishedTasks(): Promise<void> {
-    if (!aria2Sender || !settings.aria2Url || aria2State !== 'ready' || !currentFiles.length) return;
-
-    let stopped: Aria2Task[] = [];
-    try {
-      stopped = deps.listStoppedTasks
-        ? await deps.listStoppedTasks()
-        : await listStopped(
-            createGmPost(),
-            { url: settings.aria2Url, token: settings.aria2Token },
-            FINISHED_LOOKBACK,
-          );
-    } catch {
-      return;
-    }
-
-    const done = loadDownloaded();
-    const result = backfillFromFinished({
-      tasks: stopped,
-      files: currentFiles,
-      modId: context.modId,
-      isDownloaded: (fileId) => Boolean(done[fileId]),
-    });
-
-    for (const fileId of result.marked) {
-      markDownloaded(fileId);
-      panel.rowOf(fileId)?.setAttribute('state', 'done');
-    }
-    if (result.marked.length) {
-      renderRows(currentFiles);
-      panel.setStatus(`已补记 ${result.marked.length} 个 aria2 完成的文件`, 'ok');
-    }
-    if (result.skipped.length) {
-      console.debug('[aria2] 回填跳过：', summarizeSkipReasons(result.skipped));
-    }
-  }
-
-  /**
-   * 手动全量回填：把 aria2 历史里「已完成但本地没记录」的文件补回来。
-   *
-   * 与自动回填共用同一套匹配规则，区别只在范围：
-   *   - 自动：刷新时顺手扫最近 100 条，只处理当前 mod；
-   *   - 手动：用户主动触发，扫最近 1000 条，**跨 mod** 补历史。
-   *
-   * 起点必须倒推：tellStopped 的 offset 从最早那条数起，直接取 0..1000 拿到的是最老的一批，
-   * 恰好丢掉用户最想补的最新记录。
-   */
-  async function backfillAll(): Promise<void> {
+  async function backfillAll(options: { silent?: boolean; onlyCurrentMod?: boolean } = {}): Promise<void> {
+    const { silent = false, onlyCurrentMod = false } = options;
     if (!aria2Sender || !settings.aria2Url) {
-      panel.setStatus('先在设置里填 aria2 地址', 'error');
+      if (!silent) panel.setStatus('先在设置里填 aria2 地址', 'error');
       return;
     }
     if (aria2State !== 'ready') {
-      panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+      if (!silent) panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
       return;
     }
+    // 自动触发只看当前 mod：还没有文件列表就没有可标的行
+    if (onlyCurrentMod && !currentFiles.length) return;
 
     const post = createGmPost();
     const config = { url: settings.aria2Url, token: settings.aria2Token };
-    panel.setStatus('正在读取 aria2 已完成记录…');
-
-    let start = 0;
-    try {
-      const stat = await getGlobalStat(post, config);
-      start = Math.max(0, stat.numStopped - BACKFILL_LOOKBACK);
-    } catch {
-      // 拿不到总数就从头取：最多漏掉最新那批，不比原来更差
-    }
+    if (!silent) panel.setStatus('正在读取 aria2 已完成记录…');
 
     let tasks: Aria2Task[] = [];
     try {
-      tasks = await listStoppedRange(post, config, start, BACKFILL_LOOKBACK);
+      // 取**全部**已完成记录：下载可能很久以前就完成了，只取最近一批会漏掉它们
+      const stat = await getGlobalStat(post, config);
+      const total = Math.min(Math.max(0, stat.numStopped), BACKFILL_HARD_LIMIT);
+      tasks = total > 0 ? await listStoppedRange(post, config, 0, total) : [];
     } catch (error) {
-      panel.setStatus(`回填失败：${describeError(error)}`, 'error');
+      if (!silent) panel.setStatus(`回填失败：${describeError(error)}`, 'error');
       return;
     }
 
@@ -950,7 +899,7 @@ export async function mountDetailPanel(
       }
     }
     if (!urls.length) {
-      panel.setStatus('aria2 里没有已完成任务', 'error');
+      if (!silent) panel.setStatus('aria2 里没有已完成任务', 'error');
       return;
     }
 
@@ -965,10 +914,16 @@ export async function mountDetailPanel(
     let failed = 0;
 
     for (let index = 0; index < urls.length; index += 1) {
-      if (index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${urls.length}…`);
+      if (!silent && index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${urls.length}…`);
 
       const parsed = parseNexusCdnUrl(urls[index]);
       if (!parsed) {
+        skipped += 1;
+        continue;
+      }
+
+      // 自动触发只处理当前 mod：别的 mod 的文件不该在这个页面标徽章
+      if (onlyCurrentMod && String(parsed.modId) !== String(context.modId)) {
         skipped += 1;
         continue;
       }
@@ -1015,10 +970,13 @@ export async function mountDetailPanel(
     if (marked.some((fileId) => currentFiles.some((file) => file.fileId === fileId))) {
       renderRows(currentFiles);
     }
-    panel.setStatus(
-      `回填完成：新增 ${marked.length}、已存在 ${already.length}、跳过 ${skipped}、失败 ${failed}`,
-      'ok',
-    );
+    // 自动触发时不刷状态行：那条位置要留给「已保存 / 正在下载」这类用户更关心的信息
+    if (!silent) {
+      panel.setStatus(
+        `回填完成：新增 ${marked.length}、已存在 ${already.length}、跳过 ${skipped}、失败 ${failed}`,
+        'ok',
+      );
+    }
   }
 
   async function handleTool(tool: ToolAction | 'settings'): Promise<void> {
@@ -1073,7 +1031,7 @@ export async function mountDetailPanel(
     reload,
     files: () => currentFiles,
     stats: () => stats,
-    backfill: () => backfillAll(),
+    backfill: () => backfillAll({ silent: false, onlyCurrentMod: false }),
     panel,
   };
 }

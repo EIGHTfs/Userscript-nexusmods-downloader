@@ -5,6 +5,7 @@
 // @description     按 mod 建文件夹归档文件与图片，支持 aria2 远程下载、断点续传与已下载标记。
 // @description:en  Per-mod folders for files and images, aria2 remote downloads, resumable transfers and downloaded markers for Nexus Mods.
 // @license         MIT
+// @icon            data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0Ij4KICA8IS0tIOW6leiJsu+8muS4jumdouadv+S4gOiHtOeahOa3seiJsuWchuinkuWdlyAtLT4KICA8cmVjdCB3aWR0aD0iNjQiIGhlaWdodD0iNjQiIHJ4PSIxNSIgZmlsbD0iIzFjMWMyMiIgLz4KICA8cmVjdCB4PSIxIiB5PSIxIiB3aWR0aD0iNjIiIGhlaWdodD0iNjIiIHJ4PSIxNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZThhMzNkIiBzdHJva2Utb3BhY2l0eT0iMC40NSIgc3Ryb2tlLXdpZHRoPSIyIiAvPgoKICA8IS0tIOS4i+i9veeureWktO+8muiEmuacrOeahOS4u+WKqOS9nCAtLT4KICA8cGF0aCBkPSJNMzIgMTV2MjAiIHN0cm9rZT0iI2U4YTMzZCIgc3Ryb2tlLXdpZHRoPSI1IiBzdHJva2UtbGluZWNhcD0icm91bmQiIC8+CiAgPHBhdGggZD0iTTIxIDI2bDExIDExIDExLTExIiBzdHJva2U9IiNlOGEzM2QiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIiBmaWxsPSJub25lIiAvPgoKICA8IS0tIOW6lemDqOaJmOebmO+8muihqOi+vuOAjOW9kuaho+WIsOebruW9leOAje+8jOiAjOS4jeaYr+WPquS4i+i9veWIsOm7mOiupOS9jee9riAtLT4KICA8cmVjdCB4PSIxNyIgeT0iNDUiIHdpZHRoPSIzMCIgaGVpZ2h0PSI3IiByeD0iMy41IiBmaWxsPSIjZThhMzNkIiBmaWxsLW9wYWNpdHk9IjAuNTUiIC8+Cjwvc3ZnPgo=
 // @match           https://www.nexusmods.com/*
 // @grant           GM_deleteValue
 // @grant           GM_download
@@ -405,8 +406,14 @@
 
     /* —— 面板 —— */
     #panel {
-      /* 固定定位、位置由 #placePanel 计算：相对球定位在窄屏上必然溢出左边 */
-      position: fixed;
+      /*
+       * 相对 dock 定位（不是 fixed）。
+       *
+       * 用 fixed 会踩一个坑：dock 拖动时带 transform，它立刻成为 fixed 元素的 containing block，
+       * 面板的 left/top 会从「视口坐标」被当成「相对 dock 坐标」→ 拖起来的瞬间位置突变。
+       * 改成 absolute 后，面板天然跟着 dock 走，拖动过程不需要任何额外换算。
+       */
+      position: absolute;
       /* 宽度取「设计宽度」与「视口减边距」的较小值：
          固定 440px 在窄屏（如 420px）上会直接溢出左边界 */
       width: min(${ref("panel-width")}, calc(100vw - 24px));
@@ -487,18 +494,19 @@
 			const shell = this.#panel;
 			const fab = this.#fab;
 			if (!shell || !fab || shell.hidden) return;
+			const dockRect = this.getBoundingClientRect();
 			const fabRect = fab.getBoundingClientRect();
 			const width = shell.offsetWidth;
 			const height = shell.offsetHeight;
 			const margin = 12;
 			const gap = 12;
 			const idealLeft = fabRect.right - width;
-			const left = Math.min(Math.max(margin, idealLeft), Math.max(margin, window.innerWidth - width - margin));
+			const viewLeft = Math.min(Math.max(margin, idealLeft), Math.max(margin, window.innerWidth - width - margin));
 			const openDown = fabRect.top < window.innerHeight / 2;
 			const idealTop = openDown ? fabRect.bottom + gap : fabRect.top - gap - height;
-			const top = Math.min(Math.max(margin, idealTop), Math.max(margin, window.innerHeight - height - margin));
-			shell.style.left = `${Math.round(left)}px`;
-			shell.style.top = `${Math.round(top)}px`;
+			const viewTop = Math.min(Math.max(margin, idealTop), Math.max(margin, window.innerHeight - height - margin));
+			shell.style.left = `${Math.round(viewLeft - dockRect.left)}px`;
+			shell.style.top = `${Math.round(viewTop - dockRect.top)}px`;
 			shell.dataset.openDir = openDown ? "down" : "up";
 		}
 		#handleResize = () => {
@@ -826,15 +834,6 @@
 	}
 	async function listActive(post, config) {
 		const result = await callRpc(post, config, "aria2.tellActive", [TASK_KEYS]);
-		return (Array.isArray(result) ? result : []).map(parseTask).filter((task) => task !== null);
-	}
-	async function listStopped(post, config, limit = 100) {
-		const size = Math.max(1, Math.trunc(limit));
-		const result = await callRpc(post, config, "aria2.tellStopped", [
-			-size,
-			size,
-			STOPPED_KEYS
-		]);
 		return (Array.isArray(result) ? result : []).map(parseTask).filter((task) => task !== null);
 	}
 	async function removeTask(post, config, gid) {
@@ -1528,53 +1527,6 @@
 			counts.set(reason, (counts.get(reason) ?? 0) + 1);
 		}
 		return [...counts.entries()].map(([reason, count]) => `${reason} ${count}`).join("、");
-	}
-	function backfillFromFinished(input) {
-		const result = {
-			marked: [],
-			already: [],
-			skipped: []
-		};
-		const files = Array.isArray(input.files) ? input.files : [];
-		if (!files.length) return result;
-		const knownIds = new Set(files.map((file) => String(file.fileId)));
-		const seen = new Set();
-		for (const task of Array.isArray(input.tasks) ? input.tasks : []) {
-			if (!task || task.status !== "complete") continue;
-			for (const taskFile of Array.isArray(task.files) ? task.files : []) {
-				const parsed = parseNexusCdnUrl(taskFile?.uri ?? "");
-				if (!parsed) {
-					result.skipped.push({
-						gid: task.gid,
-						reason: "不是 N 网 CDN 直链"
-					});
-					continue;
-				}
-				if (String(parsed.modId) !== String(input.modId)) {
-					result.skipped.push({
-						gid: task.gid,
-						reason: "不属于当前 mod"
-					});
-					continue;
-				}
-				const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
-				if (!fileId || !knownIds.has(String(fileId))) {
-					result.skipped.push({
-						gid: task.gid,
-						reason: "文件列表里没有这个文件"
-					});
-					continue;
-				}
-				if (seen.has(String(fileId))) continue;
-				seen.add(String(fileId));
-				if (input.isDownloaded(String(fileId))) {
-					result.already.push(String(fileId));
-					continue;
-				}
-				result.marked.push(String(fileId));
-			}
-		}
-		return result;
 	}
 	var GONE_THRESHOLD = 3;
 	function createSender(post, config, options = {}) {
@@ -3110,18 +3062,16 @@
 		return `image-${index + 1}.jpg`;
 	}
 	var DOWNLOADED_ICON = "i.material-icons[title*=\"downloaded\" i]";
-	function isFileRowDownloaded(row) {
-		if (!row) return false;
-		if (row.classList.contains("stat-downloaded")) return true;
-		return Boolean(row.querySelector(DOWNLOADED_ICON));
+	function nameOfIcon(icon) {
+		const sibling = icon.previousElementSibling;
+		if (sibling?.tagName === "P") return (sibling.textContent ?? "").trim();
+		return ((icon.parentElement?.querySelector("p"))?.textContent ?? "").trim();
 	}
 	function readDownloadedFileNames(root = document) {
 		const names = new Set();
-		for (const row of root.querySelectorAll("li")) {
-			if (!isFileRowDownloaded(row)) continue;
-			const text = (row.querySelector("p")?.textContent ?? "").trim();
-			if (!text) continue;
-			names.add(normalizeFileName(text));
+		for (const icon of root.querySelectorAll(DOWNLOADED_ICON)) {
+			const text = nameOfIcon(icon);
+			if (text) names.add(normalizeFileName(text));
 		}
 		return names;
 	}
@@ -3167,8 +3117,7 @@
 		return (error?.message ?? String(error)) || "下载失败";
 	}
 	var ARIA2_PROBE_TIMEOUT_MS = 5e3;
-	var FINISHED_LOOKBACK = 100;
-	var BACKFILL_LOOKBACK = 1e3;
+	var BACKFILL_HARD_LIMIT = 2e3;
 	async function probeAria2(url, token) {
 		const timeout = new Promise((_resolve, reject) => {
 			setTimeout(() => reject(new Error("探测超时")), ARIA2_PROBE_TIMEOUT_MS);
@@ -3246,7 +3195,10 @@
 		function maybeClaimActiveTasks() {
 			if (!filesReady || !aria2Connected) return;
 			claimActiveTasks();
-			backfillFinishedTasks();
+			backfillAll({
+				silent: true,
+				onlyCurrentMod: true
+			});
 		}
 		if (deps.aria2Ready !== void 0) {
 			aria2State = deps.aria2Ready ? "ready" : "offline";
@@ -3721,59 +3673,30 @@
 			}
 			if (skipped.length) console.debug("[aria2] 认领跳过：", summarizeSkipReasons(skipped));
 		}
-		async function backfillFinishedTasks() {
-			if (!aria2Sender || !settings.aria2Url || aria2State !== "ready" || !currentFiles.length) return;
-			let stopped = [];
-			try {
-				stopped = deps.listStoppedTasks ? await deps.listStoppedTasks() : await listStopped(createGmPost(), {
-					url: settings.aria2Url,
-					token: settings.aria2Token
-				}, FINISHED_LOOKBACK);
-			} catch {
-				return;
-			}
-			const done = loadDownloaded();
-			const result = backfillFromFinished({
-				tasks: stopped,
-				files: currentFiles,
-				modId: context.modId,
-				isDownloaded: (fileId) => Boolean(done[fileId])
-			});
-			for (const fileId of result.marked) {
-				markDownloaded(fileId);
-				panel.rowOf(fileId)?.setAttribute("state", "done");
-			}
-			if (result.marked.length) {
-				renderRows(currentFiles);
-				panel.setStatus(`已补记 ${result.marked.length} 个 aria2 完成的文件`, "ok");
-			}
-			if (result.skipped.length) console.debug("[aria2] 回填跳过：", summarizeSkipReasons(result.skipped));
-		}
-		async function backfillAll() {
+		async function backfillAll(options = {}) {
+			const { silent = false, onlyCurrentMod = false } = options;
 			if (!aria2Sender || !settings.aria2Url) {
-				panel.setStatus("先在设置里填 aria2 地址", "error");
+				if (!silent) panel.setStatus("先在设置里填 aria2 地址", "error");
 				return;
 			}
 			if (aria2State !== "ready") {
-				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+				if (!silent) panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
 				return;
 			}
+			if (onlyCurrentMod && !currentFiles.length) return;
 			const post = createGmPost();
 			const config = {
 				url: settings.aria2Url,
 				token: settings.aria2Token
 			};
-			panel.setStatus("正在读取 aria2 已完成记录…");
-			let start = 0;
-			try {
-				const stat = await getGlobalStat(post, config);
-				start = Math.max(0, stat.numStopped - BACKFILL_LOOKBACK);
-			} catch {}
+			if (!silent) panel.setStatus("正在读取 aria2 已完成记录…");
 			let tasks = [];
 			try {
-				tasks = await listStoppedRange(post, config, start, BACKFILL_LOOKBACK);
+				const stat = await getGlobalStat(post, config);
+				const total = Math.min(Math.max(0, stat.numStopped), BACKFILL_HARD_LIMIT);
+				tasks = total > 0 ? await listStoppedRange(post, config, 0, total) : [];
 			} catch (error) {
-				panel.setStatus(`回填失败：${describeError(error)}`, "error");
+				if (!silent) panel.setStatus(`回填失败：${describeError(error)}`, "error");
 				return;
 			}
 			const urls = [];
@@ -3782,7 +3705,7 @@
 				for (const file of task.files) if (file.uri && !urls.includes(file.uri)) urls.push(file.uri);
 			}
 			if (!urls.length) {
-				panel.setStatus("aria2 里没有已完成任务", "error");
+				if (!silent) panel.setStatus("aria2 里没有已完成任务", "error");
 				return;
 			}
 			const fileCache = new Map();
@@ -3793,9 +3716,13 @@
 			let skipped = 0;
 			let failed = 0;
 			for (let index = 0; index < urls.length; index += 1) {
-				if (index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${urls.length}…`);
+				if (!silent && index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${urls.length}…`);
 				const parsed = parseNexusCdnUrl(urls[index]);
 				if (!parsed) {
+					skipped += 1;
+					continue;
+				}
+				if (onlyCurrentMod && String(parsed.modId) !== String(context.modId)) {
 					skipped += 1;
 					continue;
 				}
@@ -3831,7 +3758,7 @@
 				panel.rowOf(fileId)?.setAttribute("state", "done");
 			}
 			if (marked.some((fileId) => currentFiles.some((file) => file.fileId === fileId))) renderRows(currentFiles);
-			panel.setStatus(`回填完成：新增 ${marked.length}、已存在 ${already.length}、跳过 ${skipped}、失败 ${failed}`, "ok");
+			if (!silent) panel.setStatus(`回填完成：新增 ${marked.length}、已存在 ${already.length}、跳过 ${skipped}、失败 ${failed}`, "ok");
 		}
 		async function handleTool(tool) {
 			switch (tool) {
@@ -3877,7 +3804,10 @@
 			reload,
 			files: () => currentFiles,
 			stats: () => stats,
-			backfill: () => backfillAll(),
+			backfill: () => backfillAll({
+				silent: false,
+				onlyCurrentMod: false
+			}),
 			panel
 		};
 	}
