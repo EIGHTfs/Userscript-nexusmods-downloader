@@ -55,6 +55,14 @@ export interface TotalProgressState {
   sourceLabel: string;
 }
 
+/**
+ * 错误提示停留多久自动消失。
+ *
+ * 网络抖一下就把红字永久挂在面板上，用户即使看到「已保存」也以为出了问题；
+ * 但立刻消失又来不及读完原因，所以留几秒。
+ */
+const ERROR_LINGER_MS = 8000;
+
 const PANEL_TEMPLATE = document.createElement('template');
 PANEL_TEMPLATE.innerHTML = `
   <style>
@@ -332,6 +340,8 @@ export class PanelElement extends HTMLElement {
   #empty: HTMLElement | null = null;
   #summary: HTMLElement | null = null;
   #status: HTMLElement | null = null;
+  /** 错误提示的自动清除定时器；新消息进来时先取消，避免把后来的内容清掉 */
+  #statusTimer = 0;
   #account: HTMLElement | null = null;
   #auth: HTMLElement | null = null;
   #imagesAria2Button: HTMLButtonElement | null = null;
@@ -411,6 +421,11 @@ export class PanelElement extends HTMLElement {
   }
 
   disconnectedCallback(): void {
+    // 组件离场后不该还有定时器在改它的 DOM
+    if (this.#statusTimer) {
+      clearTimeout(this.#statusTimer);
+      this.#statusTimer = 0;
+    }
     this.removeEventListener(eventName('file-download'), this.#handleRowDownload);
     this.removeEventListener(eventName('status'), this.#handleStatus);
     (this.shadowRoot?.querySelector('.toolbar') as HTMLElement | null)?.removeEventListener('click', this.#handleToolbarClick);
@@ -438,6 +453,20 @@ export class PanelElement extends HTMLElement {
     // 用 data 属性控制颜色，避免外层去拼样式字符串
     if (tone === 'info') this.#status.removeAttribute('data-tone');
     else this.#status.setAttribute('data-tone', tone);
+
+    // 任何新消息都先取消上一次的自动清除
+    if (this.#statusTimer) {
+      clearTimeout(this.#statusTimer);
+      this.#statusTimer = 0;
+    }
+    // 错误提示不长期驻留：网络恢复后用户没有任何操作，红字却一直挂着会误导
+    if (text && tone === 'error') {
+      this.#statusTimer = window.setTimeout(() => {
+        this.#statusTimer = 0;
+        // 只在仍是同一条错误时清空，别把期间产生的新消息一起抹掉
+        if (this.#status?.textContent === text) this.setStatus('');
+      }, ERROR_LINGER_MS);
+    }
   }
 
   /** 当前登录账号与身份；空名字显示「未登录」，让用户一眼知道是不是没登录导致取不到文件 */

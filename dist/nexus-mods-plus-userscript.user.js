@@ -1998,6 +1998,7 @@
 		}
 	};
 	if (!customElements.get(tag("file-row"))) customElements.define(tag("file-row"), FileRowElement);
+	var ERROR_LINGER_MS = 8e3;
 	var PANEL_TEMPLATE = document.createElement("template");
 	PANEL_TEMPLATE.innerHTML = `
   <style>
@@ -2269,6 +2270,7 @@
 		#empty = null;
 		#summary = null;
 		#status = null;
+		#statusTimer = 0;
 		#account = null;
 		#auth = null;
 		#imagesAria2Button = null;
@@ -2335,6 +2337,10 @@
 			(this.shadowRoot?.querySelector(".gear"))?.addEventListener("click", this.#handleGearClick);
 		}
 		disconnectedCallback() {
+			if (this.#statusTimer) {
+				clearTimeout(this.#statusTimer);
+				this.#statusTimer = 0;
+			}
 			this.removeEventListener(eventName("file-download"), this.#handleRowDownload);
 			this.removeEventListener(eventName("status"), this.#handleStatus);
 			(this.shadowRoot?.querySelector(".toolbar"))?.removeEventListener("click", this.#handleToolbarClick);
@@ -2354,6 +2360,14 @@
 			this.#status.textContent = text;
 			if (tone === "info") this.#status.removeAttribute("data-tone");
 			else this.#status.setAttribute("data-tone", tone);
+			if (this.#statusTimer) {
+				clearTimeout(this.#statusTimer);
+				this.#statusTimer = 0;
+			}
+			if (text && tone === "error") this.#statusTimer = window.setTimeout(() => {
+				this.#statusTimer = 0;
+				if (this.#status?.textContent === text) this.setStatus("");
+			}, ERROR_LINGER_MS);
 		}
 		setAccount(name, role = "member") {
 			if (!this.#account) return;
