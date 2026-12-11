@@ -2,7 +2,14 @@
 
 Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod名」归档，支持 aria2 远程下载、断点续传与已下载标记。
 
-![下载面板](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/panel-final-layout.png)
+![下载面板](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/panel-overview.png)
+
+<div align="center">
+
+![悬浮球进度](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/dock-progress.png)
+![横屏布局](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/panel-landscape.png)
+
+</div>
 
 ## 功能
 
@@ -29,6 +36,8 @@ Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod�
 ## 设置
 
 点面板右上角齿轮打开。
+
+![设置面板](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/settings-panel.png)
 
 | 项 | 说明 |
 |---|---|

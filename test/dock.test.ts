@@ -177,14 +177,14 @@ describe('dock 拖动与下载态', () => {
     expect(Number.parseInt(dock.style.top, 10)).toBeLessThanOrEqual(window.innerHeight);
   });
 
-  it('下载态：图标换成环形进度与百分比，球下方出现速度', () => {
+  it('下载态：图标换成环形进度，球中央只显示速度', () => {
     const dock = createDock();
     dock.setDownloadState({ active: true, percent: 42, speedLabel: '1.2MB/s' });
 
     expect(shadowQuery(dock, '.glyph')?.hasAttribute('hidden')).toBe(true);
     expect(shadowQuery(dock, '.ring')?.hasAttribute('hidden')).toBe(false);
-    expect(shadowQuery(dock, '.pct')?.textContent).toBe('42%');
-    expect(shadowQuery<HTMLElement>(dock, '.pct')?.hidden).toBe(false);
+    // 百分比不再用文字表达：环形弧长本身就能看出进度，球里只留速度
+    expect(shadowQuery(dock, '.pct')).toBeNull();
     expect(shadowQuery<HTMLElement>(dock, '.speed')?.textContent).toBe('1.2MB/s');
     expect(shadowQuery<HTMLElement>(dock, '.speed')?.hidden).toBe(false);
   });

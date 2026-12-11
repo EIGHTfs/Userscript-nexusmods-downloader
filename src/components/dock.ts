@@ -83,30 +83,26 @@ DOCK_TEMPLATE.innerHTML = `
       transition: stroke-dashoffset 0.35s ease;
       stroke-linecap: round;
     }
-    .pct {
-      position: relative;
-      font-size: ${ref('font-size-xs')};
-      font-weight: 600;
-      font-variant-numeric: tabular-nums;
-      color: ${ref('text')};
-      pointer-events: none;
-    }
-
+    /*
+     * 下载中只在球中央显示速度。
+     *
+     * 百分比不再用文字表达：环形弧长本身就能看出大概进度，
+     * 两行字挤在 64px 的球里反而都看不清。百分比仍写进 aria-label，读屏能听到。
+     */
     .speed {
       position: absolute;
-      left: 50%;
-      top: calc(100% + 4px);
-      transform: translateX(-50%);
-      padding: 1px 6px;
-      border-radius: 4px;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       white-space: nowrap;
-      font-size: ${ref('font-size-xs')};
+      font-size: ${ref('font-size-sm')};
+      font-weight: 600;
       font-variant-numeric: tabular-nums;
       color: ${ref('accent-hover')};
-      background: ${ref('bg-panel')};
-      border: 1px solid ${ref('border')};
       pointer-events: none;
     }
+    .speed[hidden] { display: none; }
 
     /* —— 面板 —— */
     #panel {
@@ -139,6 +135,11 @@ DOCK_TEMPLATE.innerHTML = `
       opacity: 1;
       transform: translate3d(0, 0, 0) scale(1);
     }
+    /* 拖动中必须关掉过渡：面板每帧都要跟着球走，
+       若还走 160ms 过渡就会一直落后于手，看起来像「鬼畜乱飘」 */
+    :host(.is-dragging) #panel {
+      transition: none;
+    }
     #panel[hidden] { display: none; }
 
     /* 展开方向：由 draggable-panel 按「球相对视口中心」写入 data-open-dir，
@@ -158,9 +159,8 @@ DOCK_TEMPLATE.innerHTML = `
       <circle class="ring-track" cx="18" cy="18" r="16" fill="none" stroke-width="2.5" />
       <circle class="ring-bar" cx="18" cy="18" r="16" fill="none" stroke-width="2.5" />
     </svg>
-    <span class="pct" hidden></span>
+    <span class="speed" part="speed" hidden></span>
   </button>
-  <span class="speed" part="speed" hidden></span>
   <div id="panel" part="panel" role="region" aria-label="下载面板" hidden>
     <slot></slot>
   </div>
@@ -180,7 +180,6 @@ export class DockElement extends HTMLElement {
   #glyph: SVGElement | null = null;
   #ring: SVGElement | null = null;
   #ringBar: SVGElement | null = null;
-  #percentText: HTMLElement | null = null;
   #speedText: HTMLElement | null = null;
   #lastNotified: boolean | null = null;
   #dragger: DraggablePanelHandle | null = null;
@@ -228,43 +227,16 @@ export class DockElement extends HTMLElement {
   /** 当前是拖动后的点击尾巴就忽略：拖动松手时浏览器会补发一次 click */
   #lastDragEndAt = 0;
 
-  /** 拖动开始时记下球与面板的位置，用于让面板按相同位移跟随 */
-  #dragOrigin: { fab: Point; panel: Point } | null = null;
-
-  #handleDragStart = (): void => {
-    const shell = this.#panel;
-    const fab = this.#fab;
-    if (!shell || !fab || shell.hidden) {
-      this.#dragOrigin = null;
-      return;
-    }
-    const fabRect = fab.getBoundingClientRect();
-    this.#dragOrigin = {
-      fab: { left: fabRect.left, top: fabRect.top },
-      panel: { left: shell.offsetLeft, top: shell.offsetTop },
-    };
-  };
-
   /**
-   * 拖动中让面板跟随。
+   * 松手后重算面板位置。
    *
-   * 面板是独立定位的（位置由 #placePanel 算），拖动期间不更新就会「漂在原地」：
-   * 球在动、面板不动，看起来像两块东西分家了。这里按相同位移推 transform，
-   * 松手后再由 #placePanel 精确落位 —— 拖动中不读布局，避免每帧强制重排。
+   * 拖动期间**不要**给面板额外设 transform：dock 拖动时带 transform，
+   * 它本身就成了 fixed 面板的 containing block，面板会自动跟着走；
+   * 再叠一份 transform 会让位移翻倍（表现为「鬼畜乱飘」）。
    */
-  #handleDragMove = (pos: Point): void => {
-    const origin = this.#dragOrigin;
-    const shell = this.#panel;
-    if (!origin || !shell) return;
-    const dx = pos.left - origin.fab.left;
-    const dy = pos.top - origin.fab.top;
-    shell.style.transform = `translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0)`;
-  };
-
   #handleDragEnd = (): void => {
     this.#lastDragEndAt = Date.now();
-    this.#dragOrigin = null;
-    // 清掉跟随用的 transform，交给 #placePanel 精确落位
+    // 跟随期间可能残留过 transform，这里清掉，交给 #placePanel 精确落位
     if (this.#panel) this.#panel.style.transform = '';
     this.#placePanel();
   };
@@ -297,7 +269,6 @@ export class DockElement extends HTMLElement {
     this.#glyph = root.querySelector('.glyph') as SVGElement | null;
     this.#ring = root.querySelector('.ring') as SVGElement | null;
     this.#ringBar = root.querySelector('.ring-bar') as SVGElement | null;
-    this.#percentText = root.querySelector('.pct') as HTMLElement | null;
     this.#speedText = root.querySelector('.speed') as HTMLElement | null;
   }
 
@@ -319,8 +290,6 @@ export class DockElement extends HTMLElement {
         this.dispatchEvent(new CustomEvent<Point>(eventName('dock-move'), { bubbles: true, composed: true, detail: pos }));
       },
       clamp: (pos) => this.#clamp(pos),
-      onDragStart: () => this.#handleDragStart(),
-      onDragMove: (pos) => this.#handleDragMove(pos),
       onDragEnd: () => this.#handleDragEnd(),
     });
     this.#dragger.restore();
@@ -391,7 +360,7 @@ export class DockElement extends HTMLElement {
 
   /** 某个形态下的有效盒子（用于夹取） */
   #boxOf(form: PanelForm): { width: number; height: number } {
-    const fabSize = this.#fab?.offsetWidth || 48;
+    const fabSize = this.#fab?.offsetWidth || 64;
     if (form === 'collapsed') return { width: fabSize, height: fabSize };
     return {
       width: this.#panel?.offsetWidth || FALLBACK_PANEL_WIDTH,
@@ -419,13 +388,9 @@ export class DockElement extends HTMLElement {
     if (this.#panel) this.#panel.hidden = !isOpen;
     if (this.#fab) this.#fab.setAttribute('aria-expanded', String(isOpen));
 
-    // 空闲显示图标，下载中显示环 + 百分比：三个元素互斥，只留一个可见
+    // 空闲显示图标，下载中显示环 + 中央速度：三者互斥，只留一个可见
     if (this.#glyph) this.#glyph.toggleAttribute('hidden', downloading);
     if (this.#ring) this.#ring.toggleAttribute('hidden', !downloading);
-    if (this.#percentText) {
-      this.#percentText.hidden = !downloading;
-      this.#percentText.textContent = `${percent}%`;
-    }
     if (this.#speedText) {
       this.#speedText.hidden = !downloading || !speedLabel;
       this.#speedText.textContent = speedLabel;

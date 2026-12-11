@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            Nexus Mods Downloader
 // @namespace       https://github.com/EIGHTfs/Userscript-nexusmods-downloader
-// @version         0.1.0
+// @version         0.1.1
 // @description     按 mod 建文件夹归档文件与图片，支持 aria2 远程下载、断点续传与已下载标记。
 // @description:en  Per-mod folders for files and images, aria2 remote downloads, resumable transfers and downloaded markers for Nexus Mods.
 // @license         MIT
@@ -278,7 +278,7 @@
 		"pad": "12px",
 		"panel-width": "440px",
 		"panel-max-height": "calc(100vh - 24px)",
-		"fab-size": "48px",
+		"fab-size": "64px",
 		"role-member-fg": "#d8d8dd",
 		"role-member-border": "rgba(255, 255, 255, 0.28)",
 		"role-member-bg": "rgba(255, 255, 255, 0.06)",
@@ -382,30 +382,26 @@
       transition: stroke-dashoffset 0.35s ease;
       stroke-linecap: round;
     }
-    .pct {
-      position: relative;
-      font-size: ${ref("font-size-xs")};
-      font-weight: 600;
-      font-variant-numeric: tabular-nums;
-      color: ${ref("text")};
-      pointer-events: none;
-    }
-
+    /*
+     * 下载中只在球中央显示速度。
+     *
+     * 百分比不再用文字表达：环形弧长本身就能看出大概进度，
+     * 两行字挤在 64px 的球里反而都看不清。百分比仍写进 aria-label，读屏能听到。
+     */
     .speed {
       position: absolute;
-      left: 50%;
-      top: calc(100% + 4px);
-      transform: translateX(-50%);
-      padding: 1px 6px;
-      border-radius: 4px;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       white-space: nowrap;
-      font-size: ${ref("font-size-xs")};
+      font-size: ${ref("font-size-sm")};
+      font-weight: 600;
       font-variant-numeric: tabular-nums;
       color: ${ref("accent-hover")};
-      background: ${ref("bg-panel")};
-      border: 1px solid ${ref("border")};
       pointer-events: none;
     }
+    .speed[hidden] { display: none; }
 
     /* —— 面板 —— */
     #panel {
@@ -438,6 +434,11 @@
       opacity: 1;
       transform: translate3d(0, 0, 0) scale(1);
     }
+    /* 拖动中必须关掉过渡：面板每帧都要跟着球走，
+       若还走 160ms 过渡就会一直落后于手，看起来像「鬼畜乱飘」 */
+    :host(.is-dragging) #panel {
+      transition: none;
+    }
     #panel[hidden] { display: none; }
 
     /* 展开方向：由 draggable-panel 按「球相对视口中心」写入 data-open-dir，
@@ -457,9 +458,8 @@
       <circle class="ring-track" cx="18" cy="18" r="16" fill="none" stroke-width="2.5" />
       <circle class="ring-bar" cx="18" cy="18" r="16" fill="none" stroke-width="2.5" />
     </svg>
-    <span class="pct" hidden></span>
+    <span class="speed" part="speed" hidden></span>
   </button>
-  <span class="speed" part="speed" hidden></span>
   <div id="panel" part="panel" role="region" aria-label="下载面板" hidden>
     <slot></slot>
   </div>
@@ -479,7 +479,6 @@
 		#glyph = null;
 		#ring = null;
 		#ringBar = null;
-		#percentText = null;
 		#speedText = null;
 		#lastNotified = null;
 		#dragger = null;
@@ -506,37 +505,8 @@
 			this.#placePanel();
 		};
 		#lastDragEndAt = 0;
-		#dragOrigin = null;
-		#handleDragStart = () => {
-			const shell = this.#panel;
-			const fab = this.#fab;
-			if (!shell || !fab || shell.hidden) {
-				this.#dragOrigin = null;
-				return;
-			}
-			const fabRect = fab.getBoundingClientRect();
-			this.#dragOrigin = {
-				fab: {
-					left: fabRect.left,
-					top: fabRect.top
-				},
-				panel: {
-					left: shell.offsetLeft,
-					top: shell.offsetTop
-				}
-			};
-		};
-		#handleDragMove = (pos) => {
-			const origin = this.#dragOrigin;
-			const shell = this.#panel;
-			if (!origin || !shell) return;
-			const dx = pos.left - origin.fab.left;
-			const dy = pos.top - origin.fab.top;
-			shell.style.transform = `translate3d(${Math.round(dx)}px, ${Math.round(dy)}px, 0)`;
-		};
 		#handleDragEnd = () => {
 			this.#lastDragEndAt = Date.now();
-			this.#dragOrigin = null;
 			if (this.#panel) this.#panel.style.transform = "";
 			this.#placePanel();
 		};
@@ -558,7 +528,6 @@
 			this.#glyph = root.querySelector(".glyph");
 			this.#ring = root.querySelector(".ring");
 			this.#ringBar = root.querySelector(".ring-bar");
-			this.#percentText = root.querySelector(".pct");
 			this.#speedText = root.querySelector(".speed");
 		}
 		connectedCallback() {
@@ -584,8 +553,6 @@
 					}));
 				},
 				clamp: (pos) => this.#clamp(pos),
-				onDragStart: () => this.#handleDragStart(),
-				onDragMove: (pos) => this.#handleDragMove(pos),
 				onDragEnd: () => this.#handleDragEnd()
 			});
 			this.#dragger.restore();
@@ -639,7 +606,7 @@
 			this.#dragger?.restore();
 		}
 		#boxOf(form) {
-			const fabSize = this.#fab?.offsetWidth || 48;
+			const fabSize = this.#fab?.offsetWidth || 64;
 			if (form === "collapsed") return {
 				width: fabSize,
 				height: fabSize
@@ -661,10 +628,6 @@
 			if (this.#fab) this.#fab.setAttribute("aria-expanded", String(isOpen));
 			if (this.#glyph) this.#glyph.toggleAttribute("hidden", downloading);
 			if (this.#ring) this.#ring.toggleAttribute("hidden", !downloading);
-			if (this.#percentText) {
-				this.#percentText.hidden = !downloading;
-				this.#percentText.textContent = `${percent}%`;
-			}
 			if (this.#speedText) {
 				this.#speedText.hidden = !downloading || !speedLabel;
 				this.#speedText.textContent = speedLabel;
