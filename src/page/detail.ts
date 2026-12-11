@@ -1,4 +1,5 @@
 import { archiveFolderPath } from '../core/archive';
+import { splitIntoBatches } from '../core/batch';
 import { tag, scopedId } from '../core/brand';
 import { loadDownloaded, markDownloaded } from '../core/downloaded';
 import { EVENTS } from '../core/events';
@@ -645,6 +646,55 @@ export async function mountDetailPanel(
     panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${imagesFolder}` : '图片下载失败', saved ? 'ok' : 'error');
   }
 
+  /**
+   * 图片 → aria2：分批投递，批间更新「已发 M/N」。
+   *
+   * 分批不是可选项：一次把几十张塞进队列，aria2 的待下载列表与进度回显会一起被压垮，
+   * 出错时也分不清是哪一张。批与批之间让出一拍，队列才跟得上。
+   */
+  async function sendImagesToAria2(): Promise<void> {
+    if (!aria2Sender) {
+      panel.setStatus('先在设置里填 aria2 地址', 'error');
+      return;
+    }
+    if (aria2State !== 'ready') {
+      panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+      return;
+    }
+    const urls = collectImageUrls({ pictureUrl, limit: imageBatchLimit() });
+    if (!urls.length) {
+      panel.setStatus('这个 mod 没找到可下载的图片', 'error');
+      return;
+    }
+
+    // 图片统一进 images 子目录，与浏览器通道的落点保持一致
+    const root = settings.archiveRoot.trim().replace(/\/+$/, '');
+    const dir = root ? `${root}/${folderPrefix}/images` : undefined;
+
+    const batches = splitIntoBatches(urls, imageBatchLimit());
+    let sent = 0;
+    for (let index = 0; index < batches.length; index += 1) {
+      panel.setStatus(`发送图片 ${sent}/${urls.length}…`);
+      for (const url of batches[index]) {
+        try {
+          await aria2Sender.send({ url, dir, out: imageFileName(url, sent) });
+          // 发送成功才计数：失败的那张下次还能重投
+          sent += 1;
+        } catch (error) {
+          panel.setStatus(`第 ${sent + 1} 张发送失败：${describeError(error)}`, 'error');
+        }
+      }
+      if (index < batches.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
+
+    panel.setStatus(
+      `已交给 aria2 ${sent}/${urls.length} 张图片${dir ? `（${dir}）` : ''}`,
+      sent === urls.length ? 'ok' : 'error',
+    );
+  }
+
   async function handleTool(tool: ToolAction | 'settings'): Promise<void> {
     switch (tool) {
       case 'refresh':
@@ -663,7 +713,7 @@ export async function mountDetailPanel(
         await pickRoot();
         return;
       case 'images-aria2':
-        panel.setStatus('图片→aria2 在 aria2 编排完成后开放', 'error');
+        await sendImagesToAria2();
         return;
       default:
         // settings 交给外层（入口层才知道设置面板放在哪）

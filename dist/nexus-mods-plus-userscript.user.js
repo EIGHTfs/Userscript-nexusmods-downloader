@@ -1165,6 +1165,12 @@
 		const game = String(gameName ?? "").trim() ? sanitizeFolderName(gameName, "") : "";
 		return game ? `${game}/${mod}` : mod;
 	}
+	function splitIntoBatches(items, size) {
+		const batchSize = Math.max(1, Math.floor(size) || 1);
+		const batches = [];
+		for (let index = 0; index < items.length; index += batchSize) batches.push(items.slice(index, index + batchSize));
+		return batches;
+	}
 	var DOWNLOADED_KEY = "downloaded";
 	var DOWNLOADED_MAX = 3e3;
 	function loadDownloaded() {
@@ -3218,6 +3224,43 @@
 			}
 			panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${imagesFolder}` : "图片下载失败", saved ? "ok" : "error");
 		}
+		async function sendImagesToAria2() {
+			if (!aria2Sender) {
+				panel.setStatus("先在设置里填 aria2 地址", "error");
+				return;
+			}
+			if (aria2State !== "ready") {
+				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+				return;
+			}
+			const urls = collectImageUrls({
+				pictureUrl,
+				limit: imageBatchLimit()
+			});
+			if (!urls.length) {
+				panel.setStatus("这个 mod 没找到可下载的图片", "error");
+				return;
+			}
+			const root = settings.archiveRoot.trim().replace(/\/+$/, "");
+			const dir = root ? `${root}/${folderPrefix}/images` : void 0;
+			const batches = splitIntoBatches(urls, imageBatchLimit());
+			let sent = 0;
+			for (let index = 0; index < batches.length; index += 1) {
+				panel.setStatus(`发送图片 ${sent}/${urls.length}…`);
+				for (const url of batches[index]) try {
+					await aria2Sender.send({
+						url,
+						dir,
+						out: imageFileName(url, sent)
+					});
+					sent += 1;
+				} catch (error) {
+					panel.setStatus(`第 ${sent + 1} 张发送失败：${describeError(error)}`, "error");
+				}
+				if (index < batches.length - 1) await new Promise((resolve) => setTimeout(resolve, 300));
+			}
+			panel.setStatus(`已交给 aria2 ${sent}/${urls.length} 张图片${dir ? `（${dir}）` : ""}`, sent === urls.length ? "ok" : "error");
+		}
 		async function handleTool(tool) {
 			switch (tool) {
 				case "refresh":
@@ -3235,7 +3278,7 @@
 					await pickRoot();
 					return;
 				case "images-aria2":
-					panel.setStatus("图片→aria2 在 aria2 编排完成后开放", "error");
+					await sendImagesToAria2();
 					return;
 				default: return;
 			}
