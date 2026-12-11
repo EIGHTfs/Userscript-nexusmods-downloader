@@ -6,9 +6,10 @@ import { sanitizeFileName } from '../core/filename';
 import { extensionOf, fileNameFromUrl } from '../core/url';
 import { formatBytes, formatSpeed, percentOf } from '../core/format';
 import { SpeedMeter, formatSourceLabel } from '../core/speed-meter';
-import { imageBatchLimit, loadSettings } from '../core/settings';
+import { imageBatchLimit, aria2Connections, loadSettings, type Settings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
-import { ping } from '../channel/aria2-tasks';
+import { createSender, type Aria2SenderLike } from '../channel/aria2-send';
+import { type Aria2Task, ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadToFolder } from '../channel/browser';
 import { downloadWithoutArchive } from '../channel/fallback';
 import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
@@ -43,6 +44,12 @@ export interface DetailDeps {
     plan: DownloadPlan,
     hooks: { onProgress?: (done: number, total: number) => void },
   ) => Promise<DownloadResult>;
+  /** aria2 发送器：默认按设置创建；测试可注入假实现 */
+  aria2Sender?: Aria2SenderLike | null;
+  /** 设置快照：默认从存储读；测试直接给，省去准备 GM 存储 */
+  settings?: Settings;
+  /** aria2 是否已连上：给了就跳过真实探测（测试用） */
+  aria2Ready?: boolean;
   href?: string;
 }
 
@@ -163,12 +170,36 @@ export async function mountDetailPanel(
   panel.setSummary('正在读取文件列表…');
   panel.setAccount(pickViewerName());
 
-  const settings = loadSettings();
+  const settings = deps.settings ?? loadSettings();
   // 没配 aria2 → 不显示按钮；配了但还没探测完 → 先置灰，避免用户点了才报错
   let aria2State: Aria2State = settings.aria2Url ? 'offline' : 'hidden';
   panel.setAria2Ready(false);
 
-  if (settings.aria2Url) {
+  /** aria2 发送器；没配地址就不创建，按钮也不会出现 */
+  const aria2Sender: Aria2SenderLike | null =
+    deps.aria2Sender !== undefined
+      ? deps.aria2Sender
+      : settings.aria2Url
+        ? createSender(
+            createGmPost(),
+            { url: settings.aria2Url, token: settings.aria2Token },
+            { connections: aria2Connections() },
+          )
+        : null;
+
+  /**
+   * 文件 → 进行中的 aria2 任务。
+   *
+   * 防重复必须按文件判、不能按 gid：同一个文件能拿到多个 gid，
+   * 两条轮询会抢同一行进度条，总进度还会被先完成的那条提前摘掉。
+   */
+  const aria2Tasks = new Map<string, { gid: string; stop: () => void }>();
+
+  if (deps.aria2Ready !== undefined) {
+    // 测试或其他调用方已经知道连通性时，没必要再发一次真实请求
+    aria2State = deps.aria2Ready ? 'ready' : 'offline';
+    panel.setAria2Ready(deps.aria2Ready);
+  } else if (settings.aria2Url) {
     void probeAria2(settings.aria2Url, settings.aria2Token).then((reachable) => {
       aria2State = reachable ? 'ready' : 'offline';
       panel.setAria2Ready(reachable);
@@ -455,6 +486,98 @@ export async function mountDetailPanel(
     }
   }
 
+  /**
+   * aria2 任务收尾：摘登记、写已下载、点亮行、清总进度 —— 全部只在这里。
+   *
+   * 这几件事分散在发送与轮询两处各写一遍，必然漏掉一两个，
+   * 表现就是「下完了徽章不亮」或「总进度条不消失」。
+   */
+  function finishAria2(
+    file: ModFileEntry,
+    row: FileRowElement | undefined,
+    outcome: { ok: boolean; message: string },
+  ): void {
+    const entry = aria2Tasks.get(file.fileId);
+    if (entry) {
+      entry.stop();
+      aria2Tasks.delete(file.fileId);
+    }
+    untrackTask(file.fileId);
+
+    if (outcome.ok) {
+      markDownloaded(file.fileId);
+      row?.setAttribute('state', 'done');
+      renderRows(currentFiles);
+    } else {
+      row?.setAttribute('state', 'error');
+    }
+    panel.setStatus(outcome.message, outcome.ok ? 'ok' : 'error');
+  }
+
+  /**
+   * 把单个文件交给 aria2 下载。
+   *
+   * 两道判重都在发送前：已完整下载过的不发（aria2 会立刻判完成，只白刷状态行）；
+   * 同一文件已在跑的不发（多一个 gid = 多一条轮询抢同一行进度）。
+   */
+  async function startAria2Task(file: ModFileEntry, row: FileRowElement | undefined): Promise<void> {
+    if (!aria2Sender) {
+      panel.setStatus('先在设置里填 aria2 地址', 'error');
+      return;
+    }
+    if (aria2State !== 'ready') {
+      panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+      return;
+    }
+    if (loadDownloaded()[file.fileId]) {
+      panel.setStatus(`已下载过：${file.name}，未重复发送`, 'info');
+      return;
+    }
+    const running = aria2Tasks.get(file.fileId);
+    if (running) {
+      panel.setStatus(`已在 aria2 下载中（gid ${running.gid}），未重复发送`, 'info');
+      return;
+    }
+
+    row?.setAttribute('state', 'downloading');
+    row?.setProgress(0, '发送中…');
+    panel.setStatus('正在获取下载地址…');
+
+    try {
+      const url = await resolveDownloadUrl(
+        { fetchImpl: deps.fetchImpl },
+        { domain: context.domain, modId: context.modId, fileId: file.fileId, gameId },
+      );
+      const fileName = buildFileName(file, url);
+      // aria2 的 dir 必须是绝对路径；没配就交给它自己的 --dir，别传相对路径
+      const root = settings.archiveRoot.trim().replace(/\/+$/, '');
+      const dir = root ? `${root}/${folderPrefix}` : undefined;
+
+      const gid = await aria2Sender.send({ url, dir, out: fileName });
+      const handle = aria2Sender.watch(gid, (task: Aria2Task) => {
+        if (task.status === 'complete') {
+          finishAria2(file, row, { ok: true, message: `aria2 已完成：${fileName}` });
+          return;
+        }
+        if (task.status === 'error' || task.status === 'removed') {
+          finishAria2(file, row, { ok: false, message: `aria2 中断：${task.errorMessage || task.status}` });
+          return;
+        }
+        const percent = percentOf(task.completedLength, task.totalLength);
+        row?.setProgress(
+          percent,
+          `${formatBytes(task.completedLength)} / ${formatBytes(task.totalLength)} · ${percent}%`,
+        );
+        // 来源标成 aria2：与浏览器通道共用同一张总进度表，界面上能分清谁在下
+        trackTask(file.fileId, task.completedLength, task.totalLength, 'aria2');
+      });
+      aria2Tasks.set(file.fileId, { gid, stop: handle.stop });
+      panel.setStatus(`已交给 aria2（gid ${gid}）`, 'ok');
+    } catch (error) {
+      finishAria2(file, row, { ok: false, message: describeError(error) });
+    }
+  }
+
   /** 图片批量：逐张下载到 mod 目录下的 images/，一张一张汇报进度 */
   async function downloadImages(): Promise<void> {
     if (archiveChannel !== 'fsa') {
@@ -530,8 +653,7 @@ export async function mountDetailPanel(
     if (!file) return;
     const row = panel.rowOf(file.fileId);
     if (detail.channel === 'aria2') {
-      // aria2 编排在下一批接进来；这一版先明确告知，不假装成功
-      panel.setStatus('aria2 发送尚未接好（当前版本请用「一键下载」）', 'error');
+      void startAria2Task(file, row);
       return;
     }
     void startDownload(file, row);

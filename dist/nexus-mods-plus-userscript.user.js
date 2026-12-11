@@ -657,6 +657,80 @@
 		const matched = /\.([A-Za-z0-9]{1,8})$/.exec(leaf);
 		return matched ? `.${matched[1].toLowerCase()}` : "";
 	}
+	var TASK_KEYS = [
+		"gid",
+		"status",
+		"files",
+		"completedLength",
+		"totalLength",
+		"downloadSpeed",
+		"errorCode",
+		"errorMessage"
+	];
+	function toNumber$1(value) {
+		const parsed = typeof value === "number" ? value : Number.parseInt(String(value ?? ""), 10);
+		return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+	}
+	function parseTask(raw) {
+		const record = raw;
+		if (!record || typeof record.gid !== "string") return null;
+		const files = (Array.isArray(record.files) ? record.files : []).map((entry) => {
+			const file = entry ?? {};
+			const firstUri = (Array.isArray(file.uris) ? file.uris : [])[0] ?? {};
+			return {
+				path: String(file.path ?? ""),
+				uri: String(firstUri.uri ?? ""),
+				length: file.length === void 0 ? void 0 : String(file.length)
+			};
+		});
+		return {
+			gid: record.gid,
+			status: String(record.status ?? ""),
+			completedLength: toNumber$1(record.completedLength),
+			totalLength: toNumber$1(record.totalLength),
+			downloadSpeed: toNumber$1(record.downloadSpeed),
+			files,
+			errorCode: record.errorCode === void 0 ? void 0 : String(record.errorCode),
+			errorMessage: record.errorMessage === void 0 ? void 0 : String(record.errorMessage)
+		};
+	}
+	function normalizeOut(out) {
+		const name = String(out ?? "").trim();
+		if (!name) return void 0;
+		return /\.[A-Za-z0-9]{1,8}$/.test(name) ? name : void 0;
+	}
+	function isAbsolutePath(input) {
+		const path = String(input ?? "").trim();
+		if (!path) return false;
+		return path.startsWith("/") || /^[A-Za-z]:[\\/]/.test(path);
+	}
+	function buildSendOptions(options) {
+		const aria2Options = {};
+		const dir = String(options.dir ?? "").trim();
+		if (dir && isAbsolutePath(dir)) aria2Options.dir = dir.replace(/\/+$/, "");
+		const out = normalizeOut(options.out);
+		if (out) aria2Options.out = out;
+		const connections = Number(options.connections);
+		if (Number.isFinite(connections) && connections >= 1) aria2Options["max-connection-per-server"] = String(Math.trunc(connections));
+		return aria2Options;
+	}
+	async function addUri(post, config, options) {
+		if (!options.url) throw new Error("没有可下载的地址");
+		const result = await callRpc(post, config, "aria2.addUri", [[options.url], buildSendOptions(options)]);
+		const gid = typeof result === "string" ? result : "";
+		if (!gid) throw new Error("aria2 没有返回任务 id");
+		return gid;
+	}
+	async function tellStatus(post, config, gid) {
+		try {
+			return parseTask(await callRpc(post, config, "aria2.tellStatus", [gid, TASK_KEYS]));
+		} catch {
+			return null;
+		}
+	}
+	async function removeTask(post, config, gid) {
+		await callRpc(post, config, "aria2.remove", [gid]);
+	}
 	async function ping(post, config) {
 		const result = await callRpc(post, config, "aria2.getVersion");
 		return String(result?.version ?? "unknown");
@@ -725,6 +799,9 @@
 		const parsed = typeof value === "number" ? value : Number.parseInt(String(value ?? ""), 10);
 		if (!Number.isFinite(parsed)) return fallback;
 		return Math.min(max, Math.max(min, Math.trunc(parsed)));
+	}
+	function aria2Connections() {
+		return normalizeInteger(loadSettings().aria2Connections, DEFAULT_SETTINGS.aria2Connections, 1, 16);
 	}
 	function imageBatchLimit() {
 		return normalizeInteger(loadSettings().imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50);
@@ -1175,6 +1252,62 @@
 		if (aria2) return `${aria2} aria2`;
 		if (browser) return `${browser} 浏览器`;
 		return "";
+	}
+	var GONE_THRESHOLD = 3;
+	function createSender(post, config, options = {}) {
+		const connections = options.connections;
+		const intervalMs = Math.max(200, options.intervalMs ?? 1e3);
+		return {
+			async send(request) {
+				return addUri(post, config, {
+					url: request.url,
+					dir: request.dir,
+					out: request.out,
+					connections
+				});
+			},
+			watch(gid, onUpdate) {
+				let stopped = false;
+				let missingCount = 0;
+				let timer = null;
+				const stop = () => {
+					if (stopped) return;
+					stopped = true;
+					if (timer !== null) clearInterval(timer);
+					timer = null;
+				};
+				const tick = async () => {
+					if (stopped) return;
+					const task = await tellStatus(post, config, gid);
+					if (stopped) return;
+					if (!task) {
+						missingCount += 1;
+						if (missingCount >= GONE_THRESHOLD) {
+							stop();
+							onUpdate({
+								gid,
+								status: "removed",
+								completedLength: 0,
+								totalLength: 0,
+								downloadSpeed: 0,
+								files: [],
+								errorMessage: "任务已从 aria2 消失（可能被删除或 aria2 重启）"
+							});
+						}
+						return;
+					}
+					missingCount = 0;
+					onUpdate(task);
+					if (task.status === "complete" || task.status === "error" || task.status === "removed") stop();
+				};
+				timer = setInterval(() => void tick(), intervalMs);
+				tick();
+				return { stop };
+			},
+			async remove(gid) {
+				await removeTask(post, config, gid);
+			}
+		};
 	}
 	var DEFAULT_SEGMENT_BYTES = 4194304;
 	var MIN_SEGMENT_BYTES = 1048576;
@@ -2593,10 +2726,18 @@
 		let rootExpired = false;
 		panel.setSummary("正在读取文件列表…");
 		panel.setAccount(pickViewerName());
-		const settings = loadSettings();
+		const settings = deps.settings ?? loadSettings();
 		let aria2State = settings.aria2Url ? "offline" : "hidden";
 		panel.setAria2Ready(false);
-		if (settings.aria2Url) probeAria2(settings.aria2Url, settings.aria2Token).then((reachable) => {
+		const aria2Sender = deps.aria2Sender !== void 0 ? deps.aria2Sender : settings.aria2Url ? createSender(createGmPost(), {
+			url: settings.aria2Url,
+			token: settings.aria2Token
+		}, { connections: aria2Connections() }) : null;
+		const aria2Tasks = new Map();
+		if (deps.aria2Ready !== void 0) {
+			aria2State = deps.aria2Ready ? "ready" : "offline";
+			panel.setAria2Ready(deps.aria2Ready);
+		} else if (settings.aria2Url) probeAria2(settings.aria2Url, settings.aria2Token).then((reachable) => {
 			aria2State = reachable ? "ready" : "offline";
 			panel.setAria2Ready(reachable);
 			if (currentFiles.length) renderRows(currentFiles);
@@ -2833,6 +2974,87 @@
 				panel.setStatus(describeError(error), "error");
 			}
 		}
+		function finishAria2(file, row, outcome) {
+			const entry = aria2Tasks.get(file.fileId);
+			if (entry) {
+				entry.stop();
+				aria2Tasks.delete(file.fileId);
+			}
+			untrackTask(file.fileId);
+			if (outcome.ok) {
+				markDownloaded(file.fileId);
+				row?.setAttribute("state", "done");
+				renderRows(currentFiles);
+			} else row?.setAttribute("state", "error");
+			panel.setStatus(outcome.message, outcome.ok ? "ok" : "error");
+		}
+		async function startAria2Task(file, row) {
+			if (!aria2Sender) {
+				panel.setStatus("先在设置里填 aria2 地址", "error");
+				return;
+			}
+			if (aria2State !== "ready") {
+				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+				return;
+			}
+			if (loadDownloaded()[file.fileId]) {
+				panel.setStatus(`已下载过：${file.name}，未重复发送`, "info");
+				return;
+			}
+			const running = aria2Tasks.get(file.fileId);
+			if (running) {
+				panel.setStatus(`已在 aria2 下载中（gid ${running.gid}），未重复发送`, "info");
+				return;
+			}
+			row?.setAttribute("state", "downloading");
+			row?.setProgress(0, "发送中…");
+			panel.setStatus("正在获取下载地址…");
+			try {
+				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
+					domain: context.domain,
+					modId: context.modId,
+					fileId: file.fileId,
+					gameId
+				});
+				const fileName = buildFileName(file, url);
+				const root = settings.archiveRoot.trim().replace(/\/+$/, "");
+				const dir = root ? `${root}/${folderPrefix}` : void 0;
+				const gid = await aria2Sender.send({
+					url,
+					dir,
+					out: fileName
+				});
+				const handle = aria2Sender.watch(gid, (task) => {
+					if (task.status === "complete") {
+						finishAria2(file, row, {
+							ok: true,
+							message: `aria2 已完成：${fileName}`
+						});
+						return;
+					}
+					if (task.status === "error" || task.status === "removed") {
+						finishAria2(file, row, {
+							ok: false,
+							message: `aria2 中断：${task.errorMessage || task.status}`
+						});
+						return;
+					}
+					const percent = percentOf(task.completedLength, task.totalLength);
+					row?.setProgress(percent, `${formatBytes(task.completedLength)} / ${formatBytes(task.totalLength)} · ${percent}%`);
+					trackTask(file.fileId, task.completedLength, task.totalLength, "aria2");
+				});
+				aria2Tasks.set(file.fileId, {
+					gid,
+					stop: handle.stop
+				});
+				panel.setStatus(`已交给 aria2（gid ${gid}）`, "ok");
+			} catch (error) {
+				finishAria2(file, row, {
+					ok: false,
+					message: describeError(error)
+				});
+			}
+		}
 		async function downloadImages() {
 			if (archiveChannel !== "fsa") {
 				panel.setStatus("当前环境不支持归档目录，图片批量暂不可用", "error");
@@ -2897,7 +3119,7 @@
 			if (!file) return;
 			const row = panel.rowOf(file.fileId);
 			if (detail.channel === "aria2") {
-				panel.setStatus("aria2 发送尚未接好（当前版本请用「一键下载」）", "error");
+				startAria2Task(file, row);
 				return;
 			}
 			startDownload(file, row);
