@@ -3640,6 +3640,12 @@
 			panel
 		};
 	}
+	function routeKey(context) {
+		if (!context) return "none";
+		if (context.mode === "detail") return `detail:${context.domain}:${context.modId}`;
+		if (context.mode === "collection") return `collection:${context.domain}:${context.collectionSlug}`;
+		return `${context.mode}:${context.domain}`;
+	}
 	var REVEAL_KEYFRAMES = `nmd-defined-reveal`;
 	var GUARD_CSS = `
   ${tag("dock")}:not(:defined) {
@@ -3736,6 +3742,21 @@
 		});
 		return () => showSettings(true);
 	}
+	function mountPanelInto(dock) {
+		for (const child of Array.from(dock.children)) child.remove();
+		mountDetailPanel(dock).catch(() => void 0);
+	}
+	function watchRoute(dock) {
+		let lastKey = routeKey(parsePageContext(location.href));
+		const check = () => {
+			const nextKey = routeKey(parsePageContext(location.href));
+			if (nextKey === lastKey) return;
+			lastKey = nextKey;
+			mountPanelInto(dock);
+		};
+		window.addEventListener("popstate", check);
+		window.setInterval(check, 800);
+	}
 	function mountDock() {
 		if (!isNexusModsPage()) return;
 		if (document.querySelector(tag("dock"))) return;
@@ -3749,7 +3770,8 @@
 		});
 		document.documentElement.setAttribute(rootAttr("booted"), "1");
 		if (typeof GM_registerMenuCommand === "function") GM_registerMenuCommand("Nexus Mods 下载增强：设置", openSettings);
-		mountDetailPanel(dock).catch(() => void 0);
+		mountPanelInto(dock);
+		watchRoute(dock);
 	}
 	function boot() {
 		installTokens();

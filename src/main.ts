@@ -14,6 +14,8 @@ import type { DockElement } from './components/dock';
 import { type SettingsDraft, type SettingsElement } from './components/settings';
 import './components/settings';
 import { mountDetailPanel } from './page/detail';
+import { parsePageContext } from './page/context';
+import { ROUTE_POLL_MS, routeKey } from './page/route-key';
 import { installGuardStyle } from './ui/guard-style';
 import { installTokens } from './ui/tokens';
 
@@ -132,6 +134,38 @@ function bindSettingsPanel(dock: DockElement): () => void {
   return () => showSettings(true);
 }
 
+/**
+ * 把面板挂进悬浮球。
+ *
+ * 换页时先清掉旧面板：两套面板并存会同时响应工具栏事件、各自轮询 aria2，
+ * 表现为重复发送与进度乱跳。
+ */
+function mountPanelInto(dock: DockElement): void {
+  for (const child of Array.from(dock.children)) child.remove();
+  void mountDetailPanel(dock).catch(() => undefined);
+}
+
+/**
+ * 站内跳转监听。
+ *
+ * Next.js 换页走 history.pushState，而 pushState **不会触发 popstate**，
+ * 也没有跨版本可靠的路由事件；只能「popstate + 定时比对路由键」两条腿走路。
+ * 判定逻辑本身在 page/route-key 里，这里只负责在键变化时重挂。
+ */
+function watchRoute(dock: DockElement): void {
+  let lastKey = routeKey(parsePageContext(location.href));
+
+  const check = (): void => {
+    const nextKey = routeKey(parsePageContext(location.href));
+    if (nextKey === lastKey) return;
+    lastKey = nextKey;
+    mountPanelInto(dock);
+  };
+
+  window.addEventListener('popstate', check);
+  window.setInterval(check, ROUTE_POLL_MS);
+}
+
 function mountDock(): void {
   if (!isNexusModsPage()) return;
   if (document.querySelector(tag('dock'))) return;
@@ -156,7 +190,9 @@ function mountDock(): void {
   }
 
   // 详情页才挂面板；其它页面悬浮球单独存在（后续合集/历史页各接各的模块）
-  void mountDetailPanel(dock).catch(() => undefined);
+  mountPanelInto(dock);
+  // 站内跳转不刷新页面：订阅路由键变化，换页时重挂面板
+  watchRoute(dock);
 }
 
 function boot(): void {
