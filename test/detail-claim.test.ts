@@ -154,6 +154,45 @@ describe('刷新后认领活动任务', () => {
     expect(sender.stopped).toBeGreaterThan(0);
   });
 
+  it('探测晚于文件列表就绪时仍然认领（两个前置条件都满足才动手）', async () => {
+    const sender = makeSender();
+    let resolveProbe: (value: boolean) => void = () => undefined;
+    const probePending = new Promise<boolean>((resolve) => {
+      resolveProbe = resolve;
+    });
+
+    const container = document.createElement('div');
+    document.body.append(container);
+    const controller = await mountDetailPanel(container, {
+      gqlTransport: makeTransport(),
+      settings: {
+        archiveRoot: '/archive',
+        autoArchive: true,
+        aria2Url: 'http://aria2.test:6800/jsonrpc',
+        aria2Token: '',
+        aria2Connections: 8,
+        imageBatchLimit: 20,
+      },
+      // 不给 aria2Ready，而是注入一个可控的探测：模拟「列表已就绪、探测还没回来」
+      probeAria2: () => probePending,
+      aria2Sender: sender as unknown as Aria2SenderLike,
+      listActiveTasks: async () => [
+        taskOf(`https://files.nexus-cdn.com/5577/${MOD_ID}/${encodeURIComponent(CDN_NAME)}?md5=x`),
+      ],
+      href: `https://www.nexusmods.com/testgame/mods/${MOD_ID}`,
+    });
+    if (!controller) throw new Error('面板未挂载');
+
+    // 列表已就绪但探测未完成：此刻不该认领（否则会因状态 offline 空跑并再也不重试）
+    expect(sender.watched).toEqual([]);
+
+    resolveProbe(true);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    // 探测成功后补上认领
+    expect(sender.watched).toEqual(['gid-active']);
+  });
+
   it('取活动任务失败时静默跳过，不影响文件列表显示', async () => {
     const sender = makeSender();
     const container = document.createElement('div');

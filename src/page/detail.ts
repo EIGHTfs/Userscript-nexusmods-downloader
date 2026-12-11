@@ -52,6 +52,8 @@ export interface DetailDeps {
   settings?: Settings;
   /** aria2 是否已连上：给了就跳过真实探测（测试用） */
   aria2Ready?: boolean;
+  /** aria2 连通性探测：默认走真实 RPC；测试可注入以控制时序 */
+  probeAria2?: () => Promise<boolean>;
   /** 取 aria2 当前活动任务：默认走真实 RPC；测试可注入 */
   listActiveTasks?: () => Promise<Aria2Task[]>;
   href?: string;
@@ -202,17 +204,40 @@ export async function mountDetailPanel(
    */
   const aria2Tasks = new Map<string, { gid: string; stop: () => void }>();
 
+  /**
+   * 认领需要两个前置条件同时满足：文件列表已就绪 + aria2 已连通。
+   *
+   * 这两个都是异步的（列表要请求接口、连通性要探测），谁先谁后不确定。
+   * 只在某一侧完成时认领，会出现「探测先回来→列表还空」或「列表先好→状态还是 offline」，
+   * 两种都会静默失败——所以用两个标记在两边各推一次。
+   */
+  let filesReady = false;
+  let aria2Connected = false;
+
+  function maybeClaimActiveTasks(): void {
+    if (!filesReady || !aria2Connected) return;
+    void claimActiveTasks();
+  }
+
   if (deps.aria2Ready !== undefined) {
     // 测试或其他调用方已经知道连通性时，没必要再发一次真实请求
     aria2State = deps.aria2Ready ? 'ready' : 'offline';
+    aria2Connected = deps.aria2Ready;
     panel.setAria2Ready(deps.aria2Ready);
+    maybeClaimActiveTasks();
   } else if (settings.aria2Url) {
-    void probeAria2(settings.aria2Url, settings.aria2Token).then((reachable) => {
+    const probe = deps.probeAria2 ?? (() => probeAria2(settings.aria2Url, settings.aria2Token));
+    void probe().then((reachable) => {
       aria2State = reachable ? 'ready' : 'offline';
+      aria2Connected = reachable;
       panel.setAria2Ready(reachable);
       // 探测结果回来再刷一遍行状态：首屏可能已经画好了
       if (currentFiles.length) renderRows(currentFiles);
-      if (!reachable) panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+      if (!reachable) {
+        panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+        return;
+      }
+      maybeClaimActiveTasks();
     });
   }
 
@@ -320,6 +345,9 @@ export async function mountDetailPanel(
       renderRows(currentFiles);
       syncAuthState();
       panel.setStatus('');
+      // 文件列表就绪：如果 aria2 也已经连通，这一刻就去认领在跑的任务
+      filesReady = true;
+      maybeClaimActiveTasks();
     } catch (error) {
       panel.setSummary('读取失败');
       panel.setStatus(describeError(error), 'error');
@@ -810,8 +838,7 @@ export async function mountDetailPanel(
   await reload();
   // 恢复上次授权的目录（不阻塞首屏：面板先显示文件列表，句柄在后台恢复）
   void restoreDirectory();
-  // 认领 aria2 里已经在跑的任务：刷新后进度要能接回来，且不能卡住首屏
-  void claimActiveTasks();
+  // 认领由 reload 与 aria2 探测两侧共同触发（见 maybeClaimActiveTasks），这里不再单独调用
   syncAuthState();
   return { reload, files: () => currentFiles, panel };
 }

@@ -3023,14 +3023,27 @@
 			token: settings.aria2Token
 		}, { connections: aria2Connections() }) : null;
 		const aria2Tasks = new Map();
+		let filesReady = false;
+		let aria2Connected = false;
+		function maybeClaimActiveTasks() {
+			if (!filesReady || !aria2Connected) return;
+			claimActiveTasks();
+		}
 		if (deps.aria2Ready !== void 0) {
 			aria2State = deps.aria2Ready ? "ready" : "offline";
+			aria2Connected = deps.aria2Ready;
 			panel.setAria2Ready(deps.aria2Ready);
-		} else if (settings.aria2Url) probeAria2(settings.aria2Url, settings.aria2Token).then((reachable) => {
+			maybeClaimActiveTasks();
+		} else if (settings.aria2Url) (deps.probeAria2 ?? (() => probeAria2(settings.aria2Url, settings.aria2Token)))().then((reachable) => {
 			aria2State = reachable ? "ready" : "offline";
+			aria2Connected = reachable;
 			panel.setAria2Ready(reachable);
 			if (currentFiles.length) renderRows(currentFiles);
-			if (!reachable) panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+			if (!reachable) {
+				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+				return;
+			}
+			maybeClaimActiveTasks();
 		});
 		function syncAuthState() {
 			panel.setAuthState({
@@ -3115,6 +3128,8 @@
 				renderRows(currentFiles);
 				syncAuthState();
 				panel.setStatus("");
+				filesReady = true;
+				maybeClaimActiveTasks();
 			} catch (error) {
 				panel.setSummary("读取失败");
 				panel.setStatus(describeError(error), "error");
@@ -3519,7 +3534,6 @@
 		});
 		await reload();
 		restoreDirectory();
-		claimActiveTasks();
 		syncAuthState();
 		return {
 			reload,
