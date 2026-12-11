@@ -246,6 +246,18 @@
 		"panel-width": "440px",
 		"panel-max-height": "calc(100vh - 24px)",
 		"fab-size": "48px",
+		"role-member-fg": "#d8d8dd",
+		"role-member-border": "rgba(255, 255, 255, 0.28)",
+		"role-member-bg": "rgba(255, 255, 255, 0.06)",
+		"role-supporter-fg": "#4db6ac",
+		"role-supporter-border": "rgba(77, 182, 172, 0.5)",
+		"role-supporter-bg": "rgba(77, 182, 172, 0.12)",
+		"role-premium-fg": "#a78bfa",
+		"role-premium-border": "rgba(167, 139, 250, 0.5)",
+		"role-premium-bg": "rgba(167, 139, 250, 0.14)",
+		"role-author-fg": "#60a5fa",
+		"role-author-border": "rgba(96, 165, 250, 0.5)",
+		"role-author-bg": "rgba(96, 165, 250, 0.12)",
 		"row-height": `64px`,
 		"list-min-height": `128px`,
 		"shadow-panel": "0 18px 44px rgba(0, 0, 0, 0.58)",
@@ -2040,7 +2052,27 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .account[data-login="yes"] { color: ${ref("success")}; border-color: ${ref("success")}; }
+    /* 身份四档配色：未登录保持中性；登录后按档位换前景/边框/底色 */
+    .account[data-role="member"] {
+      color: ${ref("role-member-fg")};
+      border-color: ${ref("role-member-border")};
+      background: ${ref("role-member-bg")};
+    }
+    .account[data-role="supporter"] {
+      color: ${ref("role-supporter-fg")};
+      border-color: ${ref("role-supporter-border")};
+      background: ${ref("role-supporter-bg")};
+    }
+    .account[data-role="premium"] {
+      color: ${ref("role-premium-fg")};
+      border-color: ${ref("role-premium-border")};
+      background: ${ref("role-premium-bg")};
+    }
+    .account[data-role="author"] {
+      color: ${ref("role-author-fg")};
+      border-color: ${ref("role-author-border")};
+      background: ${ref("role-author-bg")};
+    }
 
     .gear {
       flex: none;
@@ -2323,12 +2355,17 @@
 			if (tone === "info") this.#status.removeAttribute("data-tone");
 			else this.#status.setAttribute("data-tone", tone);
 		}
-		setAccount(name) {
+		setAccount(name, role = "member") {
 			if (!this.#account) return;
 			const text = String(name ?? "").trim();
 			this.#account.textContent = text || "未登录";
-			if (text) this.#account.setAttribute("data-login", "yes");
-			else this.#account.removeAttribute("data-login");
+			if (text) {
+				this.#account.setAttribute("data-login", "yes");
+				this.#account.setAttribute("data-role", role);
+			} else {
+				this.#account.removeAttribute("data-login");
+				this.#account.removeAttribute("data-role");
+			}
 		}
 		setAuthState(state) {
 			if (!this.#auth) return;
@@ -2698,6 +2735,22 @@
 		const text = (node.textContent ?? "").trim();
 		return title || text;
 	}
+	function pickViewerRoleText(root = document) {
+		return (root.querySelector(".user-profile-menu-role")?.textContent ?? "").trim();
+	}
+	function roleOf(roleText) {
+		const text = String(roleText ?? "").toLowerCase();
+		if (text.includes("premium")) return "premium";
+		if (text.includes("supporter")) return "supporter";
+		if (text.includes("author")) return "author";
+		return "member";
+	}
+	function pickViewer(root = document) {
+		return {
+			name: pickViewerName(root),
+			role: roleOf(pickViewerRoleText(root))
+		};
+	}
 	function buildFileName(file, resolvedUrl) {
 		const fromUrl = fileNameFromUrl(resolvedUrl);
 		if (/\.[A-Za-z0-9]{1,8}$/.test(fromUrl)) return sanitizeFileName(fromUrl, `file-${file.fileId}.zip`);
@@ -2756,7 +2809,8 @@
 		let rememberedHandle = null;
 		let rootExpired = false;
 		panel.setSummary("正在读取文件列表…");
-		panel.setAccount(pickViewerName());
+		const viewer = pickViewer();
+		panel.setAccount(viewer.name, viewer.role);
 		const settings = deps.settings ?? loadSettings();
 		let aria2State = settings.aria2Url ? "offline" : "hidden";
 		panel.setAria2Ready(false);

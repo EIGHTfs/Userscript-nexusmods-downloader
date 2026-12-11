@@ -24,7 +24,7 @@ import { isModDetailPage, parsePageContext, type PageContext } from './context';
 import { DownloadUrlError, resolveDownloadUrl } from './download-url';
 import { type GqlTransport, type ModFileEntry, createGqlTransport, fetchDetailFiles } from './gql';
 import { collectImageUrls, imageFileName } from './images';
-import { pickViewerName } from './viewer';
+import { pickViewer } from './viewer';
 
 /**
  * 详情页装配：把「文件列表 / 工具条 → 面板 → 下载通道」接起来。
@@ -169,7 +169,9 @@ export async function mountDetailPanel(
   let rootExpired = false;
 
   panel.setSummary('正在读取文件列表…');
-  panel.setAccount(pickViewerName());
+  // 名字与身份一起取：身份决定徽章配色，分开取容易漏掉其中一个
+  const viewer = pickViewer();
+  panel.setAccount(viewer.name, viewer.role);
 
   const settings = deps.settings ?? loadSettings();
   // 没配 aria2 → 不显示按钮；配了但还没探测完 → 先置灰，避免用户点了才报错

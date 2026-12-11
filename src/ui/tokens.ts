@@ -63,7 +63,20 @@ export const TOKENS = {
   // 高度不写死 vh：由内容自适应，上限给屏幕边距留位。横屏可用高度小，列表会自动变矮但不低于保底行数
   'panel-max-height': 'calc(100vh - 24px)',
   'fab-size': '48px',
-  // 单个文件行的最小高度（名称一行 + 版本/体积一行）
+  // 身份徽章四档配色：中性灰白 / Supporter 青绿 / Premium 紫 / 作者蓝。
+  // 三件套（前景、边框、底色）都要给：只改前景色在两个主题下会有一档看不清。
+  'role-member-fg': '#d8d8dd',
+  'role-member-border': 'rgba(255, 255, 255, 0.28)',
+  'role-member-bg': 'rgba(255, 255, 255, 0.06)',
+  'role-supporter-fg': '#4db6ac',
+  'role-supporter-border': 'rgba(77, 182, 172, 0.5)',
+  'role-supporter-bg': 'rgba(77, 182, 172, 0.12)',
+  'role-premium-fg': '#a78bfa',
+  'role-premium-border': 'rgba(167, 139, 250, 0.5)',
+  'role-premium-bg': 'rgba(167, 139, 250, 0.14)',
+  'role-author-fg': '#60a5fa',
+  'role-author-border': 'rgba(96, 165, 250, 0.5)',
+  'role-author-bg': 'rgba(96, 165, 250, 0.12)',
   'row-height': `${ROW_HEIGHT_PX}px`,
   // 列表区保底高度：横屏竖向空间紧张时也要能完整看到这么多行，其余靠滚动
   'list-min-height': `${MIN_VISIBLE_ROWS * ROW_HEIGHT_PX}px`,

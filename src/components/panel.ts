@@ -16,6 +16,9 @@ import './file-row';
  * 组件是纯消费者：只负责显示与派发事件，下载、存储、权限都在外层。
  */
 
+/** 账号身份档位；配色由 CSS 按 data-role 取，组件不关心具体颜色 */
+export type AccountRole = 'member' | 'supporter' | 'premium' | 'author';
+
 /** 组件接受的属性；目前只有布局，后续新增也集中在这里 */
 export interface PanelProps {
   layout?: 'portrait' | 'landscape';
@@ -106,7 +109,27 @@ PANEL_TEMPLATE.innerHTML = `
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .account[data-login="yes"] { color: ${ref('success')}; border-color: ${ref('success')}; }
+    /* 身份四档配色：未登录保持中性；登录后按档位换前景/边框/底色 */
+    .account[data-role="member"] {
+      color: ${ref('role-member-fg')};
+      border-color: ${ref('role-member-border')};
+      background: ${ref('role-member-bg')};
+    }
+    .account[data-role="supporter"] {
+      color: ${ref('role-supporter-fg')};
+      border-color: ${ref('role-supporter-border')};
+      background: ${ref('role-supporter-bg')};
+    }
+    .account[data-role="premium"] {
+      color: ${ref('role-premium-fg')};
+      border-color: ${ref('role-premium-border')};
+      background: ${ref('role-premium-bg')};
+    }
+    .account[data-role="author"] {
+      color: ${ref('role-author-fg')};
+      border-color: ${ref('role-author-border')};
+      background: ${ref('role-author-bg')};
+    }
 
     .gear {
       flex: none;
@@ -417,13 +440,19 @@ export class PanelElement extends HTMLElement {
     else this.#status.setAttribute('data-tone', tone);
   }
 
-  /** 当前登录账号；空串显示「未登录」，让用户一眼知道是不是没登录导致取不到文件 */
-  setAccount(name: string): void {
+  /** 当前登录账号与身份；空名字显示「未登录」，让用户一眼知道是不是没登录导致取不到文件 */
+  setAccount(name: string, role: AccountRole = 'member'): void {
     if (!this.#account) return;
     const text = String(name ?? '').trim();
     this.#account.textContent = text || '未登录';
-    if (text) this.#account.setAttribute('data-login', 'yes');
-    else this.#account.removeAttribute('data-login');
+    if (text) {
+      this.#account.setAttribute('data-login', 'yes');
+      // 档位决定配色，具体颜色在 CSS 里
+      this.#account.setAttribute('data-role', role);
+    } else {
+      this.#account.removeAttribute('data-login');
+      this.#account.removeAttribute('data-role');
+    }
   }
 
   /**
