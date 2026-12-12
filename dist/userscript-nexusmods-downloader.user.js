@@ -4186,9 +4186,10 @@
 			imageFolder: Boolean(draft.imageFolder)
 		};
 	}
+	var REPLACED_PANEL_TAGS = [tag("panel"), tag("update-panel")];
 	function bindSettingsPanel(dock) {
 		let settingsElement = null;
-		const panelOfDock = () => dock.querySelector(tag("panel"));
+		const panelsOfDock = () => REPLACED_PANEL_TAGS.map((tagName) => dock.querySelector(tagName)).filter((element) => !!element);
 		const showSettings = (visible) => {
 			if (!settingsElement) {
 				settingsElement = document.createElement(tag("settings"));
@@ -4199,8 +4200,7 @@
 				...loadSettings()
 			}));
 			settingsElement.hidden = !visible;
-			const panel = panelOfDock();
-			if (panel) panel.hidden = visible;
+			for (const panel of panelsOfDock()) panel.hidden = visible;
 			dock.open();
 		};
 		dock.addEventListener(eventName("settings-close"), () => showSettings(false));
@@ -4229,7 +4229,7 @@
 		dock.addEventListener(eventName("settings-save"), (event) => {
 			saveSettings(normalizeDraft(event.detail));
 			showSettings(false);
-			panelOfDock()?.dispatchEvent(new CustomEvent(eventName("status"), {
+			for (const panel of panelsOfDock()) panel.dispatchEvent(new CustomEvent(eventName("status"), {
 				bubbles: false,
 				detail: {
 					text: "设置已保存，刷新页面后生效",
@@ -4241,7 +4241,6 @@
 	}
 	var currentPanel = null;
 	var listPanelStop = null;
-	var REPLACED_PANEL_TAGS = [tag("panel"), tag("update-panel")];
 	function mountPanelInto(dock) {
 		listPanelStop?.();
 		listPanelStop = null;

@@ -77,13 +77,25 @@ function normalizeDraft(draft: SettingsDraft): SettingsDraft {
 }
 
 /**
+ * 换页时要摘掉、打开设置时要藏起来的面板元素。
+ *
+ * 设置面板不在其中：它被摘掉后 mapSettingsPanel 里的引用就成了游离节点，
+ * 再点设置只会改一个已经不在文档里的元素，界面毫无反应。
+ */
+const REPLACED_PANEL_TAGS = [tag('panel'), tag('update-panel')];
+
+/**
  * 设置与文件列表复用同一块位置：打开设置时先把列表藏起来，关掉再放回去。
  * 两者都挂在悬浮球里，用户不用记住两个入口。
  */
 function bindSettingsPanel(dock: DockElement): () => void {
   let settingsElement: SettingsElement | null = null;
 
-  const panelOfDock = (): HTMLElement | null => dock.querySelector(tag('panel'));
+  /** 当前页面挂着的面板；详情页和列表页各一种，这里一起处理 */
+  const panelsOfDock = (): HTMLElement[] =>
+    REPLACED_PANEL_TAGS.map((tagName) => dock.querySelector<HTMLElement>(tagName)).filter(
+      (element): element is HTMLElement => !!element,
+    );
 
   const showSettings = (visible: boolean): void => {
     if (!settingsElement) {
@@ -92,8 +104,7 @@ function bindSettingsPanel(dock: DockElement): () => void {
     }
     settingsElement.fill(normalizeDraft({ ...DEFAULT_SETTINGS, ...loadSettings() }));
     settingsElement.hidden = !visible;
-    const panel = panelOfDock();
-    if (panel) panel.hidden = visible;
+    for (const panel of panelsOfDock()) panel.hidden = visible;
     dock.open();
   };
 
@@ -130,13 +141,14 @@ function bindSettingsPanel(dock: DockElement): () => void {
     saveSettings(draft);
     showSettings(false);
     // aria2 状态在面板挂载时探测过，保存后需要刷新页面才会按新地址重判
-    const panel = panelOfDock();
-    panel?.dispatchEvent(
-      new CustomEvent(eventName('status'), {
-        bubbles: false,
-        detail: { text: '设置已保存，刷新页面后生效', tone: 'ok' },
-      }),
-    );
+    for (const panel of panelsOfDock()) {
+      panel.dispatchEvent(
+        new CustomEvent(eventName('status'), {
+          bubbles: false,
+          detail: { text: '设置已保存，刷新页面后生效', tone: 'ok' },
+        }),
+      );
+    }
   });
 
   return () => showSettings(true);
@@ -152,14 +164,6 @@ function bindSettingsPanel(dock: DockElement): () => void {
 let currentPanel: DetailController | null = null;
 /** 列表页面板的收尾回调：换路由前必须先停掉旧观察器，否则它会继续扫新页面的 DOM */
 let listPanelStop: (() => void) | null = null;
-
-/**
- * 换页时要摘掉的面板元素。
- *
- * 设置面板不在其中：它被摘掉后 mapSettingsPanel 里的引用就成了游离节点，
- * 再点设置只会改一个已经不在文档里的元素，界面毫无反应。
- */
-const REPLACED_PANEL_TAGS = [tag('panel'), tag('update-panel')];
 
 /**
  * 按页面类型挂对应面板。
