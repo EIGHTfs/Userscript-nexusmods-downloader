@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { archiveFolderPath, collectionFolderPath, sanitizeFolderName } from '../src/core/archive';
+import { archiveFolderPath, collectionFolderPath, collectionRootPath, sanitizeFolderName } from '../src/core/archive';
 import { sanitizeFileName } from '../src/core/filename';
 import {
   fileNameFromUrl,
@@ -109,6 +109,19 @@ describe('归档目录', () => {
   it('合集编号缺失时按 r1 记，避免目录名里出现 r0 或 rNaN', () => {
     expect(collectionFolderPath('G', 'C', 0, 'M')).toBe('G/C r1/M');
     expect(collectionFolderPath('G', 'C', Number.NaN, 'M')).toBe('G/C r1/M');
+  });
+
+  it('合集根目录不带 mod 层（媒体图属于整份合集）', () => {
+    expect(collectionRootPath('Skyrim Special Edition', 'Just Body Physics', 1)).toBe(
+      'Skyrim Special Edition/Just Body Physics r1',
+    );
+    expect(collectionRootPath('G', 'C', 21)).toBe('G/C r21');
+  });
+
+  it('合集根目录在缺名字时逐级退化，不产出空段或 unknown-mod', () => {
+    expect(collectionRootPath('G', '', 1)).toBe('G');
+    expect(collectionRootPath('', 'C', 1)).toBe('C r1');
+    expect(collectionRootPath('', '', 1)).toBe('');
   });
 
   it('目录名去掉点结尾，否则 Windows 建不出来', () => {

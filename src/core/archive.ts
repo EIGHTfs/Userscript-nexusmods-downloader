@@ -40,6 +40,23 @@ export function archiveFolderPath(gameName: string | null | undefined, modFolder
 }
 
 /**
+ * 合集根目录（不带 mod 层）。
+ *
+ * 合集的媒体图属于整份合集而不是某个 mod，落在这一层下面的 images/ 里。
+ */
+export function collectionRootPath(
+  gameName: string | null | undefined,
+  collectionName: string | null | undefined,
+  revisionNumber: number,
+): string {
+  const collection = String(collectionName ?? '').trim()
+    ? sanitizeFolderName(`${collectionName} r${revisionNumber || 1}`, '')
+    : '';
+  const game = String(gameName ?? '').trim() ? sanitizeFolderName(gameName, '') : '';
+  return [game, collection].filter(Boolean).join('/');
+}
+
+/**
  * 合集归档目录：比零散下载多一层「合集名 r编号」。
  *
  * 为什么带编号：合集更新 revision 后，同一个 mod 指到的文件会换版本，

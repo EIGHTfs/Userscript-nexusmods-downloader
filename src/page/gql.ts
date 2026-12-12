@@ -38,7 +38,13 @@ export const MOD_FILES_QUERY = `query ModFiles($modId: ID!, $gameId: ID!) {
 export const COLLECTION_MODS_QUERY = `query CollectionRevisionMods($slug: String!, $domain: String) {
   collectionRevision(slug: $slug, domainName: $domain, viewAdultContent: true) {
     modCount revisionNumber totalSize
-    collection { id name slug }
+    collection {
+      id name slug
+      tileImage { url }
+      media {
+        ... on CollectionImage { url order }
+      }
+    }
     modFiles {
       optional
       fileId
@@ -263,6 +269,8 @@ export interface CollectionDetail {
   revisionNumber: number;
   modCount: number;
   totalSize: number;
+  /** 合集媒体图原图（接口按 order 给好顺序），供批量下载用 */
+  imageUrls: string[];
   files: CollectionFile[];
 }
 
@@ -297,7 +305,12 @@ export async function fetchCollection(
       modCount?: unknown;
       revisionNumber?: unknown;
       totalSize?: unknown;
-      collection?: { name?: unknown; slug?: unknown } | null;
+      collection?: {
+        name?: unknown;
+        slug?: unknown;
+        tileImage?: { url?: unknown } | null;
+        media?: unknown;
+      } | null;
       modFiles?: unknown;
     } | null;
   } | null;
@@ -328,6 +341,16 @@ export async function fetchCollection(
 
   if (!files.length) throw new Error('合集里没有可下载的文件');
 
+  // 媒体图：union 里只取图片条目（视频没有 url），封面放最后，与详情页「封面垫底」的约定一致
+  const mediaRaw = Array.isArray(revision.collection?.media) ? revision.collection.media : [];
+  const imageUrls: string[] = [];
+  for (const entry of mediaRaw) {
+    const url = String((entry as { url?: unknown } | null)?.url ?? '').trim();
+    if (url && !imageUrls.includes(url)) imageUrls.push(url);
+  }
+  const cover = String(revision.collection?.tileImage?.url ?? '').trim();
+  if (cover && !imageUrls.includes(cover)) imageUrls.push(cover);
+
   return {
     gameId,
     gameName,
@@ -336,6 +359,7 @@ export async function fetchCollection(
     revisionNumber: Number.parseInt(String(revision.revisionNumber ?? '1'), 10) || 1,
     modCount: Number.parseInt(String(revision.modCount ?? files.length), 10) || files.length,
     totalSize: Number.parseInt(String(revision.totalSize ?? '0'), 10) || files.reduce((sum, file) => sum + file.sizeInBytes, 0),
+    imageUrls,
     files,
   };
 }

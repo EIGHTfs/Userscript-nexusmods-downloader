@@ -33,6 +33,7 @@ import '../components/panel';
 import { type Aria2State, type FileRowElement } from '../components/file-row';
 import { type PanelElement, type ToolAction } from '../components/panel';
 import { DownloadUrlError, resolveDownloadUrl } from './download-url';
+import { createImageBatch } from './image-batch';
 import { type GqlTransport, createGqlTransport, fetchModFiles } from './gql';
 import { resolveViewer } from './viewer-remote';
 
@@ -85,8 +86,16 @@ export interface FilePanelSource {
    * 传 0 而不是「不传」会被当成一个真实 modId，把全部任务判成「不属于当前 mod」。
    */
   backfillModId?: number;
-  /** 页面额外的工具条动作（图片等）：返回 true 表示这个动作已被页面处理 */
+  /** 页面额外的工具条动作（返回 true 表示这个动作已被页面处理，如整批下载） */
   onTool?: (tool: ToolAction) => boolean | Promise<boolean>;
+  /**
+   * 这个页面的图片地址清单；不提供则图片按钮点下去会提示没有图。
+   *
+   * 详情页来自页面缩略图墙 + mod 封面，合集页来自合集的媒体图，其余流程完全共用。
+   */
+  images?: () => Promise<string[]> | string[];
+  /** 图片落到的目录（相对归档根），不含 mod 层；不提供则用第一个文件的目录 */
+  imageFolder?: () => string;
 }
 
 export interface FilePanelDeps {
@@ -120,18 +129,8 @@ export interface FilePanelController {
   /** 手动全量回填 */
   backfill: () => Promise<void>;
   panel: PanelElement;
-  /**
-   * 页面自己还要落别的东西（图片等）时复用它：与文件下载同一套目录授权，
-   * 不在外面再实现一遍「从存储取句柄 / 在手势里续权限」。
-   */
-  ensureDirectory: () => Promise<{
-    handle: FileSystemDirectoryHandle | null;
-    reason: 'ok' | 'never' | 'denied';
-  }>;
   /** 页面自建入口（如整批下载）按 fileId 发一个文件，走与点行按钮完全相同的通道 */
   downloadFile: (fileId: string) => Promise<void>;
-  /** 页面自己投递任务时复用同一个 aria2 发送器与连通性状态 */
-  aria2: { sender: Aria2SenderLike | null; ready: () => boolean };
 }
 
 /**
@@ -532,6 +531,25 @@ export async function mountFilePanel(
     syncAuthState();
     return { handle: null, reason: 'denied' };
   }
+
+  /**
+   * 图片批量。
+   *
+   * 与文件下载共用同一套目录授权与 aria2 发送器，页面只提供「图片从哪来」与「落到哪」。
+   */
+  const imageBatch = createImageBatch({
+    panel,
+    settings,
+    collect: () => source.images?.() ?? [],
+    folder: () => source.imageFolder?.() ?? (currentFiles.length ? source.folderFor(currentFiles[0]) : ''),
+    ensureDirectory: ensureRoot,
+    downloadFile,
+    get aria2() {
+      // 用取值器：aria2 发送器与连通性都是可变状态，取快照会把「后配上的」漏掉
+      return { sender: aria2Sender, ready: () => aria2State === 'ready' };
+    },
+    hasArchiveChannel: archiveChannel === 'fsa',
+  });
 
   /** 只有工具条「选目录」会走这里：弹一次目录选择器并落库 */
   async function pickRoot(): Promise<FileSystemDirectoryHandle | null> {
@@ -980,6 +998,12 @@ export async function mountFilePanel(
         syncAuthState();
         await pickRoot();
         return;
+      case 'images':
+        await imageBatch.download();
+        return;
+      case 'images-aria2':
+        await imageBatch.sendToAria2();
+        return;
       default: {
         // settings 交给入口层（只有它知道设置面板放在哪），页面自己的动作才交给 source
         if (tool === 'settings') return;
@@ -1019,14 +1043,12 @@ export async function mountFilePanel(
     }),
     backfill: () => backfillAll({ silent: false, onlyCurrentMod: false }),
     panel,
-    ensureDirectory: () => ensureRoot(),
     downloadFile: async (fileId: string) => {
       const file = currentFiles.find((entry) => entry.fileId === fileId);
       if (!file) return;
-      // 有 aria2 就按通道走 aria2（用户定的顺序），否则走浏览器通道
+      // 有 aria2 就按通道走 aria2（既定顺序），否则走浏览器通道
       if (aria2Sender && aria2State === 'ready') await startAria2Task(file, panel.rowOf(fileId));
       else await startDownload(file, panel.rowOf(fileId));
     },
-    aria2: { sender: aria2Sender, ready: () => aria2State === 'ready' },
   };
 }

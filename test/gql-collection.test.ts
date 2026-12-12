@@ -132,3 +132,77 @@ describe('合集清单', () => {
     );
   });
 });
+
+/**
+ * 合集媒体图。
+ *
+ * 实测两个合集的条数与页面「View all (N)」完全一致：
+ *   Just Body Physics（Skyrim）→ 5
+ *   Stardew Parade: Year One r21（Stardew Valley，322 个 mod）→ 6
+ * media 是 union（CollectionImage / CollectionVideo），视频没有 url，要跳过。
+ */
+describe('合集媒体图', () => {
+  const withMedia = (media: unknown[], tileUrl: string | null) => ({
+    collectionRevision: {
+      ...REAL_RESPONSE.collectionRevision,
+      collection: {
+        ...REAL_RESPONSE.collectionRevision.collection,
+        media,
+        tileImage: tileUrl ? { url: tileUrl } : null,
+      },
+    },
+  });
+
+  it('按接口顺序取原图，封面垫在最后', async () => {
+    const detail = await fetchCollection(
+      stubOf(
+        withMedia(
+          [
+            { url: 'https://media.nexusmods.com/e/f/a.png', order: 'qzzzzz' },
+            { url: 'https://media.nexusmods.com/3/7/b.webp', order: 'vhzzzz' },
+          ],
+          'https://media.nexusmods.com/8/3/cover.webp',
+        ),
+      ),
+      'vmsfa4',
+      'skyrimspecialedition',
+    );
+    expect(detail.imageUrls).toEqual([
+      'https://media.nexusmods.com/e/f/a.png',
+      'https://media.nexusmods.com/3/7/b.webp',
+      'https://media.nexusmods.com/8/3/cover.webp',
+    ]);
+  });
+
+  it('视频条目（union 里没有 url）被跳过', async () => {
+    const detail = await fetchCollection(
+      stubOf(
+        withMedia(
+          [{ url: 'https://media.nexusmods.com/e/f/a.png' }, { id: 'video-1', title: '预览视频' }, { url: '' }],
+          null,
+        ),
+      ),
+      'vmsfa4',
+      'skyrimspecialedition',
+    );
+    expect(detail.imageUrls).toEqual(['https://media.nexusmods.com/e/f/a.png']);
+  });
+
+  it('没有媒体图时只留封面；连封面都没有就返回空数组', async () => {
+    const onlyCover = await fetchCollection(
+      stubOf(withMedia([], 'https://media.nexusmods.com/8/3/cover.webp')),
+      'vmsfa4',
+      'skyrimspecialedition',
+    );
+    expect(onlyCover.imageUrls).toHaveLength(1);
+
+    const none = await fetchCollection(stubOf(withMedia([], null)), 'vmsfa4', 'skyrimspecialedition');
+    expect(none.imageUrls).toEqual([]);
+  });
+
+  it('封面与媒体图重复时不重复计一次', async () => {
+    const same = 'https://media.nexusmods.com/e/f/same.png';
+    const detail = await fetchCollection(stubOf(withMedia([{ url: same }], same)), 'vmsfa4', 'skyrimspecialedition');
+    expect(detail.imageUrls).toEqual([same]);
+  });
+});

@@ -20,16 +20,6 @@
 
 (function() {
 	"use strict";
-	var __defProp = Object.defineProperty;
-	var __exportAll = (all, flags) => {
-		let target = Object.setPrototypeOf({}, null);
-		for (var name in all) __defProp(target, name, {
-			get: all[name],
-			enumerable: true
-		});
-		if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
-		return flags & 2 ? target : Object.preventExtensions(target);
-	};
 	var PREFIX = "nexus-dl";
 	function tag(name) {
 		return `${PREFIX}-${name}`;
@@ -909,7 +899,6 @@
 	function writeJson(name, value) {
 		store().write(storageKey(name), JSON.stringify(value));
 	}
-	var settings_exports = __exportAll({ loadSettings: () => loadSettings });
 	var DEFAULT_SETTINGS = {
 		archiveRoot: "",
 		autoArchive: true,
@@ -1305,24 +1294,6 @@
 		}
 	};
 	if (!customElements.get(tag("settings"))) customElements.define(tag("settings"), SettingsElement);
-	function splitIntoBatches(items, size) {
-		const batchSize = Math.max(1, Math.floor(size) || 1);
-		const batches = [];
-		for (let index = 0; index < items.length; index += batchSize) batches.push(items.slice(index, index + batchSize));
-		return batches;
-	}
-	function realWindow() {
-		if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
-		return window;
-	}
-	function canPickDirectory(view = realWindow()) {
-		return typeof view.showDirectoryPicker === "function";
-	}
-	function pickerApi(view = realWindow()) {
-		const candidate = view.showDirectoryPicker;
-		if (typeof candidate !== "function") return null;
-		return candidate.bind(view);
-	}
 	var NAME_CHAR_MAP = [...[
 		["#Uff1a", "："],
 		[": ", "："],
@@ -1356,6 +1327,10 @@
 		const game = String(gameName ?? "").trim() ? sanitizeFolderName(gameName, "") : "";
 		return game ? `${game}/${mod}` : mod;
 	}
+	function collectionRootPath(gameName, collectionName, revisionNumber) {
+		const collection = String(collectionName ?? "").trim() ? sanitizeFolderName(`${collectionName} r${revisionNumber || 1}`, "") : "";
+		return [String(gameName ?? "").trim() ? sanitizeFolderName(gameName, "") : "", collection].filter(Boolean).join("/");
+	}
 	function collectionFolderPath(gameName, collectionName, revisionNumber, modFolder) {
 		const mod = sanitizeFolderName(modFolder, "unknown-mod");
 		const collection = String(collectionName ?? "").trim() ? sanitizeFolderName(`${collectionName} r${revisionNumber || 1}`, "") : "";
@@ -1364,6 +1339,240 @@
 			collection,
 			mod
 		].filter(Boolean).join("/");
+	}
+	var DEFAULT_SEGMENT_BYTES = 4194304;
+	var MIN_SEGMENT_BYTES = 1048576;
+	var STALL_CHECK_MS = 3e3;
+	var SEGMENT_TIME_MS = 18e4;
+	function shouldFlushSegment(sinceCloseBytes, lastCloseAt, now, segmentBytes = DEFAULT_SEGMENT_BYTES) {
+		const since = Math.max(0, sinceCloseBytes);
+		if (since >= Math.max(1048576, segmentBytes)) return true;
+		if (since < 1048576) return false;
+		return now - lastCloseAt >= SEGMENT_TIME_MS;
+	}
+	function nextRange(doneBytes, totalBytes, segmentBytes) {
+		if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+		const done = Math.max(0, Math.trunc(Number.isFinite(doneBytes) ? doneBytes : 0));
+		if (done >= totalBytes) return null;
+		const size = Math.max(MIN_SEGMENT_BYTES, Math.trunc(segmentBytes));
+		const start = done;
+		return {
+			start,
+			end: Math.min(totalBytes - 1, start + size - 1)
+		};
+	}
+	function rangeHeader(range) {
+		if (!range) return "";
+		return `bytes=${range.start}-${range.end}`;
+	}
+	function effectiveSegmentBytes(totalBytes, preferred = DEFAULT_SEGMENT_BYTES) {
+		const preferredSize = Math.max(MIN_SEGMENT_BYTES, Math.trunc(preferred));
+		if (!Number.isFinite(totalBytes) || totalBytes <= 0) return preferredSize;
+		if (totalBytes <= preferredSize * 2) return Math.max(MIN_SEGMENT_BYTES, Math.trunc(totalBytes));
+		return preferredSize;
+	}
+	function isDocumentHidden() {
+		if (typeof document === "undefined") return false;
+		return document.visibilityState === "hidden";
+	}
+	async function waitWhileHidden(signal, hidden = isDocumentHidden, enabled = false) {
+		if (!enabled) return;
+		while (hidden()) {
+			signal?.throwIfAborted();
+			await new Promise((resolve) => {
+				const finish = () => {
+					document.removeEventListener("visibilitychange", finish);
+					signal?.removeEventListener("abort", finish);
+					resolve();
+				};
+				document.addEventListener("visibilitychange", finish);
+				signal?.addEventListener("abort", finish, { once: true });
+			});
+		}
+	}
+	async function ensureDirectory(root, directoryPath) {
+		let current = root;
+		const segments = directoryPath.split("/").map((segment) => segment.trim()).filter(Boolean);
+		for (const segment of segments) current = await current.getDirectoryHandle(segment, { create: true });
+		return current;
+	}
+	async function fetchSegment(url, range, signal) {
+		const header = rangeHeader(range);
+		return await fetch(url, {
+			method: "GET",
+			credentials: "omit",
+			headers: header ? { Range: header } : {},
+			signal
+		});
+	}
+	async function openWritable(fileHandle, offset) {
+		const writable = await fileHandle.createWritable({ keepExistingData: offset > 0 });
+		if (offset > 0) await writable.seek(offset);
+		return writable;
+	}
+	async function writeSegment(fileHandle, startOffset, body, hooks, alreadyWritten, totalBytes, onStall) {
+		if (!body) return 0;
+		const targetSegmentBytes = effectiveSegmentBytes(totalBytes || 0);
+		let writable = await openWritable(fileHandle, startOffset);
+		const reader = body.getReader();
+		let segmentBytes = 0;
+		let sinceClose = 0;
+		let lastCloseAt = Date.now();
+		let lastAdvanceAt = Date.now();
+		const stallMs = hooks.stallMs ?? 3e4;
+		let stalled = false;
+		const watchdog = setInterval(() => {
+			if (stalled || Date.now() - lastAdvanceAt < stallMs) return;
+			fileHandle.getFile().then((file) => {
+				if ((Number(file.size) || 0) > alreadyWritten + segmentBytes) {
+					lastAdvanceAt = Date.now();
+					return;
+				}
+				stalled = true;
+				onStall();
+			}).catch(() => {
+				stalled = true;
+				onStall();
+			});
+		}, STALL_CHECK_MS);
+		try {
+			for (;;) {
+				hooks.signal?.throwIfAborted();
+				const { done, value } = await reader.read();
+				if (done) break;
+				if (!value) continue;
+				if (!writable) {
+					writable = await openWritable(fileHandle, startOffset + segmentBytes);
+					sinceClose = 0;
+					lastCloseAt = Date.now();
+				}
+				await writable.write(value);
+				segmentBytes += value.byteLength;
+				sinceClose += value.byteLength;
+				lastAdvanceAt = Date.now();
+				if (shouldFlushSegment(sinceClose, lastCloseAt, Date.now(), targetSegmentBytes)) {
+					await writable.close();
+					writable = null;
+					hooks.onSegmentDone?.(alreadyWritten + segmentBytes);
+				}
+				hooks.onProgress?.(alreadyWritten + segmentBytes, totalBytes);
+			}
+		} finally {
+			clearInterval(watchdog);
+			if (writable) try {
+				await writable.close();
+			} catch {}
+			reader.releaseLock();
+		}
+		if (stalled) throw new Error("下载中断：长时间没有数据（已落盘的部分会保留）");
+		return segmentBytes;
+	}
+	async function downloadToFolder(root, plan, hooks = {}) {
+		const directory = await ensureDirectory(root, plan.directoryPath);
+		const fileHandle = await directory.getFileHandle(plan.fileName, { create: true });
+		const totalFromResponse = (response) => {
+			const contentRange = response.headers.get("content-range") ?? "";
+			const rangeTotal = /bytes\s+\d+-\d+\/(\d+)/i.exec(contentRange);
+			if (rangeTotal) return Number.parseInt(rangeTotal[1], 10) || 0;
+			if (response.status === 200) {
+				const length = Number.parseInt(response.headers.get("content-length") ?? "", 10);
+				return Number.isFinite(length) ? length : 0;
+			}
+			return 0;
+		};
+		const finalize = async (writtenBytes, total, segmentCount) => {
+			if (writtenBytes <= 0) {
+				await directory.removeEntry(plan.fileName).catch(() => void 0);
+				throw new Error("下载内容为空（0 字节），已删除空文件");
+			}
+			const complete = total > 0 ? writtenBytes >= total : true;
+			if (!complete) throw new Error(`下载不完整（${writtenBytes} / ${total} 字节），可重试续传`);
+			return {
+				fileName: plan.fileName,
+				bytesWritten: writtenBytes,
+				segments: segmentCount,
+				complete
+			};
+		};
+		const planTotal = plan.totalBytes && plan.totalBytes > 0 ? plan.totalBytes : 0;
+		if (!planTotal) {
+			const controller = new AbortController();
+			const signal = hooks.signal ? AbortSignal.any([hooks.signal, controller.signal]) : controller.signal;
+			const response = await fetchSegment(plan.url, null, signal);
+			if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
+			const total = totalFromResponse(response);
+			return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort()), total, 1);
+		}
+		const segmentBytes = effectiveSegmentBytes(planTotal);
+		const existingFile = await fileHandle.getFile().catch(() => null);
+		let written = Math.min(existingFile?.size ?? 0, planTotal);
+		let totalBytes = planTotal;
+		hooks.onProgress?.(written, totalBytes);
+		let segments = 0;
+		let expectedEtag = "";
+		for (;;) {
+			hooks.signal?.throwIfAborted();
+			await waitWhileHidden(hooks.signal);
+			const range = nextRange(written, totalBytes, segmentBytes);
+			if (!range) break;
+			const controller = new AbortController();
+			const signal = hooks.signal ? AbortSignal.any([hooks.signal, controller.signal]) : controller.signal;
+			const response = await fetchSegment(plan.url, range, signal);
+			if (response.status !== 206) {
+				if (response.status === 200) {
+					const total = totalFromResponse(response);
+					return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort()), total, 1);
+				}
+				throw new Error(`下载失败：HTTP ${response.status}`);
+			}
+			const contentRange = response.headers.get("content-range") ?? "";
+			const serverStart = /bytes\s+(\d+)-\d+\//i.exec(contentRange);
+			if (serverStart && Number(serverStart[1]) !== range.start) throw new Error(`服务器返回的起点（${serverStart[1]}）与请求（${range.start}）不一致，已中止`);
+			const etag = response.headers.get("etag") ?? "";
+			if (etag) {
+				if (!expectedEtag) expectedEtag = etag;
+				else if (etag !== expectedEtag) throw new Error("远端文件已更新（ETag 变化），请重新开始下载");
+			}
+			const serverTotal = totalFromResponse(response);
+			if (serverTotal > 0 && serverTotal !== totalBytes) totalBytes = serverTotal;
+			const got = await writeSegment(fileHandle, range.start, response.body, hooks, written, totalBytes, () => controller.abort());
+			if (got === 0) break;
+			written += got;
+			segments += 1;
+			hooks.onProgress?.(written, totalBytes);
+		}
+		return finalize(written, totalBytes, segments);
+	}
+	function isRetryableDownloadError(error) {
+		if ((error?.name ?? "") === "AbortError") return false;
+		const message = String(error?.message ?? error ?? "");
+		if (!message) return true;
+		if (/HTTP (400|401|403|404|410|416)/.test(message)) return false;
+		if (/已取消|取消授权|用户取消/.test(message)) return false;
+		if (/ETag 变化/.test(message)) return false;
+		if (/起点/.test(message)) return true;
+		return true;
+	}
+	async function downloadWithRetry(root, plan, hooks = {}, options = {}) {
+		const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
+		const backoffMs = Math.max(0, options.backoffMs ?? 1e3);
+		let attempt = 0;
+		for (;;) {
+			attempt += 1;
+			try {
+				return await downloadToFolder(root, plan, hooks);
+			} catch (error) {
+				if (!isRetryableDownloadError(error) || attempt >= maxAttempts) throw error;
+				hooks.onRetry?.(attempt, maxAttempts, String(error?.message ?? error));
+				if (backoffMs > 0) await new Promise((resolve, reject) => {
+					const timer = setTimeout(resolve, backoffMs * attempt);
+					hooks.signal?.addEventListener("abort", () => {
+						clearTimeout(timer);
+						reject(new DOMException("已取消", "AbortError"));
+					}, { once: true });
+				});
+			}
+		}
 	}
 	var MOD_DETAIL_PATTERNS = [/^\/games\/([^/]+)\/mods\/(\d+)/, /^\/([^/]+)\/mods\/(\d+)/];
 	var COLLECTION_PATTERNS = [/^\/games\/([^/]+)\/collections\/([^/?#]+)/, /^\/([^/]+)\/collections\/([^/?#]+)/];
@@ -1452,6 +1661,27 @@
 	}
 	function isModDetailPage(context) {
 		return !!context && context.mode === "detail";
+	}
+	var DOWNLOADED_ICON = "i.material-icons[title*=\"downloaded\" i]";
+	function nameOfIcon(icon) {
+		const sibling = icon.previousElementSibling;
+		if (sibling?.tagName === "P") return (sibling.textContent ?? "").trim();
+		return ((icon.parentElement?.querySelector("p"))?.textContent ?? "").trim();
+	}
+	function readDownloadedFileNames(root = document) {
+		const names = new Set();
+		for (const icon of root.querySelectorAll(DOWNLOADED_ICON)) {
+			const text = nameOfIcon(icon);
+			if (text) names.add(normalizeFileName(text));
+		}
+		return names;
+	}
+	function matchDownloadedByName(fileName, downloadedNames) {
+		const target = normalizeFileName(fileName);
+		if (!target || !downloadedNames.size) return false;
+		if (downloadedNames.has(target)) return true;
+		for (const name of downloadedNames) if (name.includes(target) || target.includes(name)) return true;
+		return false;
 	}
 	var DOWNLOADED_KEY = "downloaded";
 	var DOWNLOADED_MAX = 3e3;
@@ -1734,240 +1964,6 @@
 			}
 		};
 	}
-	var DEFAULT_SEGMENT_BYTES = 4194304;
-	var MIN_SEGMENT_BYTES = 1048576;
-	var STALL_CHECK_MS = 3e3;
-	var SEGMENT_TIME_MS = 18e4;
-	function shouldFlushSegment(sinceCloseBytes, lastCloseAt, now, segmentBytes = DEFAULT_SEGMENT_BYTES) {
-		const since = Math.max(0, sinceCloseBytes);
-		if (since >= Math.max(1048576, segmentBytes)) return true;
-		if (since < 1048576) return false;
-		return now - lastCloseAt >= SEGMENT_TIME_MS;
-	}
-	function nextRange(doneBytes, totalBytes, segmentBytes) {
-		if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
-		const done = Math.max(0, Math.trunc(Number.isFinite(doneBytes) ? doneBytes : 0));
-		if (done >= totalBytes) return null;
-		const size = Math.max(MIN_SEGMENT_BYTES, Math.trunc(segmentBytes));
-		const start = done;
-		return {
-			start,
-			end: Math.min(totalBytes - 1, start + size - 1)
-		};
-	}
-	function rangeHeader(range) {
-		if (!range) return "";
-		return `bytes=${range.start}-${range.end}`;
-	}
-	function effectiveSegmentBytes(totalBytes, preferred = DEFAULT_SEGMENT_BYTES) {
-		const preferredSize = Math.max(MIN_SEGMENT_BYTES, Math.trunc(preferred));
-		if (!Number.isFinite(totalBytes) || totalBytes <= 0) return preferredSize;
-		if (totalBytes <= preferredSize * 2) return Math.max(MIN_SEGMENT_BYTES, Math.trunc(totalBytes));
-		return preferredSize;
-	}
-	function isDocumentHidden() {
-		if (typeof document === "undefined") return false;
-		return document.visibilityState === "hidden";
-	}
-	async function waitWhileHidden(signal, hidden = isDocumentHidden, enabled = false) {
-		if (!enabled) return;
-		while (hidden()) {
-			signal?.throwIfAborted();
-			await new Promise((resolve) => {
-				const finish = () => {
-					document.removeEventListener("visibilitychange", finish);
-					signal?.removeEventListener("abort", finish);
-					resolve();
-				};
-				document.addEventListener("visibilitychange", finish);
-				signal?.addEventListener("abort", finish, { once: true });
-			});
-		}
-	}
-	async function ensureDirectory(root, directoryPath) {
-		let current = root;
-		const segments = directoryPath.split("/").map((segment) => segment.trim()).filter(Boolean);
-		for (const segment of segments) current = await current.getDirectoryHandle(segment, { create: true });
-		return current;
-	}
-	async function fetchSegment(url, range, signal) {
-		const header = rangeHeader(range);
-		return await fetch(url, {
-			method: "GET",
-			credentials: "omit",
-			headers: header ? { Range: header } : {},
-			signal
-		});
-	}
-	async function openWritable(fileHandle, offset) {
-		const writable = await fileHandle.createWritable({ keepExistingData: offset > 0 });
-		if (offset > 0) await writable.seek(offset);
-		return writable;
-	}
-	async function writeSegment(fileHandle, startOffset, body, hooks, alreadyWritten, totalBytes, onStall) {
-		if (!body) return 0;
-		const targetSegmentBytes = effectiveSegmentBytes(totalBytes || 0);
-		let writable = await openWritable(fileHandle, startOffset);
-		const reader = body.getReader();
-		let segmentBytes = 0;
-		let sinceClose = 0;
-		let lastCloseAt = Date.now();
-		let lastAdvanceAt = Date.now();
-		const stallMs = hooks.stallMs ?? 3e4;
-		let stalled = false;
-		const watchdog = setInterval(() => {
-			if (stalled || Date.now() - lastAdvanceAt < stallMs) return;
-			fileHandle.getFile().then((file) => {
-				if ((Number(file.size) || 0) > alreadyWritten + segmentBytes) {
-					lastAdvanceAt = Date.now();
-					return;
-				}
-				stalled = true;
-				onStall();
-			}).catch(() => {
-				stalled = true;
-				onStall();
-			});
-		}, STALL_CHECK_MS);
-		try {
-			for (;;) {
-				hooks.signal?.throwIfAborted();
-				const { done, value } = await reader.read();
-				if (done) break;
-				if (!value) continue;
-				if (!writable) {
-					writable = await openWritable(fileHandle, startOffset + segmentBytes);
-					sinceClose = 0;
-					lastCloseAt = Date.now();
-				}
-				await writable.write(value);
-				segmentBytes += value.byteLength;
-				sinceClose += value.byteLength;
-				lastAdvanceAt = Date.now();
-				if (shouldFlushSegment(sinceClose, lastCloseAt, Date.now(), targetSegmentBytes)) {
-					await writable.close();
-					writable = null;
-					hooks.onSegmentDone?.(alreadyWritten + segmentBytes);
-				}
-				hooks.onProgress?.(alreadyWritten + segmentBytes, totalBytes);
-			}
-		} finally {
-			clearInterval(watchdog);
-			if (writable) try {
-				await writable.close();
-			} catch {}
-			reader.releaseLock();
-		}
-		if (stalled) throw new Error("下载中断：长时间没有数据（已落盘的部分会保留）");
-		return segmentBytes;
-	}
-	async function downloadToFolder(root, plan, hooks = {}) {
-		const directory = await ensureDirectory(root, plan.directoryPath);
-		const fileHandle = await directory.getFileHandle(plan.fileName, { create: true });
-		const totalFromResponse = (response) => {
-			const contentRange = response.headers.get("content-range") ?? "";
-			const rangeTotal = /bytes\s+\d+-\d+\/(\d+)/i.exec(contentRange);
-			if (rangeTotal) return Number.parseInt(rangeTotal[1], 10) || 0;
-			if (response.status === 200) {
-				const length = Number.parseInt(response.headers.get("content-length") ?? "", 10);
-				return Number.isFinite(length) ? length : 0;
-			}
-			return 0;
-		};
-		const finalize = async (writtenBytes, total, segmentCount) => {
-			if (writtenBytes <= 0) {
-				await directory.removeEntry(plan.fileName).catch(() => void 0);
-				throw new Error("下载内容为空（0 字节），已删除空文件");
-			}
-			const complete = total > 0 ? writtenBytes >= total : true;
-			if (!complete) throw new Error(`下载不完整（${writtenBytes} / ${total} 字节），可重试续传`);
-			return {
-				fileName: plan.fileName,
-				bytesWritten: writtenBytes,
-				segments: segmentCount,
-				complete
-			};
-		};
-		const planTotal = plan.totalBytes && plan.totalBytes > 0 ? plan.totalBytes : 0;
-		if (!planTotal) {
-			const controller = new AbortController();
-			const signal = hooks.signal ? AbortSignal.any([hooks.signal, controller.signal]) : controller.signal;
-			const response = await fetchSegment(plan.url, null, signal);
-			if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
-			const total = totalFromResponse(response);
-			return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort()), total, 1);
-		}
-		const segmentBytes = effectiveSegmentBytes(planTotal);
-		const existingFile = await fileHandle.getFile().catch(() => null);
-		let written = Math.min(existingFile?.size ?? 0, planTotal);
-		let totalBytes = planTotal;
-		hooks.onProgress?.(written, totalBytes);
-		let segments = 0;
-		let expectedEtag = "";
-		for (;;) {
-			hooks.signal?.throwIfAborted();
-			await waitWhileHidden(hooks.signal);
-			const range = nextRange(written, totalBytes, segmentBytes);
-			if (!range) break;
-			const controller = new AbortController();
-			const signal = hooks.signal ? AbortSignal.any([hooks.signal, controller.signal]) : controller.signal;
-			const response = await fetchSegment(plan.url, range, signal);
-			if (response.status !== 206) {
-				if (response.status === 200) {
-					const total = totalFromResponse(response);
-					return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort()), total, 1);
-				}
-				throw new Error(`下载失败：HTTP ${response.status}`);
-			}
-			const contentRange = response.headers.get("content-range") ?? "";
-			const serverStart = /bytes\s+(\d+)-\d+\//i.exec(contentRange);
-			if (serverStart && Number(serverStart[1]) !== range.start) throw new Error(`服务器返回的起点（${serverStart[1]}）与请求（${range.start}）不一致，已中止`);
-			const etag = response.headers.get("etag") ?? "";
-			if (etag) {
-				if (!expectedEtag) expectedEtag = etag;
-				else if (etag !== expectedEtag) throw new Error("远端文件已更新（ETag 变化），请重新开始下载");
-			}
-			const serverTotal = totalFromResponse(response);
-			if (serverTotal > 0 && serverTotal !== totalBytes) totalBytes = serverTotal;
-			const got = await writeSegment(fileHandle, range.start, response.body, hooks, written, totalBytes, () => controller.abort());
-			if (got === 0) break;
-			written += got;
-			segments += 1;
-			hooks.onProgress?.(written, totalBytes);
-		}
-		return finalize(written, totalBytes, segments);
-	}
-	function isRetryableDownloadError(error) {
-		if ((error?.name ?? "") === "AbortError") return false;
-		const message = String(error?.message ?? error ?? "");
-		if (!message) return true;
-		if (/HTTP (400|401|403|404|410|416)/.test(message)) return false;
-		if (/已取消|取消授权|用户取消/.test(message)) return false;
-		if (/ETag 变化/.test(message)) return false;
-		if (/起点/.test(message)) return true;
-		return true;
-	}
-	async function downloadWithRetry(root, plan, hooks = {}, options = {}) {
-		const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
-		const backoffMs = Math.max(0, options.backoffMs ?? 1e3);
-		let attempt = 0;
-		for (;;) {
-			attempt += 1;
-			try {
-				return await downloadToFolder(root, plan, hooks);
-			} catch (error) {
-				if (!isRetryableDownloadError(error) || attempt >= maxAttempts) throw error;
-				hooks.onRetry?.(attempt, maxAttempts, String(error?.message ?? error));
-				if (backoffMs > 0) await new Promise((resolve, reject) => {
-					const timer = setTimeout(resolve, backoffMs * attempt);
-					hooks.signal?.addEventListener("abort", () => {
-						clearTimeout(timer);
-						reject(new DOMException("已取消", "AbortError"));
-					}, { once: true });
-				});
-			}
-		}
-	}
 	async function downloadWithoutArchive(url, fileName) {
 		if (!url) return {
 			ok: false,
@@ -2056,6 +2052,18 @@
 			};
 			GM_download(request);
 		});
+	}
+	function realWindow() {
+		if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
+		return window;
+	}
+	function canPickDirectory(view = realWindow()) {
+		return typeof view.showDirectoryPicker === "function";
+	}
+	function pickerApi(view = realWindow()) {
+		const candidate = view.showDirectoryPicker;
+		if (typeof candidate !== "function") return null;
+		return candidate.bind(view);
 	}
 	var DB_NAME = "archive";
 	var DB_VERSION = 1;
@@ -3033,6 +3041,127 @@
 		}
 		return url;
 	}
+	function splitIntoBatches(items, size) {
+		const batchSize = Math.max(1, Math.floor(size) || 1);
+		const batches = [];
+		for (let index = 0; index < items.length; index += batchSize) batches.push(items.slice(index, index + batchSize));
+		return batches;
+	}
+	var IMAGE_EXTENSION = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+	function isImageUrl(candidate) {
+		const url = String(candidate ?? "").trim();
+		if (!url || /^data:/i.test(url)) return false;
+		const pathOnly = url.split("?")[0];
+		if (!IMAGE_EXTENSION.test(pathOnly)) return false;
+		if (/\/thumbnails\//i.test(pathOnly)) return false;
+		return true;
+	}
+	function collectImageUrls(options = {}) {
+		const root = options.root ?? document;
+		const seen = new Set();
+		const urls = [];
+		const push = (candidate) => {
+			const url = String(candidate ?? "").trim();
+			if (!isImageUrl(url) || seen.has(url)) return;
+			seen.add(url);
+			urls.push(url);
+		};
+		root.querySelectorAll("ul.thumbgallery li.thumb[data-src], .thumbgallery .thumb[data-src]").forEach((element) => push(element.getAttribute("data-src")));
+		push(options.pictureUrl);
+		const limit = Math.max(0, Math.trunc(options.limit ?? 0));
+		return limit > 0 ? urls.slice(0, limit) : urls;
+	}
+	function imageFileName(url, index) {
+		const leaf = fileNameFromUrl(url);
+		if (leaf && IMAGE_EXTENSION.test(leaf.split("?")[0])) return leaf;
+		return `image-${index + 1}.jpg`;
+	}
+	var BATCH_GAP_MS$1 = 300;
+	function createImageBatch(deps) {
+		const { panel, settings } = deps;
+		const targetFolder = () => {
+			const folder = deps.folder();
+			return settings.imageFolder ? `${folder}/images` : folder;
+		};
+		async function collect() {
+			const urls = await deps.collect();
+			return Array.isArray(urls) ? urls.filter(Boolean) : [];
+		}
+		async function download() {
+			if (!deps.hasArchiveChannel) {
+				panel.setStatus("当前环境不支持归档目录，图片批量暂不可用", "error");
+				return;
+			}
+			const urls = await collect();
+			if (!urls.length) {
+				panel.setStatus("这个页面没找到可下载的图片", "error");
+				return;
+			}
+			const root = await deps.ensureDirectory();
+			if (!root.handle) {
+				panel.setStatus(root.reason === "never" ? "批量存图前需要先选一次归档目录（点工具条的「选目录」）" : "归档目录权限已失效，请点「选目录」重新授权", "error");
+				return;
+			}
+			const directory = root.handle;
+			const folder = targetFolder();
+			let saved = 0;
+			for (let index = 0; index < urls.length; index += 1) {
+				panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
+				try {
+					await deps.downloadFile(directory, {
+						url: urls[index],
+						directoryPath: folder,
+						fileName: imageFileName(urls[index], index)
+					}, {});
+					saved += 1;
+				} catch (error) {
+					panel.setStatus(`第 ${index + 1} 张失败：${error?.message ?? String(error)}`, "error");
+				}
+			}
+			panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${folder}` : "图片下载失败", saved ? "ok" : "error");
+		}
+		async function sendToAria2() {
+			const sender = deps.aria2.sender;
+			if (!sender) {
+				panel.setStatus("先在设置里填 aria2 地址", "error");
+				return;
+			}
+			if (!deps.aria2.ready()) {
+				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+				return;
+			}
+			const urls = await collect();
+			if (!urls.length) {
+				panel.setStatus("这个页面没找到可下载的图片", "error");
+				return;
+			}
+			const root = settings.archiveRoot.trim().replace(/\/+$/, "");
+			const folder = targetFolder();
+			const dir = root ? `${root}/${folder}` : void 0;
+			const batches = splitIntoBatches(urls, imageBatchLimit());
+			let sent = 0;
+			for (let index = 0; index < batches.length; index += 1) {
+				panel.setStatus(`发送图片 ${sent}/${urls.length}…`);
+				for (const url of batches[index]) try {
+					await sender.send({
+						url,
+						dir,
+						out: imageFileName(url, sent)
+					});
+					sent += 1;
+				} catch (error) {
+					panel.setStatus(`第 ${sent + 1} 张发送失败：${error?.message ?? String(error)}`, "error");
+				}
+				if (index < batches.length - 1) await new Promise((resolve) => setTimeout(resolve, BATCH_GAP_MS$1));
+			}
+			panel.setStatus(`已交给 aria2 ${sent}/${urls.length} 张图片${dir ? `（${dir}）` : ""}`, sent === urls.length ? "ok" : "error");
+		}
+		return {
+			download,
+			sendToAria2,
+			count: async () => (await collect()).length
+		};
+	}
 	var GAME_BY_DOMAIN_QUERY = `query GameByDomain($domain: String!) {
   game(domainName: $domain) {
     id
@@ -3048,7 +3177,13 @@
 	var COLLECTION_MODS_QUERY = `query CollectionRevisionMods($slug: String!, $domain: String) {
   collectionRevision(slug: $slug, domainName: $domain, viewAdultContent: true) {
     modCount revisionNumber totalSize
-    collection { id name slug }
+    collection {
+      id name slug
+      tileImage { url }
+      media {
+        ... on CollectionImage { url order }
+      }
+    }
     modFiles {
       optional
       fileId
@@ -3179,6 +3314,14 @@
 			});
 		}
 		if (!files.length) throw new Error("合集里没有可下载的文件");
+		const mediaRaw = Array.isArray(revision.collection?.media) ? revision.collection.media : [];
+		const imageUrls = [];
+		for (const entry of mediaRaw) {
+			const url = String(entry?.url ?? "").trim();
+			if (url && !imageUrls.includes(url)) imageUrls.push(url);
+		}
+		const cover = String(revision.collection?.tileImage?.url ?? "").trim();
+		if (cover && !imageUrls.includes(cover)) imageUrls.push(cover);
 		return {
 			gameId,
 			gameName,
@@ -3187,6 +3330,7 @@
 			revisionNumber: Number.parseInt(String(revision.revisionNumber ?? "1"), 10) || 1,
 			modCount: Number.parseInt(String(revision.modCount ?? files.length), 10) || files.length,
 			totalSize: Number.parseInt(String(revision.totalSize ?? "0"), 10) || files.reduce((sum, file) => sum + file.sizeInBytes, 0),
+			imageUrls,
 			files
 		};
 	}
@@ -3485,6 +3629,21 @@
 				reason: "denied"
 			};
 		}
+		const imageBatch = createImageBatch({
+			panel,
+			settings,
+			collect: () => source.images?.() ?? [],
+			folder: () => source.imageFolder?.() ?? (currentFiles.length ? source.folderFor(currentFiles[0]) : ""),
+			ensureDirectory: ensureRoot,
+			downloadFile,
+			get aria2() {
+				return {
+					sender: aria2Sender,
+					ready: () => aria2State === "ready"
+				};
+			},
+			hasArchiveChannel: archiveChannel === "fsa"
+		});
 		async function pickRoot() {
 			try {
 				const handle = await pickDirectory();
@@ -3834,6 +3993,12 @@
 					syncAuthState();
 					await pickRoot();
 					return;
+				case "images":
+					await imageBatch.download();
+					return;
+				case "images-aria2":
+					await imageBatch.sendToAria2();
+					return;
 				default:
 					if (tool === "settings") return;
 					if (source.onTool && await source.onTool(tool)) return;
@@ -3869,77 +4034,19 @@
 				onlyCurrentMod: false
 			}),
 			panel,
-			ensureDirectory: () => ensureRoot(),
 			downloadFile: async (fileId) => {
 				const file = currentFiles.find((entry) => entry.fileId === fileId);
 				if (!file) return;
 				if (aria2Sender && aria2State === "ready") await startAria2Task(file, panel.rowOf(fileId));
 				else await startDownload(file, panel.rowOf(fileId));
-			},
-			aria2: {
-				sender: aria2Sender,
-				ready: () => aria2State === "ready"
 			}
 		};
-	}
-	var IMAGE_EXTENSION = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
-	function isImageUrl(candidate) {
-		const url = String(candidate ?? "").trim();
-		if (!url || /^data:/i.test(url)) return false;
-		const pathOnly = url.split("?")[0];
-		if (!IMAGE_EXTENSION.test(pathOnly)) return false;
-		if (/\/thumbnails\//i.test(pathOnly)) return false;
-		return true;
-	}
-	function collectImageUrls(options = {}) {
-		const root = options.root ?? document;
-		const seen = new Set();
-		const urls = [];
-		const push = (candidate) => {
-			const url = String(candidate ?? "").trim();
-			if (!isImageUrl(url) || seen.has(url)) return;
-			seen.add(url);
-			urls.push(url);
-		};
-		root.querySelectorAll("ul.thumbgallery li.thumb[data-src], .thumbgallery .thumb[data-src]").forEach((element) => push(element.getAttribute("data-src")));
-		push(options.pictureUrl);
-		const limit = Math.max(0, Math.trunc(options.limit ?? 0));
-		return limit > 0 ? urls.slice(0, limit) : urls;
-	}
-	function imageFileName(url, index) {
-		const leaf = fileNameFromUrl(url);
-		if (leaf && IMAGE_EXTENSION.test(leaf.split("?")[0])) return leaf;
-		return `image-${index + 1}.jpg`;
-	}
-	var DOWNLOADED_ICON = "i.material-icons[title*=\"downloaded\" i]";
-	function nameOfIcon(icon) {
-		const sibling = icon.previousElementSibling;
-		if (sibling?.tagName === "P") return (sibling.textContent ?? "").trim();
-		return ((icon.parentElement?.querySelector("p"))?.textContent ?? "").trim();
-	}
-	function readDownloadedFileNames(root = document) {
-		const names = new Set();
-		for (const icon of root.querySelectorAll(DOWNLOADED_ICON)) {
-			const text = nameOfIcon(icon);
-			if (text) names.add(normalizeFileName(text));
-		}
-		return names;
-	}
-	function matchDownloadedByName(fileName, downloadedNames) {
-		const target = normalizeFileName(fileName);
-		if (!target || !downloadedNames.size) return false;
-		if (downloadedNames.has(target)) return true;
-		for (const name of downloadedNames) if (name.includes(target) || target.includes(name)) return true;
-		return false;
 	}
 	async function mountDetailPanel(container, deps = {}) {
 		const parsed = parsePageContext(deps.href ?? location.href);
 		if (!isModDetailPage(parsed)) return null;
 		const context = parsed;
 		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
-		const downloadFile = deps.downloadFile ?? downloadWithRetry;
-		const settings = deps.settings ?? await importSettings();
-		const archiveChannel = canPickDirectory() ? "fsa" : "none";
 		let rawFiles = [];
 		let gameId = "";
 		let pictureUrl = "";
@@ -3947,8 +4054,6 @@
 		let modName = "";
 		let folderPrefix = "";
 		let pageDownloaded = new Set();
-		let panel = null;
-		let controller = null;
 		function toSeed(file) {
 			return {
 				fileId: file.fileId,
@@ -3961,7 +4066,7 @@
 				downloaded: matchDownloadedByName(file.name, pageDownloaded)
 			};
 		}
-		controller = await mountFilePanel(container, {
+		const controller = await mountFilePanel(container, {
 			summary: () => modName || `${rawFiles.length} 个文件`,
 			load: async () => {
 				const detail = await fetchDetailFiles(transport, context.domain, context.modId);
@@ -3981,106 +4086,22 @@
 			modIdFor: () => context.modId,
 			folderFor: () => folderPrefix,
 			backfillModId: context.modId,
-			onTool: async (tool) => {
-				if (tool === "images") {
-					await downloadImages();
-					return true;
-				}
-				if (tool === "images-aria2") {
-					await sendImagesToAria2();
-					return true;
-				}
-				return false;
-			}
+			images: () => collectImageUrls({
+				pictureUrl,
+				limit: imageBatchLimit()
+			}),
+			imageFolder: () => folderPrefix
 		}, {
 			gqlTransport: transport,
 			fetchImpl: deps.fetchImpl,
 			pickDirectory: deps.pickDirectory,
-			downloadFile,
+			downloadFile: deps.downloadFile ?? downloadWithRetry,
 			aria2Sender: deps.aria2Sender,
-			settings,
+			settings: deps.settings,
 			aria2Ready: deps.aria2Ready,
 			probeAria2: deps.probeAria2,
 			listActiveTasks: deps.listActiveTasks
 		});
-		panel = controller.panel;
-		async function downloadImages() {
-			if (!panel || !controller) return;
-			if (archiveChannel !== "fsa") {
-				panel.setStatus("当前环境不支持归档目录，图片批量暂不可用", "error");
-				return;
-			}
-			const urls = collectImageUrls({
-				pictureUrl,
-				limit: imageBatchLimit()
-			});
-			if (!urls.length) {
-				panel.setStatus("这个 mod 没找到可下载的图片", "error");
-				return;
-			}
-			const root = await controller.ensureDirectory();
-			if (!root.handle) {
-				panel.setStatus(root.reason === "never" ? "批量存图前需要先选一次归档目录（点工具条的「选目录」）" : "归档目录权限已失效，请点「选目录」重新授权", "error");
-				return;
-			}
-			const directory = root.handle;
-			const imagesFolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
-			let saved = 0;
-			for (let index = 0; index < urls.length; index += 1) {
-				panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
-				try {
-					await downloadFile(directory, {
-						url: urls[index],
-						directoryPath: imagesFolder,
-						fileName: imageFileName(urls[index], index)
-					}, {});
-					saved += 1;
-				} catch (error) {
-					panel.setStatus(`第 ${index + 1} 张失败：${error?.message ?? String(error)}`, "error");
-				}
-			}
-			panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${imagesFolder}` : "图片下载失败", saved ? "ok" : "error");
-		}
-		async function sendImagesToAria2() {
-			if (!panel || !controller) return;
-			const sender = controller.aria2.sender;
-			if (!sender) {
-				panel.setStatus("先在设置里填 aria2 地址", "error");
-				return;
-			}
-			if (!controller.aria2.ready()) {
-				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
-				return;
-			}
-			const urls = collectImageUrls({
-				pictureUrl,
-				limit: imageBatchLimit()
-			});
-			if (!urls.length) {
-				panel.setStatus("这个 mod 没找到可下载的图片", "error");
-				return;
-			}
-			const root = settings.archiveRoot.trim().replace(/\/+$/, "");
-			const imageSubfolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
-			const dir = root ? `${root}/${imageSubfolder}` : void 0;
-			const batches = splitIntoBatches(urls, imageBatchLimit());
-			let sent = 0;
-			for (let index = 0; index < batches.length; index += 1) {
-				panel.setStatus(`发送图片 ${sent}/${urls.length}…`);
-				for (const url of batches[index]) try {
-					await sender.send({
-						url,
-						dir,
-						out: imageFileName(url, sent)
-					});
-					sent += 1;
-				} catch (error) {
-					panel.setStatus(`第 ${sent + 1} 张发送失败：${error?.message ?? String(error)}`, "error");
-				}
-				if (index < batches.length - 1) await new Promise((resolve) => setTimeout(resolve, 300));
-			}
-			panel.setStatus(`已交给 aria2 ${sent}/${urls.length} 张图片${dir ? `（${dir}）` : ""}`, sent === urls.length ? "ok" : "error");
-		}
 		return {
 			reload: () => controller.reload(),
 			files: () => rawFiles,
@@ -4091,12 +4112,8 @@
 				modName
 			}),
 			backfill: () => controller.backfill(),
-			panel
+			panel: controller.panel
 		};
-	}
-	async function importSettings() {
-		const { loadSettings } = await Promise.resolve().then(() => settings_exports);
-		return loadSettings();
 	}
 	var UPDATE_TEMPLATE = document.createElement("template");
 	UPDATE_TEMPLATE.innerHTML = `
@@ -4441,6 +4458,8 @@
 				return collectionFolderPath(detail.gameName, detail.collectionName, detail.revisionNumber, entry.modName);
 			},
 			backfillModId: 0,
+			images: () => detail?.imageUrls ?? [],
+			imageFolder: () => detail ? collectionRootPath(detail.gameName, detail.collectionName, detail.revisionNumber) : "",
 			onTool: async (tool) => {
 				if (tool === "download-all") {
 					await downloadAll();

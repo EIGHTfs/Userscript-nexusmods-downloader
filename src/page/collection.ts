@@ -10,7 +10,7 @@
  * 合集页那张表里没有 modId（展开是客户端行为），所以清单只走接口，不解析 DOM。
  */
 
-import { collectionFolderPath } from '../core/archive';
+import { collectionFolderPath, collectionRootPath } from '../core/archive';
 import { formatBytes } from '../core/format';
 import type { Settings } from '../core/settings';
 import type { Aria2SenderLike } from '../channel/aria2-send';
@@ -111,6 +111,11 @@ export async function mountCollectionPanel(
       },
       // 合集跨多个 mod，逐条筛没有意义；回填仍按 URL 解析出的 modId 匹配
       backfillModId: 0,
+      // 图片：合集媒体图（接口按 order 给好顺序，封面垫底），与详情页共用同一套批量流程
+      images: () => detail?.imageUrls ?? [],
+      // 媒体图属于整份合集，落在「游戏/合集名 r编号」这一层
+      imageFolder: () =>
+        detail ? collectionRootPath(detail.gameName, detail.collectionName, detail.revisionNumber) : '',
       onTool: async (tool) => {
         if (tool === 'download-all') {
           await downloadAll();
