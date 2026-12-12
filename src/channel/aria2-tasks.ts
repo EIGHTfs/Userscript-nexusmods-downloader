@@ -203,14 +203,17 @@ export async function listActive(post: HttpPost, config: Aria2Config): Promise<A
 }
 
 /**
- * 取被暂停的任务。
+ * 取等待中与被暂停的任务。
  *
- * 必须单列一个接口：`tellActive` **不返回** paused 状态的任务。
- * 不查这个，用户暂停后一刷新页面，那些任务就从界面上消失了 ——
- * 连「继续」都没得点，只能去 aria2 那边手动恢复。
+ * 用 `aria2.tellWaiting`，**不是 `tellPaused`** —— aria2 没有后者，
+ * 调用会直接回 `No such method: aria2.tellPaused`。
+ * 暂停的任务就落在 waiting 队列里，其 `status` 是 `paused`。
+ *
+ * 为什么必须查：`tellActive` 不返回 paused 的任务。不查这个，用户暂停后
+ * 一刷新页面，那些任务就从界面上消失了 —— 连「继续」都没得点。
  */
-export async function listPaused(post: HttpPost, config: Aria2Config, limit = 100): Promise<Aria2Task[]> {
-  const result = await callRpc(post, config, 'aria2.tellPaused', [0, limit, TASK_KEYS]);
+export async function listWaiting(post: HttpPost, config: Aria2Config, limit = 100): Promise<Aria2Task[]> {
+  const result = await callRpc(post, config, 'aria2.tellWaiting', [0, limit, TASK_KEYS]);
   const list = Array.isArray(result) ? result : [];
   return list.map(parseTask).filter((task): task is Aria2Task => task !== null);
 }

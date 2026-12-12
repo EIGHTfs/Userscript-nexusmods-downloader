@@ -5,6 +5,7 @@ import {
   isAbsolutePath,
   listActive,
   listStopped,
+  listWaiting,
   normalizeOut,
   parseTask,
   ping,
@@ -123,6 +124,19 @@ describe('查询', () => {
   it('窄字段集必须含 gid（解析任务的前提）', () => {
     expect(STATUS_KEYS).toContain('gid');
     expect(TASK_KEYS).toContain('gid');
+  });
+
+  it('等待/暂停任务用 tellWaiting：aria2 没有 tellPaused 这个方法', async () => {
+    const methods: string[] = [];
+    const post = vi.fn(async (_url: string, body: string) => {
+      methods.push((JSON.parse(body) as { method: string }).method);
+      // 实测 aria2 的返回：暂停的任务就在 waiting 队列里，status 为 paused
+      return JSON.stringify({ result: [{ gid: 'g-paused', status: 'paused', files: [] }] });
+    });
+    const tasks = await listWaiting(post, CONFIG);
+    // 写成 tellPaused 会被 aria2 回 "No such method" —— 暂停的任务刷新后取不回来
+    expect(methods).toEqual(['aria2.tellWaiting']);
+    expect(tasks[0]?.status).toBe('paused');
   });
 
   it('活跃任务列表过滤掉坏数据', async () => {

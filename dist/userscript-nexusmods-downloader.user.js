@@ -856,8 +856,8 @@
 		const result = await callRpc(post, config, "aria2.tellActive", [TASK_KEYS]);
 		return (Array.isArray(result) ? result : []).map(parseTask).filter((task) => task !== null);
 	}
-	async function listPaused(post, config, limit = 100) {
-		const result = await callRpc(post, config, "aria2.tellPaused", [
+	async function listWaiting(post, config, limit = 100) {
+		const result = await callRpc(post, config, "aria2.tellWaiting", [
 			0,
 			limit,
 			TASK_KEYS
@@ -4170,8 +4170,8 @@
 						url: settings.aria2Url,
 						token: settings.aria2Token
 					};
-					const [active, paused] = await Promise.all([listActive(createGmPost(), config), listPaused(createGmPost(), config).catch(() => [])]);
-					tasks = [...active, ...paused];
+					const [active, waiting] = await Promise.all([listActive(createGmPost(), config), listWaiting(createGmPost(), config).catch(() => [])]);
+					tasks = [...active, ...waiting];
 				}
 			} catch {
 				return;

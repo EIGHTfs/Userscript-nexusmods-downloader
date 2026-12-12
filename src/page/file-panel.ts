@@ -27,7 +27,7 @@ import {
   summarizeSkipReasons,
 } from '../channel/aria2-claim';
 import { createSender, type Aria2SenderLike } from '../channel/aria2-send';
-import { type Aria2Task, getGlobalStat, listActive, listPaused, listStoppedRange, ping } from '../channel/aria2-tasks';
+import { type Aria2Task, getGlobalStat, listActive, listWaiting, listStoppedRange, ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadWithRetry } from '../channel/browser';
 import { downloadWithoutArchive } from '../channel/fallback';
 import { downloadViaGm, hasGmDownloadApi, probeFileName } from '../channel/gm-download';
@@ -1024,13 +1024,13 @@ export async function mountFilePanel(
         tasks = await deps.listActiveTasks();
       } else {
         const config = { url: settings.aria2Url, token: settings.aria2Token };
-        // 同时取在跑的和被暂停的：tellActive 不含 paused，只查它会让暂停的任务
+        // 同时取在跑的和等待/暂停的：tellActive 不含 paused，只查它会让暂停的任务
         // 在刷新后从界面消失，连「继续」都点不到
-        const [active, paused] = await Promise.all([
+        const [active, waiting] = await Promise.all([
           listActive(createGmPost(), config),
-          listPaused(createGmPost(), config).catch(() => [] as Aria2Task[]),
+          listWaiting(createGmPost(), config).catch(() => [] as Aria2Task[]),
         ]);
-        tasks = [...active, ...paused];
+        tasks = [...active, ...waiting];
       }
     } catch {
       // 认领是锦上添花：连不上不该影响文件列表显示
