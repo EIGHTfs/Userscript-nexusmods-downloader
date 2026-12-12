@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            Nexus Mods Downloader
 // @namespace       https://github.com/EIGHTfs/Userscript-nexusmods-downloader
-// @version         0.1.1
+// @version         0.1.2
 // @description     按 mod 建文件夹归档文件与图片，支持 aria2 远程下载、断点续传与已下载标记。
 // @description:en  Per-mod folders for files and images, aria2 remote downloads, resumable transfers and downloaded markers for Nexus Mods.
 // @license         MIT
@@ -4291,6 +4291,7 @@
 				panel.setStatus("归档目录没有写入权限，请重新授权", "error");
 				return;
 			}
+			await refreshAuth();
 			row?.setAttribute("state", "downloading");
 			row?.setProgress(0, "正在获取下载地址…");
 			panel.setStatus("正在获取下载地址…");

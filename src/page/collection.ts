@@ -145,6 +145,8 @@ export async function mountCollectionPanel(
       panel.setStatus('归档目录没有写入权限，请重新授权', 'error');
       return;
     }
+    // 权限是点下载时才重新要到的，徽章还停在「需重新授权」会与正在下载的事实冲突
+    await refreshAuth();
 
     row?.setAttribute('state', 'downloading');
     row?.setProgress(0, '正在获取下载地址…');
