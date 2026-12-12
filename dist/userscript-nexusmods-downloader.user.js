@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            Nexus Mods Downloader
 // @namespace       https://github.com/EIGHTfs/Userscript-nexusmods-downloader
-// @version         0.1.2
+// @version         0.1.3
 // @description     按 mod 建文件夹归档文件与图片，支持 aria2 远程下载、断点续传与已下载标记。
 // @description:en  Per-mod folders for files and images, aria2 remote downloads, resumable transfers and downloaded markers for Nexus Mods.
 // @license         MIT
@@ -2562,6 +2562,12 @@
           </svg>
           刷新
         </button>
+        <button type="button" data-tool="download-all" title="下载合集内全部文件" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+          <span class="download-all-label">全部下载</span>
+        </button>
         <button type="button" data-tool="images" title="下载图片到 mod 目录">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
@@ -2611,6 +2617,7 @@
 		#account = null;
 		#auth = null;
 		#imagesAria2Button = null;
+		#downloadAllButton = null;
 		#total = null;
 		#totalBar = null;
 		#totalLoaded = null;
@@ -2662,6 +2669,7 @@
 			this.#account = root.querySelector(".account");
 			this.#auth = root.querySelector(".auth");
 			this.#imagesAria2Button = root.querySelector("button[data-tool=\"images-aria2\"]");
+			this.#downloadAllButton = root.querySelector("button[data-tool=\"download-all\"]");
 			this.#total = root.querySelector(".total");
 			this.#totalBar = root.querySelector(".total-bar > i");
 			this.#totalLoaded = root.querySelector(".total-text .loaded");
@@ -2749,6 +2757,13 @@
 		}
 		setAria2Ready(ready) {
 			if (this.#imagesAria2Button) this.#imagesAria2Button.disabled = !ready;
+		}
+		setDownloadAll(label, disabled = false) {
+			if (!this.#downloadAllButton) return;
+			this.#downloadAllButton.hidden = !label;
+			this.#downloadAllButton.disabled = !label || disabled;
+			const text = this.#downloadAllButton.querySelector(".download-all-label");
+			if (text && label) text.textContent = label;
 		}
 		setTotal(state) {
 			if (!this.#total) return;
@@ -4202,8 +4217,12 @@
 			panel.remove();
 		} };
 	}
+	var SEND_GAP_MS = 300;
 	function messageOf(error) {
 		return error?.message ?? String(error);
+	}
+	function delay(ms) {
+		return new Promise((resolve) => window.setTimeout(resolve, ms));
 	}
 	function toPanelFile(file) {
 		return {
@@ -4223,18 +4242,25 @@
 		container.append(panel);
 		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
 		const downloadFile = deps.downloadFile ?? downloadWithRetry;
+		const settings = loadSettings();
+		const sender = deps.sender !== void 0 ? deps.sender : settings.aria2Url.trim() ? createSender(createGmPost(), {
+			url: settings.aria2Url,
+			token: settings.aria2Token
+		}, { connections: aria2Connections() }) : null;
 		let detail = null;
 		let rootHandle = deps.rootHandle ?? null;
 		let stopped = false;
+		let downloadAllRunning = false;
 		let queue = Promise.resolve();
 		panel.setSummary("合集");
 		panel.setStatus("正在读取合集清单…");
-		panel.setAccountHidden(true);
+		const viewer = pickViewer();
+		panel.setAccount(viewer.name, viewer.role);
 		panel.setAuthState({ channel: "fsa" });
 		async function pickArchiveRoot() {
 			const picker = pickerApi();
 			if (!picker) {
-				panel.setStatus("当前环境不提供目录选择器，合集下载需要归档目录", "error");
+				panel.setStatus("当前环境不提供目录选择器，浏览器通道需要归档目录", "error");
 				return;
 			}
 			try {
@@ -4279,9 +4305,10 @@
 			panel.setSummary(`${loaded.collectionName} r${loaded.revisionNumber}`);
 			panel.setStatus(`共 ${loaded.modCount} 个 mod · 合计 ${formatBytes(loaded.totalSize)}`);
 			panel.setFiles(loaded.files.map(toPanelFile));
+			panel.setDownloadAll(`全部下载 ${loaded.files.length}`);
 			await refreshAuth();
 		}
-		async function downloadOne(file, row) {
+		async function downloadToFs(file, row) {
 			if (!detail) return;
 			if (!rootHandle) {
 				panel.setStatus("还没有归档目录：请先在任意 mod 详情页选一次目录", "error");
@@ -4332,12 +4359,83 @@
 				panel.setStatus(`下载失败：${messageOf(error)}`, "error");
 			}
 		}
+		async function sendToAria2(file, row) {
+			if (!detail || !sender) return;
+			row?.setAttribute("state", "downloading");
+			row?.setProgress(0, "正在获取下载地址…");
+			try {
+				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
+					domain: context.domain,
+					modId: file.modId,
+					fileId: file.fileId,
+					gameId: detail.gameId
+				});
+				const remoteRoot = settings.archiveRoot.trim().replace(/\/+$/, "");
+				const folder = collectionFolderPath(detail.gameName, detail.collectionName, detail.revisionNumber, file.modName);
+				const gid = await sender.send({
+					url,
+					dir: remoteRoot ? `${remoteRoot}/${folder}` : void 0,
+					out: fileNameFromUrl(url) || normalizeFileName(file.fileName) || void 0
+				});
+				row?.setProgress(0, "已交给 aria2");
+				panel.setStatus(`已交给 aria2（gid ${gid}）`, "ok");
+				sender.watch(gid, (task) => {
+					const done = task.completedLength;
+					const total = task.totalLength || file.sizeInBytes || 0;
+					if (task.status === "complete") {
+						row?.setAttribute("state", "done");
+						row?.setProgress(100, `${formatBytes(done)} · 已归档`);
+						row?.setInfo({
+							...toPanelFile(file),
+							downloaded: true
+						});
+						return;
+					}
+					if (task.status === "error") {
+						row?.setAttribute("state", "error");
+						row?.setProgress(0, task.errorMessage || "aria2 下载失败");
+						return;
+					}
+					const percent = percentOf(done, total);
+					row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
+				});
+			} catch (error) {
+				row?.setAttribute("state", "error");
+				row?.setProgress(0, "提交失败");
+				panel.setStatus(`提交 aria2 失败：${messageOf(error)}`, "error");
+			}
+		}
+		async function downloadOne(file, row) {
+			if (sender) return sendToAria2(file, row);
+			return downloadToFs(file, row);
+		}
+		async function downloadAll() {
+			if (!detail || downloadAllRunning) return;
+			const files = detail.files;
+			downloadAllRunning = true;
+			panel.setDownloadAll("下载中…", true);
+			let started = 0;
+			try {
+				for (const file of files) {
+					const row = panel.rowOf(file.fileId);
+					if (row?.getAttribute("state") === "done") continue;
+					await downloadOne(file, row);
+					started += 1;
+					panel.setStatus(`已发起 ${started}/${files.length}：${file.modName}`);
+					if (started < files.length) await delay(SEND_GAP_MS);
+				}
+				panel.setStatus(`已全部交给 ${sender ? "aria2" : "浏览器通道"}（${started} 个）`, "ok");
+			} finally {
+				downloadAllRunning = false;
+				panel.setDownloadAll(`全部下载 ${files.length}`);
+			}
+		}
 		panel.addEventListener(eventName("download"), (event) => {
 			const payload = event.detail;
 			const file = detail?.files.find((item) => item.fileId === payload.fileId);
 			if (!file) return;
-			if (payload.channel === "aria2") {
-				panel.setStatus("合集下载目前只走浏览器通道，aria2 通道还没接", "info");
+			if (payload.channel === "aria2" && sender) {
+				sendToAria2(file, payload.row);
 				return;
 			}
 			queue = queue.then(() => downloadOne(file, payload.row)).catch(() => void 0);
@@ -4346,6 +4444,7 @@
 			const tool = event.detail?.tool;
 			if (tool === "refresh") reload();
 			if (tool === "pair") pickArchiveRoot();
+			if (tool === "download-all") downloadAll();
 		});
 		await reload();
 		return {

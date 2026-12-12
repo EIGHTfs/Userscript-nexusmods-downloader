@@ -28,7 +28,7 @@ export interface PanelFile extends FileRowInfo {
   fileId: string;
 }
 
-export type ToolAction = 'refresh' | 'images' | 'images-aria2' | 'pair';
+export type ToolAction = 'refresh' | 'images' | 'images-aria2' | 'pair' | 'download-all';
 
 /** 面板对外抛出的事件载荷 */
 export interface PanelDownloadDetail {
@@ -309,6 +309,12 @@ PANEL_TEMPLATE.innerHTML = `
           </svg>
           刷新
         </button>
+        <button type="button" data-tool="download-all" title="下载合集内全部文件" hidden>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+          <span class="download-all-label">全部下载</span>
+        </button>
         <button type="button" data-tool="images" title="下载图片到 mod 目录">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="3" y="3" width="18" height="18" rx="2" /><circle cx="8.5" cy="8.5" r="1.5" /><polyline points="21 15 16 10 5 21" />
@@ -365,6 +371,7 @@ export class PanelElement extends HTMLElement {
   #account: HTMLElement | null = null;
   #auth: HTMLElement | null = null;
   #imagesAria2Button: HTMLButtonElement | null = null;
+  #downloadAllButton: HTMLButtonElement | null = null;
   #total: HTMLElement | null = null;
   #totalBar: HTMLElement | null = null;
   #totalLoaded: HTMLElement | null = null;
@@ -427,6 +434,7 @@ export class PanelElement extends HTMLElement {
     this.#account = root.querySelector('.account') as HTMLElement | null;
     this.#auth = root.querySelector('.auth') as HTMLElement | null;
     this.#imagesAria2Button = root.querySelector('button[data-tool="images-aria2"]') as HTMLButtonElement | null;
+    this.#downloadAllButton = root.querySelector('button[data-tool="download-all"]') as HTMLButtonElement | null;
     this.#total = root.querySelector('.total') as HTMLElement | null;
     this.#totalBar = root.querySelector('.total-bar > i') as HTMLElement | null;
     this.#totalLoaded = root.querySelector('.total-text .loaded') as HTMLElement | null;
@@ -557,6 +565,18 @@ export class PanelElement extends HTMLElement {
   /** aria2 可用性决定「图片→aria2」是否可点；文件行上的按钮状态由行自己管 */
   setAria2Ready(ready: boolean): void {
     if (this.#imagesAria2Button) this.#imagesAria2Button.disabled = !ready;
+  }
+
+  /**
+   * 合集页的「全部下载」入口；label 传 null 表示当前页面不提供整批下载（详情页就是如此）。
+   * 文本里带上数量，用户点之前就知道这一下要下多少个文件。
+   */
+  setDownloadAll(label: string | null, disabled = false): void {
+    if (!this.#downloadAllButton) return;
+    this.#downloadAllButton.hidden = !label;
+    this.#downloadAllButton.disabled = !label || disabled;
+    const text = this.#downloadAllButton.querySelector('.download-all-label');
+    if (text && label) text.textContent = label;
   }
 
   /** 总进度：多个文件同时下时看整体；没有进行中的任务时整块隐藏 */
