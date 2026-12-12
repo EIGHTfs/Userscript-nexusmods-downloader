@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            Nexus Mods Downloader
 // @namespace       https://github.com/EIGHTfs/Userscript-nexusmods-downloader
-// @version         0.1.3
+// @version         0.1.4
 // @description     按 mod 建文件夹归档文件与图片，支持 aria2 远程下载、断点续传与已下载标记。
 // @description:en  Per-mod folders for files and images, aria2 remote downloads, resumable transfers and downloaded markers for Nexus Mods.
 // @license         MIT
