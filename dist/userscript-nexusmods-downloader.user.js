@@ -3663,8 +3663,8 @@
 				files: currentFiles.map((file) => ({
 					fileId: file.fileId,
 					name: file.name,
-					version: "",
-					modId: modId || 0
+					version: file.version ?? "",
+					...file.uri ? { uri: file.uri } : {}
 				})),
 				modId
 			});
@@ -3922,6 +3922,7 @@
 				version: file.version,
 				sizeInBytes: file.sizeInBytes,
 				category: file.category,
+				uri: file.uri,
 				downloaded: matchDownloadedByName(file.name, pageDownloaded)
 			};
 		}

@@ -46,6 +46,13 @@ export interface PanelFileSeed {
   version?: string;
   sizeInBytes: number;
   category?: string;
+  /**
+   * 接口给的原始下载直链。
+   *
+   * aria2 认领要靠它做二级精确匹配（URL 文件名与接口给的一致），
+   * 传丢了就只剩标题+版本这类弱判据，认领会大面积失败。
+   */
+  uri?: string;
   /** 页面自己判断的已下载（详情页读站点标记；合集页没有这一项） */
   downloaded?: boolean;
 }
@@ -186,6 +193,21 @@ async function probeAria2(url: string, token: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/**
+ * 把行数据转成认领用的文件描述。
+ *
+ * 单独成函数是为了能被测试钉住：`uri` 一旦漏传，认领就只剩标题+版本这类弱判据，
+ * 表现是「刷新页面后 aria2 在跑的任务接不回来」，而且不报任何错。
+ */
+export function toClaimFiles(files: PanelFileSeed[]): ClaimFile[] {
+  return files.map((file) => ({
+    fileId: file.fileId,
+    name: file.name,
+    version: file.version ?? '',
+    ...(file.uri ? { uri: file.uri } : {}),
+  }));
 }
 
 export async function mountFilePanel(
@@ -759,7 +781,12 @@ export async function mountFilePanel(
     const modId = source.backfillModId ?? 0;
     const { claimed, skipped } = claimTasks({
       tasks,
-      files: currentFiles.map((file) => ({ fileId: file.fileId, name: file.name, version: '', modId: modId || 0 })),
+      files: currentFiles.map((file) => ({
+        fileId: file.fileId,
+        name: file.name,
+        version: file.version ?? '',
+        ...(file.uri ? { uri: file.uri } : {}),
+      })),
       modId,
     });
     let recovered = 0;

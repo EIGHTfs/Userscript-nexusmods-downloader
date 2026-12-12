@@ -1,0 +1,187 @@
+// @vitest-environment happy-dom
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_SETTINGS, type Settings } from '../src/core/settings';
+import type { Aria2SenderLike } from '../src/channel/aria2-send';
+import type { Aria2Task } from '../src/channel/aria2-tasks';
+import { toClaimFiles } from '../src/page/file-panel';
+import { mountCollectionPanel } from '../src/page/collection';
+import type { GqlTransport } from '../src/page/gql';
+
+/**
+ * 「全部下载」必须真的把每个文件都发出去，以及认领必须带上 uri。
+ *
+ * 这两条都是**没有任何报错**就会静默失效的地方：
+ *   - 整批只发出一个：用户看到进度走了一个就停，像站点限速
+ *   - 认领丢了 uri：刷新页面后 aria2 在跑的任务接不回来，界面一片空白
+ */
+
+const COLLECTION_URL = 'https://www.nexusmods.com/games/samplegame/collections/abc123/mods';
+
+function collectionResponse(count: number) {
+  return {
+    collectionRevision: {
+      modCount: count,
+      revisionNumber: 1,
+      totalSize: count * 1024,
+      collection: { id: 1, name: 'Sample Collection', slug: 'abc123' },
+      modFiles: Array.from({ length: count }, (_unused, index) => ({
+        optional: false,
+        fileId: 1000 + index,
+        file: {
+          name: `file-${index}`,
+          sizeInBytes: String(1024 * (index + 1)),
+          mod: { modId: 500 + index, name: `Sample Mod ${index}`, game: { id: '1704', name: 'Sample Game' } },
+        },
+      })),
+    },
+  };
+}
+
+function stubTransport(count: number): GqlTransport {
+  return async () => collectionResponse(count) as unknown;
+}
+
+/** 直链接口：每次给一个带文件名的 CDN 地址 */
+function stubFetch(): typeof fetch {
+  return (async () =>
+    new Response(JSON.stringify({ url: 'https://cdn.nexusmods.com/1/2/sample-mod-2-3-1.0-1762702023.zip' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })) as unknown as typeof fetch;
+}
+
+function stubSender(): Aria2SenderLike & { sent: string[] } {
+  const sent: string[] = [];
+  const sender = {
+    sent,
+    send: vi.fn(async (request: { url: string }) => {
+      sent.push(request.url);
+      return `gid-${sent.length}`;
+    }),
+    watch: vi.fn(() => ({ stop: () => undefined })),
+    remove: vi.fn(async () => undefined),
+  };
+  return sender as unknown as Aria2SenderLike & { sent: string[] };
+}
+
+function settingsOf(): Settings {
+  return { ...DEFAULT_SETTINGS, aria2Url: 'http://127.0.0.1:6800/jsonrpc', archiveRoot: '/downloads' };
+}
+
+beforeEach(() => {
+  document.body.innerHTML = '<div id="dock"></div>';
+});
+
+describe('合集整批下载', () => {
+  it('7 个文件就发 7 次，不是只发第一个', async () => {
+    const sender = stubSender();
+    const controller = await mountCollectionPanel(document.getElementById('dock') as HTMLElement, {
+      href: COLLECTION_URL,
+      gqlTransport: stubTransport(7),
+      fetchImpl: stubFetch(),
+      settings: settingsOf(),
+      aria2Sender: sender,
+      aria2Ready: true,
+    });
+    expect(controller).not.toBeNull();
+
+    // 点工具栏的「全部下载」
+    const root = (document.querySelector('nexus-dl-panel') as HTMLElement).shadowRoot as ShadowRoot;
+    (root.querySelector('button[data-tool="download-all"]') as HTMLButtonElement).click();
+
+    // 批间隔 300ms，7 个约 1.8 秒
+    await vi.waitFor(() => expect(sender.sent.length).toBe(7), { timeout: 8000, interval: 100 });
+    expect(sender.send).toHaveBeenCalledTimes(7);
+  });
+
+  it('已完成的文件不会重发', async () => {
+    const sender = stubSender();
+    const controller = await mountCollectionPanel(document.getElementById('dock') as HTMLElement, {
+      href: COLLECTION_URL,
+      gqlTransport: stubTransport(3),
+      fetchImpl: stubFetch(),
+      settings: settingsOf(),
+      aria2Sender: sender,
+      aria2Ready: true,
+    });
+    expect(controller).not.toBeNull();
+
+    const root = (document.querySelector('nexus-dl-panel') as HTMLElement).shadowRoot as ShadowRoot;
+    // 先手工把第二个文件标成已完成，模拟重跑一次合集
+    const rows = root.querySelectorAll('nexus-dl-file-row');
+    rows[1].setAttribute('state', 'done');
+
+    (root.querySelector('button[data-tool="download-all"]') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(sender.sent.length).toBe(2), { timeout: 8000, interval: 100 });
+    expect(sender.send).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('认领用的文件描述', () => {
+  it('uri 必须原样带出来', () => {
+    const [claim] = toClaimFiles([
+      {
+        fileId: '123',
+        name: 'Sample Mod',
+        version: '1.0',
+        sizeInBytes: 100,
+        uri: 'https://cdn.nexusmods.com/1/2/sample-mod-2-123-1.0-1700000000.zip',
+      },
+    ]);
+    expect(claim.uri).toBe('https://cdn.nexusmods.com/1/2/sample-mod-2-123-1.0-1700000000.zip');
+  });
+
+  it('没有 uri 时不塞空字段，避免把它当成「有直链」去比对', () => {
+    const [claim] = toClaimFiles([{ fileId: '123', name: 'Sample Mod', sizeInBytes: 100 }]);
+    expect(claim.uri).toBeUndefined();
+    expect(claim.version).toBe('');
+  });
+});
+
+describe('刷新后认领 aria2 任务', () => {
+  it('按直链精确匹配回来，并把行标成下载中', async () => {
+    // 直链必须是站点真实形态 nexus-cdn.com/<gameId>/<modId>/<文件名>，
+    // 认领靠这个形状切出 fileId；域名写错会直接解析失败、静默认不到
+    const uri = 'https://files.nexus-cdn.com/1704/500/sample-mod-500-1000-1.0-1762702023.zip';
+    const activeTask: Aria2Task = {
+      gid: 'gid-active',
+      status: 'active',
+      completedLength: 512,
+      totalLength: 1024,
+      downloadSpeed: 0,
+      errorMessage: '',
+      dir: '/downloads',
+      files: [{ index: '1', path: '/downloads/x.zip', length: '1024', completedLength: '512', selected: 'true', uri }],
+    } as unknown as Aria2Task;
+
+    const { mountFilePanel } = await import('../src/page/file-panel');
+    const container = document.getElementById('dock') as HTMLElement;
+    await mountFilePanel(
+      container,
+      {
+        summary: () => 'Sample Mod',
+        load: async () => ({
+          gameId: '1704',
+          files: [{ fileId: '1000', name: 'Sample Mod 0', version: '1.0', sizeInBytes: 1024, uri }],
+        }),
+        modIdFor: () => 500,
+        folderFor: () => 'Sample Game/Sample Mod 0',
+        backfillModId: 500,
+      },
+      {
+        gqlTransport: stubTransport(1),
+        settings: settingsOf(),
+        aria2Sender: stubSender(),
+        aria2Ready: true,
+        listActiveTasks: async () => [activeTask],
+      },
+    );
+
+    const root = (container.querySelector('nexus-dl-panel') as HTMLElement).shadowRoot as ShadowRoot;
+    await vi.waitFor(
+      () => expect(root.querySelector('nexus-dl-file-row')?.getAttribute('state')).toBe('downloading'),
+      { timeout: 5000, interval: 50 },
+    );
+    expect(root.querySelector('.status')?.textContent).toContain('已恢复 1 个');
+  });
+});

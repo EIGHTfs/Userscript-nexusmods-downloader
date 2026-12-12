@@ -101,6 +101,8 @@ export async function mountDetailPanel(
       version: file.version,
       sizeInBytes: file.sizeInBytes,
       category: file.category,
+      // 认领 aria2 任务时要靠直链做精确匹配，这里必须原样带上
+      uri: file.uri,
       // 站点的逐文件「已下载」标记：换设备或清过存储时本地是空的，这个能把差额补上
       downloaded: matchDownloadedByName(file.name, pageDownloaded),
     };
