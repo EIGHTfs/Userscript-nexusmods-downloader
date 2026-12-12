@@ -190,8 +190,15 @@ export async function mountCollectionPanel(
         await controller.downloadFile(seed.fileId);
         started += 1;
 
+        const status = controller.panel.statusText();
+        // 限流一出现就停：这不是「偶发失败」，继续打只会把冷却时间越拖越长
+        if (/限流|过于频繁/.test(status)) {
+          controller.panel.setStatus(`${status}　已停止整批，等冷却结束再继续`, 'error');
+          return;
+        }
+
         // 下载通道不返回成败，只能看状态行文字：这是不侵入通道的判据
-        if (/失败|连不上|没有写入权限|未授权/.test(controller.panel.statusText())) {
+        if (/失败|连不上|没有写入权限|未授权/.test(status)) {
           failures += 1;
           if (failures >= 3) {
             controller.panel.setStatus('连续 3 个文件没发起成功，已停止：先检查 aria2 连接与目录授权', 'error');

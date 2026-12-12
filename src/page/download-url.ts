@@ -15,6 +15,8 @@
  * 时 instanceof 会失效，这类错误会被漏判成别的类型。
  */
 
+import { parseRetryAfterMs } from '../core/retry-after';
+
 export type DownloadUrlErrorCode =
   | 'NO_GAME'
   | 'AUTH'
@@ -27,11 +29,18 @@ export type DownloadUrlErrorCode =
 
 export class DownloadUrlError extends Error {
   readonly code: DownloadUrlErrorCode;
+  /**
+   * 站点在 `Retry-After` 里给出的等待时长（毫秒）。
+   *
+   * 只有限流类错误会带；调用方可以据此安排冷却，也让提示能说清「多少秒后再试」。
+   */
+  readonly retryAfterMs: number;
 
-  constructor(code: DownloadUrlErrorCode, message: string) {
+  constructor(code: DownloadUrlErrorCode, message: string, retryAfterMs = 0) {
     super(message);
     this.name = 'DownloadUrlError';
     this.code = code;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -103,7 +112,16 @@ export async function generateDownloadUrl(
       throw new DownloadUrlError('FORBIDDEN', '没有下载权限（登录失效、需要 Premium，或作者未开放该文件）');
     }
     if (response.status === 429) {
-      throw new DownloadUrlError('RATE_LIMIT', '请求过于频繁，站点已限流');
+      // 站点的 Retry-After 要么是秒数要么是 HTTP-date，解析出来既能提示也能安排冷却
+      // 头部读不到不算错误：某些环境/桩响应没有 headers，此时按「没有提示」处理
+      const retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'));
+      throw new DownloadUrlError(
+        'RATE_LIMIT',
+        retryAfterMs
+          ? `请求过于频繁，站点已限流（建议 ${Math.ceil(retryAfterMs / 1000)} 秒后再试）`
+          : '请求过于频繁，站点已限流',
+        retryAfterMs,
+      );
     }
     throw new DownloadUrlError('API', `生成下载链接失败（HTTP ${response.status}）`);
   }
@@ -155,18 +173,29 @@ export async function resolveDownloadUrl(deps: ResolveDeps, params: ResolveParam
   const doFetch = deps.fetchImpl ?? fetch;
   let status = 0;
   let html = '';
+  /** 限流时站点给的等待时长：留到 try 外面用，因为它要拼进错误信息 */
+  let retryAfterMs = 0;
   try {
     const response = await doFetch(FILE_PAGE_PATH(params.domain, params.modId, params.fileId), {
       credentials: 'include',
     });
     status = response.status;
+    if (response.status === 429) retryAfterMs = parseRetryAfterMs(response.headers?.get?.('retry-after'));
     html = response.ok ? await response.text() : '';
   } catch {
     throw new DownloadUrlError('NETWORK', '网络错误，无法打开文件页');
   }
 
   if (!html) {
-    if (status === 429) throw new DownloadUrlError('RATE_LIMIT', '请求过于频繁，站点已限流');
+    if (status === 429) {
+      throw new DownloadUrlError(
+        'RATE_LIMIT',
+        retryAfterMs
+          ? `请求过于频繁，站点已限流（建议 ${Math.ceil(retryAfterMs / 1000)} 秒后再试）`
+          : '请求过于频繁，站点已限流',
+        retryAfterMs,
+      );
+    }
     if (status === 401 || status === 403) {
       throw new DownloadUrlError('FORBIDDEN', '没有下载权限（登录失效、需要 Premium，或作者未开放该文件）');
     }

@@ -200,3 +200,37 @@ describe('两步解析', () => {
     expect(sleep).toHaveBeenCalledWith(800);
   });
 });
+
+/**
+ * 限流时站点会在 `Retry-After` 里给出等待时长。
+ *
+ * 两个用途：提示里写明「多少秒后再试」，以及把秒数交给上层安排冷却。
+ * 读不到头时按「没有提示」处理，不能因此把 429 误判成网络错误。
+ */
+describe('限流与 Retry-After', () => {
+  function limited(headerValue?: string) {
+    return async () =>
+      new Response('', {
+        status: 429,
+        headers: headerValue === undefined ? {} : { 'retry-after': headerValue },
+      });
+  }
+
+  it('带 Retry-After 时把秒数写进提示，并带出 retryAfterMs', async () => {
+    const error = await generateDownloadUrl({ fetchImpl: limited('120') as unknown as typeof fetch }, '1', '2').catch(
+      (caught: unknown) => caught,
+    );
+    expect((error as { code: string }).code).toBe('RATE_LIMIT');
+    expect((error as { retryAfterMs: number }).retryAfterMs).toBe(120_000);
+    expect((error as Error).message).toContain('建议 120 秒后再试');
+  });
+
+  it('没有这个头时按原样提示，retryAfterMs 为 0', async () => {
+    const error = await generateDownloadUrl({ fetchImpl: limited() as unknown as typeof fetch }, '1', '2').catch(
+      (caught: unknown) => caught,
+    );
+    expect((error as { code: string }).code).toBe('RATE_LIMIT');
+    expect((error as { retryAfterMs: number }).retryAfterMs).toBe(0);
+    expect((error as Error).message).toBe('请求过于频繁，站点已限流');
+  });
+});

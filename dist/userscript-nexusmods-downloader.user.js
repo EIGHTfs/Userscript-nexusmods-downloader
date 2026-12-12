@@ -3113,12 +3113,25 @@
 		}
 	};
 	if (!customElements.get(tag("panel"))) customElements.define(tag("panel"), PanelElement);
+	function parseRetryAfterMs(headerValue, now = Date.now()) {
+		const raw = String(headerValue ?? "").trim();
+		if (!raw) return 0;
+		if (/^\d+$/.test(raw)) {
+			const seconds = Number.parseInt(raw, 10);
+			return Number.isFinite(seconds) ? Math.max(0, seconds * 1e3) : 0;
+		}
+		const when = Date.parse(raw);
+		if (!Number.isFinite(when)) return 0;
+		return Math.max(0, when - now);
+	}
 	var DownloadUrlError = class extends Error {
 		code;
-		constructor(code, message) {
+		retryAfterMs;
+		constructor(code, message, retryAfterMs = 0) {
 			super(message);
 			this.name = "DownloadUrlError";
 			this.code = code;
+			this.retryAfterMs = retryAfterMs;
 		}
 	};
 	var GENERATE_PATH = "/Core/Libs/Common/Managers/Downloads?GenerateDownloadUrl";
@@ -3157,7 +3170,10 @@
 		}
 		if (!response.ok) {
 			if (response.status === 401 || response.status === 403) throw new DownloadUrlError("FORBIDDEN", "没有下载权限（登录失效、需要 Premium，或作者未开放该文件）");
-			if (response.status === 429) throw new DownloadUrlError("RATE_LIMIT", "请求过于频繁，站点已限流");
+			if (response.status === 429) {
+				const retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after"));
+				throw new DownloadUrlError("RATE_LIMIT", retryAfterMs ? `请求过于频繁，站点已限流（建议 ${Math.ceil(retryAfterMs / 1e3)} 秒后再试）` : "请求过于频繁，站点已限流", retryAfterMs);
+			}
 			throw new DownloadUrlError("API", `生成下载链接失败（HTTP ${response.status}）`);
 		}
 		let payload;
@@ -3189,15 +3205,17 @@
 		const doFetch = deps.fetchImpl ?? fetch;
 		let status = 0;
 		let html = "";
+		let retryAfterMs = 0;
 		try {
 			const response = await doFetch(FILE_PAGE_PATH(params.domain, params.modId, params.fileId), { credentials: "include" });
 			status = response.status;
+			if (response.status === 429) retryAfterMs = parseRetryAfterMs(response.headers?.get?.("retry-after"));
 			html = response.ok ? await response.text() : "";
 		} catch {
 			throw new DownloadUrlError("NETWORK", "网络错误，无法打开文件页");
 		}
 		if (!html) {
-			if (status === 429) throw new DownloadUrlError("RATE_LIMIT", "请求过于频繁，站点已限流");
+			if (status === 429) throw new DownloadUrlError("RATE_LIMIT", retryAfterMs ? `请求过于频繁，站点已限流（建议 ${Math.ceil(retryAfterMs / 1e3)} 秒后再试）` : "请求过于频繁，站点已限流", retryAfterMs);
 			if (status === 401 || status === 403) throw new DownloadUrlError("FORBIDDEN", "没有下载权限（登录失效、需要 Premium，或作者未开放该文件）");
 			if (apiError) throw apiError;
 			throw new DownloadUrlError("API", `文件页返回空内容（HTTP ${status}）`);
@@ -4888,7 +4906,12 @@
 					if (controller.panel.rowOf(seed.fileId)?.getAttribute("state") === "done") continue;
 					await controller.downloadFile(seed.fileId);
 					started += 1;
-					if (/失败|连不上|没有写入权限|未授权/.test(controller.panel.statusText())) {
+					const status = controller.panel.statusText();
+					if (/限流|过于频繁/.test(status)) {
+						controller.panel.setStatus(`${status}　已停止整批，等冷却结束再继续`, "error");
+						return;
+					}
+					if (/失败|连不上|没有写入权限|未授权/.test(status)) {
 						failures += 1;
 						if (failures >= 3) {
 							controller.panel.setStatus("连续 3 个文件没发起成功，已停止：先检查 aria2 连接与目录授权", "error");
