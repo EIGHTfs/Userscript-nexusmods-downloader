@@ -205,6 +205,44 @@ export async function fetchDetailFiles(
  * 合集锁定的是「revision 里指定的那个文件」，不是各 mod 的最新版 —— 这是合集的语义，
  * 照它给的 fileId 下即可，不要自己去换最新文件，否则整套就不是作者验过的组合了。
  */
+/**
+ * 按 memberId 取账号名字与身份。
+ *
+ * 新站头部不再渲染用户名（只有头像），名字要点开菜单才出现；头像地址里带着 memberId，
+ * 用它反查比展开菜单干净，也不会因为菜单没开就显示成「未登录」。
+ */
+export const VIEWER_QUERY = `query Viewer($id: Int!) {
+  user(id: $id) {
+    name
+    memberId
+    membershipRoles
+    roles
+  }
+}`;
+
+export async function fetchViewer(
+  transport: GqlTransport,
+  memberId: number,
+): Promise<{ name: string; membershipRoles: unknown; roles: unknown }> {
+  if (!memberId) throw new Error('缺少账号标识');
+  const data = (await transport(VIEWER_QUERY, { id: memberId }, 'Viewer')) as {
+    user?: { name?: unknown; membershipRoles?: unknown; roles?: unknown } | null;
+  } | null;
+  const user = data?.user;
+  if (!user) throw new Error('取不到账号信息');
+  return {
+    name: String(user.name ?? '').trim(),
+    membershipRoles: user.membershipRoles,
+    roles: user.roles,
+  };
+}
+
+/**
+ * 合集里的一个条目。
+ *
+ * 合集锁定的是「revision 里指定的那个文件」，不是各 mod 的最新版 —— 这是合集的语义，
+ * 照它给的 fileId 下即可，不要自己去换最新文件，否则整套就不是作者验过的组合了。
+ */
 export interface CollectionFile {
   fileId: string;
   /** 每个文件属于不同 mod，换直链时要用它自己的 modId */

@@ -42,3 +42,36 @@ export function roleOf(roleText: string): ViewerRole {
 export function pickViewer(root: ParentNode = document): { name: string; role: ViewerRole } {
   return { name: pickViewerName(root), role: roleOf(pickViewerRoleText(root)) };
 }
+
+/**
+ * 账号头像里带的 memberId。
+ *
+ * 新站头部（`/games/...` 那些页面）不再渲染用户名，只有头像，名字要点开菜单才出现；
+ * 但头像地址始终是 `avatars.nexusmods.com/<memberId>/100`，用它反查比展开菜单干净。
+ * 新老站都有这个头像节点，所以这一条两种页面通用。
+ */
+const AVATAR_MEMBER_ID = /avatars\.nexusmods\.com\/(\d+)\//i;
+
+export function pickViewerMemberId(root: ParentNode = document): number {
+  const image = root.querySelector(
+    'button#profile-menu img, .user-profile-menu-info img.profile-pic, img[data-testid="profile-image"]',
+  );
+  const matched = AVATAR_MEMBER_ID.exec(image?.getAttribute('src') ?? '');
+  return matched ? Number.parseInt(matched[1], 10) : 0;
+}
+
+/**
+ * 把接口给的身份数组归到四档。
+ *
+ * 站点在接口里用的是小写枚举（`member` / `premium` …），作者身份另在 `roles` 里；
+ * 判定顺序与 DOM 那条一致：组合身份里 premium 优先。
+ */
+export function roleOfMembershipRoles(membershipRoles: unknown, roles: unknown = []): ViewerRole {
+  const all = [...(Array.isArray(membershipRoles) ? membershipRoles : []), ...(Array.isArray(roles) ? roles : [])]
+    .map((entry) => String(entry ?? '').toLowerCase())
+    .filter(Boolean);
+  if (all.some((entry) => entry.includes('premium'))) return 'premium';
+  if (all.some((entry) => entry.includes('supporter'))) return 'supporter';
+  if (all.some((entry) => entry.includes('author'))) return 'author';
+  return 'member';
+}

@@ -20,6 +20,16 @@
 
 (function() {
 	"use strict";
+	var __defProp = Object.defineProperty;
+	var __exportAll = (all, flags) => {
+		let target = Object.setPrototypeOf({}, null);
+		for (var name in all) __defProp(target, name, {
+			get: all[name],
+			enumerable: true
+		});
+		if (!(flags & 1)) __defProp(target, Symbol.toStringTag, { value: "Module" });
+		return flags & 2 ? target : Object.preventExtensions(target);
+	};
 	var PREFIX = "nexus-dl";
 	function tag(name) {
 		return `${PREFIX}-${name}`;
@@ -899,6 +909,7 @@
 	function writeJson(name, value) {
 		store().write(storageKey(name), JSON.stringify(value));
 	}
+	var settings_exports = __exportAll({ loadSettings: () => loadSettings });
 	var DEFAULT_SETTINGS = {
 		archiveRoot: "",
 		autoArchive: true,
@@ -1294,6 +1305,24 @@
 		}
 	};
 	if (!customElements.get(tag("settings"))) customElements.define(tag("settings"), SettingsElement);
+	function splitIntoBatches(items, size) {
+		const batchSize = Math.max(1, Math.floor(size) || 1);
+		const batches = [];
+		for (let index = 0; index < items.length; index += batchSize) batches.push(items.slice(index, index + batchSize));
+		return batches;
+	}
+	function realWindow() {
+		if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
+		return window;
+	}
+	function canPickDirectory(view = realWindow()) {
+		return typeof view.showDirectoryPicker === "function";
+	}
+	function pickerApi(view = realWindow()) {
+		const candidate = view.showDirectoryPicker;
+		if (typeof candidate !== "function") return null;
+		return candidate.bind(view);
+	}
 	var NAME_CHAR_MAP = [...[
 		["#Uff1a", "："],
 		[": ", "："],
@@ -1336,11 +1365,93 @@
 			mod
 		].filter(Boolean).join("/");
 	}
-	function splitIntoBatches(items, size) {
-		const batchSize = Math.max(1, Math.floor(size) || 1);
-		const batches = [];
-		for (let index = 0; index < items.length; index += batchSize) batches.push(items.slice(index, index + batchSize));
-		return batches;
+	var MOD_DETAIL_PATTERNS = [/^\/games\/([^/]+)\/mods\/(\d+)/, /^\/([^/]+)\/mods\/(\d+)/];
+	var COLLECTION_PATTERNS = [/^\/games\/([^/]+)\/collections\/([^/?#]+)/, /^\/([^/]+)\/collections\/([^/?#]+)/];
+	var LIST_PATTERNS = [/^\/games\/([^/]+)\/mods\/?$/, /^\/([^/]+)\/mods\/?$/];
+	function parsePageContext(href) {
+		let url;
+		try {
+			url = new URL(href);
+		} catch {
+			return null;
+		}
+		if (/^(localhost|127\.0\.0\.1)$/i.test(url.hostname)) {
+			const domain = url.searchParams.get("domain") || "preview";
+			const forcedMode = url.searchParams.get("mode");
+			if (forcedMode === "list") return {
+				mode: "list",
+				domain,
+				modId: 0,
+				collectionSlug: ""
+			};
+			if (forcedMode === "collection") return {
+				mode: "collection",
+				domain,
+				modId: 0,
+				collectionSlug: url.searchParams.get("slug") || ""
+			};
+			const forcedModId = Number.parseInt(url.searchParams.get("modId") ?? "", 10);
+			if (Number.isFinite(forcedModId) && forcedModId > 0) return {
+				mode: "detail",
+				domain,
+				modId: forcedModId,
+				collectionSlug: ""
+			};
+			return {
+				mode: "other",
+				domain: "",
+				modId: 0,
+				collectionSlug: ""
+			};
+		}
+		if (!/(^|\.)nexusmods\.com$/i.test(url.hostname)) return null;
+		const path = url.pathname;
+		for (const pattern of MOD_DETAIL_PATTERNS) {
+			const matched = pattern.exec(path);
+			if (matched) {
+				const modId = Number.parseInt(matched[2], 10);
+				if (!Number.isFinite(modId) || modId <= 0) return null;
+				return {
+					mode: "detail",
+					domain: matched[1],
+					modId,
+					collectionSlug: ""
+				};
+			}
+		}
+		for (const pattern of COLLECTION_PATTERNS) {
+			const matched = pattern.exec(path);
+			if (matched) return {
+				mode: "collection",
+				domain: matched[1],
+				modId: 0,
+				collectionSlug: matched[2]
+			};
+		}
+		for (const pattern of LIST_PATTERNS) {
+			const matched = pattern.exec(path);
+			if (matched) return {
+				mode: "list",
+				domain: matched[1],
+				modId: 0,
+				collectionSlug: ""
+			};
+		}
+		if (/^\/search\/?$/.test(path) || path.startsWith("/search")) return {
+			mode: "search",
+			domain: "",
+			modId: 0,
+			collectionSlug: ""
+		};
+		return {
+			mode: "other",
+			domain: "",
+			modId: 0,
+			collectionSlug: ""
+		};
+	}
+	function isModDetailPage(context) {
+		return !!context && context.mode === "detail";
 	}
 	var DOWNLOADED_KEY = "downloaded";
 	var DOWNLOADED_MAX = 3e3;
@@ -1915,18 +2026,6 @@
 			};
 			GM_download(request);
 		});
-	}
-	function realWindow() {
-		if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
-		return window;
-	}
-	function canPickDirectory(view = realWindow()) {
-		return typeof view.showDirectoryPicker === "function";
-	}
-	function pickerApi(view = realWindow()) {
-		const candidate = view.showDirectoryPicker;
-		if (typeof candidate !== "function") return null;
-		return candidate.bind(view);
 	}
 	var DB_NAME = "archive";
 	var DB_VERSION = 1;
@@ -2805,94 +2904,6 @@
 		}
 	};
 	if (!customElements.get(tag("panel"))) customElements.define(tag("panel"), PanelElement);
-	var MOD_DETAIL_PATTERNS = [/^\/games\/([^/]+)\/mods\/(\d+)/, /^\/([^/]+)\/mods\/(\d+)/];
-	var COLLECTION_PATTERNS = [/^\/games\/([^/]+)\/collections\/([^/?#]+)/, /^\/([^/]+)\/collections\/([^/?#]+)/];
-	var LIST_PATTERNS = [/^\/games\/([^/]+)\/mods\/?$/, /^\/([^/]+)\/mods\/?$/];
-	function parsePageContext(href) {
-		let url;
-		try {
-			url = new URL(href);
-		} catch {
-			return null;
-		}
-		if (/^(localhost|127\.0\.0\.1)$/i.test(url.hostname)) {
-			const domain = url.searchParams.get("domain") || "preview";
-			const forcedMode = url.searchParams.get("mode");
-			if (forcedMode === "list") return {
-				mode: "list",
-				domain,
-				modId: 0,
-				collectionSlug: ""
-			};
-			if (forcedMode === "collection") return {
-				mode: "collection",
-				domain,
-				modId: 0,
-				collectionSlug: url.searchParams.get("slug") || ""
-			};
-			const forcedModId = Number.parseInt(url.searchParams.get("modId") ?? "", 10);
-			if (Number.isFinite(forcedModId) && forcedModId > 0) return {
-				mode: "detail",
-				domain,
-				modId: forcedModId,
-				collectionSlug: ""
-			};
-			return {
-				mode: "other",
-				domain: "",
-				modId: 0,
-				collectionSlug: ""
-			};
-		}
-		if (!/(^|\.)nexusmods\.com$/i.test(url.hostname)) return null;
-		const path = url.pathname;
-		for (const pattern of MOD_DETAIL_PATTERNS) {
-			const matched = pattern.exec(path);
-			if (matched) {
-				const modId = Number.parseInt(matched[2], 10);
-				if (!Number.isFinite(modId) || modId <= 0) return null;
-				return {
-					mode: "detail",
-					domain: matched[1],
-					modId,
-					collectionSlug: ""
-				};
-			}
-		}
-		for (const pattern of COLLECTION_PATTERNS) {
-			const matched = pattern.exec(path);
-			if (matched) return {
-				mode: "collection",
-				domain: matched[1],
-				modId: 0,
-				collectionSlug: matched[2]
-			};
-		}
-		for (const pattern of LIST_PATTERNS) {
-			const matched = pattern.exec(path);
-			if (matched) return {
-				mode: "list",
-				domain: matched[1],
-				modId: 0,
-				collectionSlug: ""
-			};
-		}
-		if (/^\/search\/?$/.test(path) || path.startsWith("/search")) return {
-			mode: "search",
-			domain: "",
-			modId: 0,
-			collectionSlug: ""
-		};
-		return {
-			mode: "other",
-			domain: "",
-			modId: 0,
-			collectionSlug: ""
-		};
-	}
-	function isModDetailPage(context) {
-		return !!context && context.mode === "detail";
-	}
 	var DownloadUrlError = class extends Error {
 		code;
 		constructor(code, message) {
@@ -3093,6 +3104,24 @@
 			files
 		};
 	}
+	var VIEWER_QUERY = `query Viewer($id: Int!) {
+  user(id: $id) {
+    name
+    memberId
+    membershipRoles
+    roles
+  }
+}`;
+	async function fetchViewer(transport, memberId) {
+		if (!memberId) throw new Error("缺少账号标识");
+		const user = (await transport(VIEWER_QUERY, { id: memberId }, "Viewer"))?.user;
+		if (!user) throw new Error("取不到账号信息");
+		return {
+			name: String(user.name ?? "").trim(),
+			membershipRoles: user.membershipRoles,
+			roles: user.roles
+		};
+	}
 	async function fetchCollection(transport, slug, domain) {
 		if (!slug) throw new Error("缺少合集标识");
 		const revision = (await transport(COLLECTION_MODS_QUERY, {
@@ -3131,56 +3160,6 @@
 			files
 		};
 	}
-	var IMAGE_EXTENSION = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
-	function isImageUrl(candidate) {
-		const url = String(candidate ?? "").trim();
-		if (!url || /^data:/i.test(url)) return false;
-		const pathOnly = url.split("?")[0];
-		if (!IMAGE_EXTENSION.test(pathOnly)) return false;
-		if (/\/thumbnails\//i.test(pathOnly)) return false;
-		return true;
-	}
-	function collectImageUrls(options = {}) {
-		const root = options.root ?? document;
-		const seen = new Set();
-		const urls = [];
-		const push = (candidate) => {
-			const url = String(candidate ?? "").trim();
-			if (!isImageUrl(url) || seen.has(url)) return;
-			seen.add(url);
-			urls.push(url);
-		};
-		root.querySelectorAll("ul.thumbgallery li.thumb[data-src], .thumbgallery .thumb[data-src]").forEach((element) => push(element.getAttribute("data-src")));
-		push(options.pictureUrl);
-		const limit = Math.max(0, Math.trunc(options.limit ?? 0));
-		return limit > 0 ? urls.slice(0, limit) : urls;
-	}
-	function imageFileName(url, index) {
-		const leaf = fileNameFromUrl(url);
-		if (leaf && IMAGE_EXTENSION.test(leaf.split("?")[0])) return leaf;
-		return `image-${index + 1}.jpg`;
-	}
-	var DOWNLOADED_ICON = "i.material-icons[title*=\"downloaded\" i]";
-	function nameOfIcon(icon) {
-		const sibling = icon.previousElementSibling;
-		if (sibling?.tagName === "P") return (sibling.textContent ?? "").trim();
-		return ((icon.parentElement?.querySelector("p"))?.textContent ?? "").trim();
-	}
-	function readDownloadedFileNames(root = document) {
-		const names = new Set();
-		for (const icon of root.querySelectorAll(DOWNLOADED_ICON)) {
-			const text = nameOfIcon(icon);
-			if (text) names.add(normalizeFileName(text));
-		}
-		return names;
-	}
-	function matchDownloadedByName(fileName, downloadedNames) {
-		const target = normalizeFileName(fileName);
-		if (!target || !downloadedNames.size) return false;
-		if (downloadedNames.has(target)) return true;
-		for (const name of downloadedNames) if (name.includes(target) || target.includes(name)) return true;
-		return false;
-	}
 	function pickViewerName(root = document) {
 		const node = root.querySelector(".user-profile-menu-username");
 		if (!node) return "";
@@ -3204,10 +3183,38 @@
 			role: roleOf(pickViewerRoleText(root))
 		};
 	}
+	var AVATAR_MEMBER_ID = /avatars\.nexusmods\.com\/(\d+)\//i;
+	function pickViewerMemberId(root = document) {
+		const image = root.querySelector("button#profile-menu img, .user-profile-menu-info img.profile-pic, img[data-testid=\"profile-image\"]");
+		const matched = AVATAR_MEMBER_ID.exec(image?.getAttribute("src") ?? "");
+		return matched ? Number.parseInt(matched[1], 10) : 0;
+	}
+	function roleOfMembershipRoles(membershipRoles, roles = []) {
+		const all = [...Array.isArray(membershipRoles) ? membershipRoles : [], ...Array.isArray(roles) ? roles : []].map((entry) => String(entry ?? "").toLowerCase()).filter(Boolean);
+		if (all.some((entry) => entry.includes("premium"))) return "premium";
+		if (all.some((entry) => entry.includes("supporter"))) return "supporter";
+		if (all.some((entry) => entry.includes("author"))) return "author";
+		return "member";
+	}
+	async function resolveViewer(transport) {
+		const local = pickViewer();
+		if (local.name) return local;
+		const memberId = pickViewerMemberId();
+		if (!memberId) return local;
+		try {
+			const user = await fetchViewer(transport, memberId);
+			return {
+				name: user.name,
+				role: roleOfMembershipRoles(user.membershipRoles, user.roles)
+			};
+		} catch {
+			return local;
+		}
+	}
 	function buildFileName(file, resolvedUrl) {
 		const fromUrl = fileNameFromUrl(resolvedUrl);
 		if (/\.[A-Za-z0-9]{1,8}$/.test(fromUrl)) return sanitizeFileName(fromUrl, `file-${file.fileId}.zip`);
-		return `${sanitizeFileName(file.name, `file-${file.fileId}`)}${extensionOf(fromUrl) || extensionOf(file.uri) || ".zip"}`;
+		return `${sanitizeFileName(file.name, `file-${file.fileId}`)}${extensionOf(fromUrl) || extensionOf(file.uri ?? "") || ".zip"}`;
 	}
 	function describeError(error) {
 		if (error instanceof DownloadUrlError) return error.message;
@@ -3218,6 +3225,7 @@
 	var ARIA2_PROBE_TIMEOUT_MS = 5e3;
 	var BACKFILL_HARD_LIMIT = 2e3;
 	var AUTO_BACKFILL_LOOKBACK = 100;
+	var REPEAT_GUARD_MS = 3e4;
 	async function probeAria2(url, token) {
 		const timeout = new Promise((_resolve, reject) => {
 			setTimeout(() => reject(new Error("探测超时")), ARIA2_PROBE_TIMEOUT_MS);
@@ -3232,10 +3240,7 @@
 			return false;
 		}
 	}
-	async function mountDetailPanel(container, deps = {}) {
-		const parsed = parsePageContext(deps.href ?? location.href);
-		if (!isModDetailPage(parsed)) return null;
-		const context = parsed;
+	async function mountFilePanel(container, source, deps = {}) {
 		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
 		const downloadFile = deps.downloadFile ?? downloadWithRetry;
 		const pickDirectory = deps.pickDirectory ?? (() => {
@@ -3257,16 +3262,6 @@
 		window.addEventListener("orientationchange", applyLayout);
 		let currentFiles = [];
 		let gameId = "";
-		let folderPrefix = "";
-		let pictureUrl = "";
-		let viewerDownloaded = false;
-		let modName = "";
-		let stats = {
-			total: 0,
-			downloaded: 0,
-			viewerDownloaded: false,
-			modName: ""
-		};
 		let pageDownloaded = new Set();
 		let activeDirectory = null;
 		const fileNameCache = new Map();
@@ -3280,8 +3275,7 @@
 		let rememberedHandle = null;
 		let rootExpired = false;
 		panel.setSummary("正在读取文件列表…");
-		const viewer = pickViewer();
-		panel.setAccount(viewer.name, viewer.role);
+		resolveViewer(transport).then((viewer) => panel.setAccount(viewer.name, viewer.role));
 		const settings = deps.settings ?? loadSettings();
 		let aria2State = settings.aria2Url ? "offline" : "hidden";
 		panel.setAria2Ready(false);
@@ -3297,8 +3291,8 @@
 			claimActiveTasks();
 			backfillAll({
 				silent: true,
-				onlyCurrentMod: true,
-				limit: AUTO_BACKFILL_LOOKBACK
+				limit: AUTO_BACKFILL_LOOKBACK,
+				onlyCurrentMod: true
 			});
 		}
 		if (deps.aria2Ready !== void 0) {
@@ -3322,7 +3316,7 @@
 				channel: archiveChannel,
 				authorized: Boolean(activeDirectory),
 				expired: rootExpired,
-				folder: folderPrefix
+				folder: currentFiles.length ? source.folderFor(currentFiles[0]) : ""
 			});
 		}
 		const activeTasks = new Map();
@@ -3372,37 +3366,34 @@
 			if (!activeTasks.size) totalMeter.reset();
 			refreshTotal(true);
 		}
+		function isDownloaded(file) {
+			return Boolean(loadDownloaded()[file.fileId]) || Boolean(file.downloaded) || pageDownloaded.has(file.name);
+		}
 		function renderRows(files) {
-			const done = loadDownloaded();
 			panel.setFiles(files.map((file) => ({
 				fileId: file.fileId,
 				name: file.name || `文件 ${file.fileId}`,
 				version: file.version,
+				note: file.note,
 				sizeLabel: file.sizeInBytes ? formatBytes(file.sizeInBytes) : "",
 				category: file.category,
-				downloaded: Boolean(done[file.fileId]) || matchDownloadedByName(file.name, pageDownloaded),
+				downloaded: isDownloaded(file),
 				aria2State
 			})));
-			const doneCount = files.filter((file) => done[file.fileId] || matchDownloadedByName(file.name, pageDownloaded)).length;
-			stats = {
-				total: files.length,
-				downloaded: doneCount,
-				viewerDownloaded,
-				modName
-			};
-			panel.setSummary(modName || `${files.length} 个文件`);
+			panel.setSummary(source.summary());
+		}
+		function modIdOf(file) {
+			const modId = source.modIdFor(file);
+			if (!Number.isFinite(modId) || modId <= 0) throw new Error("这个文件没有对应的 mod，无法取下载地址");
+			return modId;
 		}
 		async function reload() {
 			panel.setStatus("正在读取文件列表…");
 			try {
-				const detail = await fetchDetailFiles(transport, context.domain, context.modId);
-				currentFiles = detail.files;
-				gameId = detail.gameId;
-				pictureUrl = detail.pictureUrl;
-				viewerDownloaded = detail.viewerDownloaded;
-				modName = detail.modName || `Mod ${context.modId}`;
-				pageDownloaded = readDownloadedFileNames();
-				folderPrefix = archiveFolderPath(detail.gameName, detail.modName || `Mod ${context.modId}`);
+				const loaded = await source.load();
+				currentFiles = loaded.files;
+				gameId = loaded.gameId;
+				pageDownloaded = loaded.pageDownloaded ?? new Set();
 				renderRows(currentFiles);
 				syncAuthState();
 				panel.setStatus("");
@@ -3500,7 +3491,6 @@
 				directory: null
 			};
 		}
-		const REPEAT_GUARD_MS = 3e4;
 		const recentDownloads = new Map();
 		function isTooSoon(fileId) {
 			const last = recentDownloads.get(fileId);
@@ -3519,17 +3509,18 @@
 			try {
 				const target = await resolveChannel();
 				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
-					domain: context.domain,
-					modId: context.modId,
+					domain: "",
+					modId: modIdOf(file),
 					fileId: file.fileId,
 					gameId
 				});
 				const fileName = fileNameFor(file, url);
+				const folder = source.folderFor(file);
 				if (target.channel === "fsa" && target.directory) {
 					panel.setStatus("正在下载…");
 					const result = await downloadFile(target.directory, {
 						url,
-						directoryPath: folderPrefix,
+						directoryPath: folder,
 						fileName,
 						totalBytes: file.sizeInBytes || void 0
 					}, {
@@ -3546,17 +3537,17 @@
 					row?.setAttribute("state", "done");
 					untrackTask(file.fileId);
 					renderRows(currentFiles);
-					panel.setStatus(`已保存：${folderPrefix}/${result.fileName}`, "ok");
+					panel.setStatus(`已保存：${folder}/${result.fileName}`, "ok");
 					return;
 				}
 				if (target.channel === "gm") {
 					const probedName = await probeFileName(url, fileName, deps.fetchImpl);
-					await downloadViaGm(url, `${folderPrefix}/${probedName}`);
+					await downloadViaGm(url, `${folder}/${probedName}`);
 					markDownloaded(file.fileId);
 					row?.setAttribute("state", "done");
 					untrackTask(file.fileId);
 					renderRows(currentFiles);
-					panel.setStatus(`已交给浏览器下载：${folderPrefix}/${probedName}`, "ok");
+					panel.setStatus(`已交给浏览器下载：${folder}/${probedName}`, "ok");
 					return;
 				}
 				const fallbackResult = await downloadWithoutArchive(url, fileName);
@@ -3629,14 +3620,14 @@
 			panel.setStatus("正在获取下载地址…");
 			try {
 				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
-					domain: context.domain,
-					modId: context.modId,
+					domain: "",
+					modId: modIdOf(file),
 					fileId: file.fileId,
 					gameId
 				});
 				const fileName = fileNameFor(file, url);
 				const root = settings.archiveRoot.trim().replace(/\/+$/, "");
-				const dir = root ? `${root}/${folderPrefix}` : void 0;
+				const dir = root ? `${root}/${source.folderFor(file)}` : void 0;
 				const gid = await aria2Sender.send({
 					url,
 					dir,
@@ -3655,80 +3646,6 @@
 				});
 			}
 		}
-		async function downloadImages() {
-			if (archiveChannel !== "fsa") {
-				panel.setStatus("当前环境不支持归档目录，图片批量暂不可用", "error");
-				return;
-			}
-			const urls = collectImageUrls({
-				pictureUrl,
-				limit: imageBatchLimit()
-			});
-			if (!urls.length) {
-				panel.setStatus("这个 mod 没找到可下载的图片", "error");
-				return;
-			}
-			const root = await ensureRoot();
-			if (!root.handle) {
-				panel.setStatus(root.reason === "never" ? "批量存图前需要先选一次归档目录（点工具条的「选目录」）" : "归档目录权限已失效，请点「选目录」重新授权", "error");
-				return;
-			}
-			const directory = root.handle;
-			const imagesFolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
-			let saved = 0;
-			for (let index = 0; index < urls.length; index += 1) {
-				panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
-				try {
-					await downloadFile(directory, {
-						url: urls[index],
-						directoryPath: imagesFolder,
-						fileName: imageFileName(urls[index], index)
-					}, {});
-					saved += 1;
-				} catch (error) {
-					panel.setStatus(`第 ${index + 1} 张失败：${describeError(error)}`, "error");
-				}
-			}
-			panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${imagesFolder}` : "图片下载失败", saved ? "ok" : "error");
-		}
-		async function sendImagesToAria2() {
-			if (!aria2Sender) {
-				panel.setStatus("先在设置里填 aria2 地址", "error");
-				return;
-			}
-			if (aria2State !== "ready") {
-				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
-				return;
-			}
-			const urls = collectImageUrls({
-				pictureUrl,
-				limit: imageBatchLimit()
-			});
-			if (!urls.length) {
-				panel.setStatus("这个 mod 没找到可下载的图片", "error");
-				return;
-			}
-			const root = settings.archiveRoot.trim().replace(/\/+$/, "");
-			const imageSubfolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
-			const dir = root ? `${root}/${imageSubfolder}` : void 0;
-			const batches = splitIntoBatches(urls, imageBatchLimit());
-			let sent = 0;
-			for (let index = 0; index < batches.length; index += 1) {
-				panel.setStatus(`发送图片 ${sent}/${urls.length}…`);
-				for (const url of batches[index]) try {
-					await aria2Sender.send({
-						url,
-						dir,
-						out: imageFileName(url, sent)
-					});
-					sent += 1;
-				} catch (error) {
-					panel.setStatus(`第 ${sent + 1} 张发送失败：${describeError(error)}`, "error");
-				}
-				if (index < batches.length - 1) await new Promise((resolve) => setTimeout(resolve, 300));
-			}
-			panel.setStatus(`已交给 aria2 ${sent}/${urls.length} 张图片${dir ? `（${dir}）` : ""}`, sent === urls.length ? "ok" : "error");
-		}
 		async function claimActiveTasks() {
 			if (!aria2Sender || !settings.aria2Url || aria2State !== "ready") return;
 			let tasks = [];
@@ -3740,10 +3657,16 @@
 			} catch {
 				return;
 			}
+			const modId = source.backfillModId ?? 0;
 			const { claimed, skipped } = claimTasks({
 				tasks,
-				files: currentFiles,
-				modId: context.modId
+				files: currentFiles.map((file) => ({
+					fileId: file.fileId,
+					name: file.name,
+					version: "",
+					modId: modId || 0
+				})),
+				modId
 			});
 			let recovered = 0;
 			for (const item of claimed) {
@@ -3816,6 +3739,7 @@
 			const seen = new Set();
 			const marked = [];
 			const already = [];
+			const currentModId = source.backfillModId ?? 0;
 			let skipped = 0;
 			let failed = 0;
 			for (let index = 0; index < urls.length; index += 1) {
@@ -3825,7 +3749,7 @@
 					skipped += 1;
 					continue;
 				}
-				if (onlyCurrentMod && String(parsed.modId) !== String(context.modId)) {
+				if (onlyCurrentMod && String(parsed.modId) !== String(currentModId)) {
 					skipped += 1;
 					continue;
 				}
@@ -3868,9 +3792,6 @@
 				case "refresh":
 					await reload();
 					return;
-				case "images":
-					await downloadImages();
-					return;
 				case "pair":
 					activeDirectory = null;
 					rememberedHandle = null;
@@ -3879,18 +3800,17 @@
 					syncAuthState();
 					await pickRoot();
 					return;
-				case "images-aria2":
-					await sendImagesToAria2();
-					return;
-				default: return;
+				default:
+					if (tool === "settings") return;
+					if (source.onTool && await source.onTool(tool)) return;
 			}
 		}
 		panel.addEventListener(EVENTS.download, (event) => {
-			const detail = event.detail;
-			const file = currentFiles.find((entry) => entry.fileId === detail?.fileId);
+			const payload = event.detail;
+			const file = currentFiles.find((entry) => entry.fileId === payload?.fileId);
 			if (!file) return;
 			const row = panel.rowOf(file.fileId);
-			if (detail.channel === "aria2") {
+			if (payload.channel === "aria2") {
 				startAria2Task(file, row);
 				return;
 			}
@@ -3906,13 +3826,241 @@
 		return {
 			reload,
 			files: () => currentFiles,
-			stats: () => stats,
+			stats: () => ({
+				total: currentFiles.length,
+				downloaded: currentFiles.filter((file) => isDownloaded(file)).length
+			}),
 			backfill: () => backfillAll({
 				silent: false,
 				onlyCurrentMod: false
 			}),
+			panel,
+			ensureDirectory: () => ensureRoot(),
+			downloadFile: async (fileId) => {
+				const file = currentFiles.find((entry) => entry.fileId === fileId);
+				if (!file) return;
+				if (aria2Sender && aria2State === "ready") await startAria2Task(file, panel.rowOf(fileId));
+				else await startDownload(file, panel.rowOf(fileId));
+			},
+			aria2: {
+				sender: aria2Sender,
+				ready: () => aria2State === "ready"
+			}
+		};
+	}
+	var IMAGE_EXTENSION = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+	function isImageUrl(candidate) {
+		const url = String(candidate ?? "").trim();
+		if (!url || /^data:/i.test(url)) return false;
+		const pathOnly = url.split("?")[0];
+		if (!IMAGE_EXTENSION.test(pathOnly)) return false;
+		if (/\/thumbnails\//i.test(pathOnly)) return false;
+		return true;
+	}
+	function collectImageUrls(options = {}) {
+		const root = options.root ?? document;
+		const seen = new Set();
+		const urls = [];
+		const push = (candidate) => {
+			const url = String(candidate ?? "").trim();
+			if (!isImageUrl(url) || seen.has(url)) return;
+			seen.add(url);
+			urls.push(url);
+		};
+		root.querySelectorAll("ul.thumbgallery li.thumb[data-src], .thumbgallery .thumb[data-src]").forEach((element) => push(element.getAttribute("data-src")));
+		push(options.pictureUrl);
+		const limit = Math.max(0, Math.trunc(options.limit ?? 0));
+		return limit > 0 ? urls.slice(0, limit) : urls;
+	}
+	function imageFileName(url, index) {
+		const leaf = fileNameFromUrl(url);
+		if (leaf && IMAGE_EXTENSION.test(leaf.split("?")[0])) return leaf;
+		return `image-${index + 1}.jpg`;
+	}
+	var DOWNLOADED_ICON = "i.material-icons[title*=\"downloaded\" i]";
+	function nameOfIcon(icon) {
+		const sibling = icon.previousElementSibling;
+		if (sibling?.tagName === "P") return (sibling.textContent ?? "").trim();
+		return ((icon.parentElement?.querySelector("p"))?.textContent ?? "").trim();
+	}
+	function readDownloadedFileNames(root = document) {
+		const names = new Set();
+		for (const icon of root.querySelectorAll(DOWNLOADED_ICON)) {
+			const text = nameOfIcon(icon);
+			if (text) names.add(normalizeFileName(text));
+		}
+		return names;
+	}
+	function matchDownloadedByName(fileName, downloadedNames) {
+		const target = normalizeFileName(fileName);
+		if (!target || !downloadedNames.size) return false;
+		if (downloadedNames.has(target)) return true;
+		for (const name of downloadedNames) if (name.includes(target) || target.includes(name)) return true;
+		return false;
+	}
+	async function mountDetailPanel(container, deps = {}) {
+		const parsed = parsePageContext(deps.href ?? location.href);
+		if (!isModDetailPage(parsed)) return null;
+		const context = parsed;
+		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
+		const downloadFile = deps.downloadFile ?? downloadWithRetry;
+		const settings = deps.settings ?? await importSettings();
+		const archiveChannel = canPickDirectory() ? "fsa" : "none";
+		let rawFiles = [];
+		let gameId = "";
+		let pictureUrl = "";
+		let viewerDownloaded = false;
+		let modName = "";
+		let folderPrefix = "";
+		let pageDownloaded = new Set();
+		let panel = null;
+		let controller = null;
+		function toSeed(file) {
+			return {
+				fileId: file.fileId,
+				name: file.name || `文件 ${file.fileId}`,
+				version: file.version,
+				sizeInBytes: file.sizeInBytes,
+				category: file.category,
+				downloaded: matchDownloadedByName(file.name, pageDownloaded)
+			};
+		}
+		controller = await mountFilePanel(container, {
+			summary: () => modName || `${rawFiles.length} 个文件`,
+			load: async () => {
+				const detail = await fetchDetailFiles(transport, context.domain, context.modId);
+				rawFiles = detail.files;
+				gameId = detail.gameId;
+				pictureUrl = detail.pictureUrl;
+				viewerDownloaded = detail.viewerDownloaded;
+				modName = detail.modName || `Mod ${context.modId}`;
+				pageDownloaded = readDownloadedFileNames();
+				folderPrefix = archiveFolderPath(detail.gameName, detail.modName || `Mod ${context.modId}`);
+				return {
+					gameId,
+					files: rawFiles.map(toSeed),
+					pageDownloaded
+				};
+			},
+			modIdFor: () => context.modId,
+			folderFor: () => folderPrefix,
+			backfillModId: context.modId,
+			onTool: async (tool) => {
+				if (tool === "images") {
+					await downloadImages();
+					return true;
+				}
+				if (tool === "images-aria2") {
+					await sendImagesToAria2();
+					return true;
+				}
+				return false;
+			}
+		}, {
+			gqlTransport: transport,
+			fetchImpl: deps.fetchImpl,
+			pickDirectory: deps.pickDirectory,
+			downloadFile,
+			aria2Sender: deps.aria2Sender,
+			settings,
+			aria2Ready: deps.aria2Ready,
+			probeAria2: deps.probeAria2,
+			listActiveTasks: deps.listActiveTasks
+		});
+		panel = controller.panel;
+		async function downloadImages() {
+			if (!panel || !controller) return;
+			if (archiveChannel !== "fsa") {
+				panel.setStatus("当前环境不支持归档目录，图片批量暂不可用", "error");
+				return;
+			}
+			const urls = collectImageUrls({
+				pictureUrl,
+				limit: imageBatchLimit()
+			});
+			if (!urls.length) {
+				panel.setStatus("这个 mod 没找到可下载的图片", "error");
+				return;
+			}
+			const root = await controller.ensureDirectory();
+			if (!root.handle) {
+				panel.setStatus(root.reason === "never" ? "批量存图前需要先选一次归档目录（点工具条的「选目录」）" : "归档目录权限已失效，请点「选目录」重新授权", "error");
+				return;
+			}
+			const directory = root.handle;
+			const imagesFolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
+			let saved = 0;
+			for (let index = 0; index < urls.length; index += 1) {
+				panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
+				try {
+					await downloadFile(directory, {
+						url: urls[index],
+						directoryPath: imagesFolder,
+						fileName: imageFileName(urls[index], index)
+					}, {});
+					saved += 1;
+				} catch (error) {
+					panel.setStatus(`第 ${index + 1} 张失败：${error?.message ?? String(error)}`, "error");
+				}
+			}
+			panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${imagesFolder}` : "图片下载失败", saved ? "ok" : "error");
+		}
+		async function sendImagesToAria2() {
+			if (!panel || !controller) return;
+			const sender = controller.aria2.sender;
+			if (!sender) {
+				panel.setStatus("先在设置里填 aria2 地址", "error");
+				return;
+			}
+			if (!controller.aria2.ready()) {
+				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+				return;
+			}
+			const urls = collectImageUrls({
+				pictureUrl,
+				limit: imageBatchLimit()
+			});
+			if (!urls.length) {
+				panel.setStatus("这个 mod 没找到可下载的图片", "error");
+				return;
+			}
+			const root = settings.archiveRoot.trim().replace(/\/+$/, "");
+			const imageSubfolder = settings.imageFolder ? `${folderPrefix}/images` : folderPrefix;
+			const dir = root ? `${root}/${imageSubfolder}` : void 0;
+			const batches = splitIntoBatches(urls, imageBatchLimit());
+			let sent = 0;
+			for (let index = 0; index < batches.length; index += 1) {
+				panel.setStatus(`发送图片 ${sent}/${urls.length}…`);
+				for (const url of batches[index]) try {
+					await sender.send({
+						url,
+						dir,
+						out: imageFileName(url, sent)
+					});
+					sent += 1;
+				} catch (error) {
+					panel.setStatus(`第 ${sent + 1} 张发送失败：${error?.message ?? String(error)}`, "error");
+				}
+				if (index < batches.length - 1) await new Promise((resolve) => setTimeout(resolve, 300));
+			}
+			panel.setStatus(`已交给 aria2 ${sent}/${urls.length} 张图片${dir ? `（${dir}）` : ""}`, sent === urls.length ? "ok" : "error");
+		}
+		return {
+			reload: () => controller.reload(),
+			files: () => rawFiles,
+			stats: () => ({
+				total: rawFiles.length,
+				downloaded: rawFiles.filter((file) => matchDownloadedByName(file.name, pageDownloaded)).length,
+				viewerDownloaded,
+				modName
+			}),
+			backfill: () => controller.backfill(),
 			panel
 		};
+	}
+	async function importSettings() {
+		const { loadSettings } = await Promise.resolve().then(() => settings_exports);
+		return loadSettings();
 	}
 	var UPDATE_TEMPLATE = document.createElement("template");
 	UPDATE_TEMPLATE.innerHTML = `
@@ -4217,19 +4365,13 @@
 			panel.remove();
 		} };
 	}
-	var SEND_GAP_MS = 300;
-	function messageOf(error) {
-		return error?.message ?? String(error);
-	}
-	function delay(ms) {
-		return new Promise((resolve) => window.setTimeout(resolve, ms));
-	}
-	function toPanelFile(file) {
+	var BATCH_GAP_MS = 300;
+	function toSeed(file) {
 		return {
 			fileId: file.fileId,
 			name: file.modName,
 			note: file.fileName || void 0,
-			sizeLabel: file.sizeInBytes ? formatBytes(file.sizeInBytes) : void 0,
+			sizeInBytes: file.sizeInBytes,
 			category: file.optional ? "OPTIONAL" : "MAIN"
 		};
 	}
@@ -4237,222 +4379,79 @@
 		const parsed = parsePageContext(deps.href ?? location.href);
 		if (!parsed || parsed.mode !== "collection") return null;
 		const context = parsed;
-		const panel = document.createElement(tag("panel"));
-		if (!(panel instanceof PanelElement)) throw new Error("panel 未注册");
-		container.append(panel);
 		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
-		const downloadFile = deps.downloadFile ?? downloadWithRetry;
-		const settings = loadSettings();
-		const sender = deps.sender !== void 0 ? deps.sender : settings.aria2Url.trim() ? createSender(createGmPost(), {
-			url: settings.aria2Url,
-			token: settings.aria2Token
-		}, { connections: aria2Connections() }) : null;
 		let detail = null;
-		let rootHandle = deps.rootHandle ?? null;
-		let stopped = false;
-		let downloadAllRunning = false;
-		let queue = Promise.resolve();
-		panel.setSummary("合集");
-		panel.setStatus("正在读取合集清单…");
-		const viewer = pickViewer();
-		panel.setAccount(viewer.name, viewer.role);
-		panel.setAuthState({ channel: "fsa" });
-		async function pickArchiveRoot() {
-			const picker = pickerApi();
-			if (!picker) {
-				panel.setStatus("当前环境不提供目录选择器，浏览器通道需要归档目录", "error");
-				return;
+		let seeds = [];
+		const fileById = new Map();
+		let downloadingAll = false;
+		const controller = await mountFilePanel(container, {
+			summary: () => detail ? `${detail.collectionName} r${detail.revisionNumber}` : "合集",
+			load: async () => {
+				const loaded = await fetchCollection(transport, context.collectionSlug, context.domain);
+				detail = loaded;
+				fileById.clear();
+				for (const file of loaded.files) fileById.set(file.fileId, file);
+				seeds = loaded.files.map(toSeed);
+				return {
+					gameId: loaded.gameId,
+					files: seeds
+				};
+			},
+			modIdFor: (file) => fileById.get(file.fileId)?.modId ?? 0,
+			folderFor: (file) => {
+				const entry = fileById.get(file.fileId);
+				if (!detail || !entry) return "unknown-collection";
+				return collectionFolderPath(detail.gameName, detail.collectionName, detail.revisionNumber, entry.modName);
+			},
+			backfillModId: 0,
+			onTool: async (tool) => {
+				if (tool === "download-all") {
+					await downloadAll();
+					return true;
+				}
+				return false;
 			}
-			try {
-				const handle = await picker({
-					id: scopedId("archive"),
-					mode: "readwrite"
-				});
-				if (!handle) return;
-				rootHandle = handle;
-				await saveRootHandle(handle);
-				await refreshAuth();
-				panel.setStatus(`归档目录：${handle.name}`, "ok");
-			} catch (error) {
-				panel.setStatus(`选择目录失败：${messageOf(error)}`, "error");
-			}
-		}
-		async function refreshAuth() {
-			if (!rootHandle) rootHandle = await loadRootHandle().catch(() => null);
-			if (!rootHandle) {
-				panel.setAuthState({ channel: "fsa" });
-				return;
-			}
-			const permitted = await hasRootPermission(rootHandle).catch(() => false);
-			panel.setAuthState({
-				authorized: permitted,
-				expired: !permitted,
-				channel: "fsa",
-				folder: rootHandle.name
-			});
-		}
-		async function reload() {
-			panel.setStatus("正在读取合集清单…");
-			let loaded;
-			try {
-				loaded = await fetchCollection(transport, context.collectionSlug, context.domain);
-			} catch (error) {
-				panel.setStatus(`读取合集失败：${messageOf(error)}`, "error");
-				return;
-			}
-			if (stopped) return;
-			detail = loaded;
-			panel.setSummary(`${loaded.collectionName} r${loaded.revisionNumber}`);
-			panel.setStatus(`共 ${loaded.modCount} 个 mod · 合计 ${formatBytes(loaded.totalSize)}`);
-			panel.setFiles(loaded.files.map(toPanelFile));
-			panel.setDownloadAll(`全部下载 ${loaded.files.length}`);
-			await refreshAuth();
-		}
-		async function downloadToFs(file, row) {
+		}, {
+			gqlTransport: transport,
+			fetchImpl: deps.fetchImpl,
+			downloadFile: deps.downloadFile ?? downloadWithRetry,
+			aria2Sender: deps.aria2Sender,
+			settings: deps.settings,
+			aria2Ready: deps.aria2Ready,
+			probeAria2: deps.probeAria2,
+			listActiveTasks: deps.listActiveTasks
+		});
+		function applyCollectionHeader() {
 			if (!detail) return;
-			if (!rootHandle) {
-				panel.setStatus("还没有归档目录：请先在任意 mod 详情页选一次目录", "error");
-				return;
-			}
-			if (!(await hasRootPermission(rootHandle).catch(() => false) || await requestRootPermission(rootHandle).catch(() => false))) {
-				panel.setStatus("归档目录没有写入权限，请重新授权", "error");
-				return;
-			}
-			await refreshAuth();
-			row?.setAttribute("state", "downloading");
-			row?.setProgress(0, "正在获取下载地址…");
-			panel.setStatus("正在获取下载地址…");
-			try {
-				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
-					domain: context.domain,
-					modId: file.modId,
-					fileId: file.fileId,
-					gameId: detail.gameId
-				});
-				const directoryPath = collectionFolderPath(detail.gameName, detail.collectionName, detail.revisionNumber, file.modName);
-				const fileName = fileNameFromUrl(url) || normalizeFileName(file.fileName) || "download.bin";
-				panel.setStatus(`正在下载 ${file.modName}…`);
-				const result = await downloadFile(rootHandle, {
-					url,
-					directoryPath,
-					fileName,
-					totalBytes: file.sizeInBytes || void 0
-				}, {
-					onProgress: (done, total) => {
-						const percent = percentOf(done, total);
-						row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
-					},
-					onRetry: (attempt, maxAttempts, reason) => {
-						panel.setStatus(`第 ${attempt}/${maxAttempts} 次重试（${reason}）`, "info");
-					}
-				});
-				row?.setAttribute("state", "done");
-				row?.setProgress(100, `${formatBytes(result.bytesWritten)} · 已归档`);
-				row?.setInfo({
-					...toPanelFile(file),
-					downloaded: true
-				});
-				panel.setStatus(`已归档：${directoryPath}/${fileName}`, "ok");
-			} catch (error) {
-				row?.setAttribute("state", "error");
-				row?.setProgress(0, "下载失败");
-				panel.setStatus(`下载失败：${messageOf(error)}`, "error");
-			}
+			controller.panel.setStatus(`共 ${detail.modCount} 个 mod · 合计 ${formatBytes(detail.totalSize)}`);
+			controller.panel.setDownloadAll(`全部下载 ${seeds.length}`);
 		}
-		async function sendToAria2(file, row) {
-			if (!detail || !sender) return;
-			row?.setAttribute("state", "downloading");
-			row?.setProgress(0, "正在获取下载地址…");
-			try {
-				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
-					domain: context.domain,
-					modId: file.modId,
-					fileId: file.fileId,
-					gameId: detail.gameId
-				});
-				const remoteRoot = settings.archiveRoot.trim().replace(/\/+$/, "");
-				const folder = collectionFolderPath(detail.gameName, detail.collectionName, detail.revisionNumber, file.modName);
-				const gid = await sender.send({
-					url,
-					dir: remoteRoot ? `${remoteRoot}/${folder}` : void 0,
-					out: fileNameFromUrl(url) || normalizeFileName(file.fileName) || void 0
-				});
-				row?.setProgress(0, "已交给 aria2");
-				panel.setStatus(`已交给 aria2（gid ${gid}）`, "ok");
-				sender.watch(gid, (task) => {
-					const done = task.completedLength;
-					const total = task.totalLength || file.sizeInBytes || 0;
-					if (task.status === "complete") {
-						row?.setAttribute("state", "done");
-						row?.setProgress(100, `${formatBytes(done)} · 已归档`);
-						row?.setInfo({
-							...toPanelFile(file),
-							downloaded: true
-						});
-						return;
-					}
-					if (task.status === "error") {
-						row?.setAttribute("state", "error");
-						row?.setProgress(0, task.errorMessage || "aria2 下载失败");
-						return;
-					}
-					const percent = percentOf(done, total);
-					row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
-				});
-			} catch (error) {
-				row?.setAttribute("state", "error");
-				row?.setProgress(0, "提交失败");
-				panel.setStatus(`提交 aria2 失败：${messageOf(error)}`, "error");
-			}
-		}
-		async function downloadOne(file, row) {
-			if (sender) return sendToAria2(file, row);
-			return downloadToFs(file, row);
-		}
+		applyCollectionHeader();
 		async function downloadAll() {
-			if (!detail || downloadAllRunning) return;
-			const files = detail.files;
-			downloadAllRunning = true;
-			panel.setDownloadAll("下载中…", true);
+			if (downloadingAll || !seeds.length) return;
+			downloadingAll = true;
+			controller.panel.setDownloadAll("下载中…", true);
 			let started = 0;
 			try {
-				for (const file of files) {
-					const row = panel.rowOf(file.fileId);
-					if (row?.getAttribute("state") === "done") continue;
-					await downloadOne(file, row);
+				for (const seed of seeds) {
+					if (controller.panel.rowOf(seed.fileId)?.getAttribute("state") === "done") continue;
+					await controller.downloadFile(seed.fileId);
 					started += 1;
-					panel.setStatus(`已发起 ${started}/${files.length}：${file.modName}`);
-					if (started < files.length) await delay(SEND_GAP_MS);
+					controller.panel.setStatus(`已发起 ${started}/${seeds.length}：${seed.name}`);
+					if (started < seeds.length) await new Promise((resolve) => setTimeout(resolve, BATCH_GAP_MS));
 				}
-				panel.setStatus(`已全部交给 ${sender ? "aria2" : "浏览器通道"}（${started} 个）`, "ok");
+				controller.panel.setStatus(`已全部发起（${started} 个）`, "ok");
 			} finally {
-				downloadAllRunning = false;
-				panel.setDownloadAll(`全部下载 ${files.length}`);
+				downloadingAll = false;
+				controller.panel.setDownloadAll(`全部下载 ${seeds.length}`);
 			}
 		}
-		panel.addEventListener(eventName("download"), (event) => {
-			const payload = event.detail;
-			const file = detail?.files.find((item) => item.fileId === payload.fileId);
-			if (!file) return;
-			if (payload.channel === "aria2" && sender) {
-				sendToAria2(file, payload.row);
-				return;
-			}
-			queue = queue.then(() => downloadOne(file, payload.row)).catch(() => void 0);
-		});
-		panel.addEventListener(eventName("toolbar"), (event) => {
-			const tool = event.detail?.tool;
-			if (tool === "refresh") reload();
-			if (tool === "pair") pickArchiveRoot();
-			if (tool === "download-all") downloadAll();
-		});
-		await reload();
 		return {
-			reload,
-			stop() {
-				stopped = true;
-				panel.remove();
-			}
+			reload: async () => {
+				await controller.reload();
+				applyCollectionHeader();
+			},
+			stop: () => controller.panel.remove()
 		};
 	}
 	function routeKey(context) {
