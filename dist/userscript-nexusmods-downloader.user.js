@@ -767,6 +767,7 @@
 		"errorMessage"
 	];
 	var STATUS_KEYS = [
+		"gid",
 		"status",
 		"completedLength",
 		"totalLength",
@@ -843,7 +844,9 @@
 	}
 	async function tellStatus(post, config, gid, keys = STATUS_KEYS) {
 		try {
-			return parseTask(await callRpc(post, config, "aria2.tellStatus", [gid, keys]));
+			const parsed = parseTask(await callRpc(post, config, "aria2.tellStatus", [gid, keys]));
+			if (!parsed) throw new Error(`aria2 返回的任务数据无法解析（请求字段：${keys.join(",")}）`);
+			return parsed;
 		} catch (error) {
 			if (isGidMissing(error)) return null;
 			throw error;
@@ -3594,7 +3597,7 @@
 			panel.setAria2Ready(reachable);
 			if (currentFiles.length) renderRows(currentFiles);
 			if (!reachable) {
-				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
+				if (!/正在下载|已交给 aria2|已发起|正在获取下载地址/.test(panel.statusText())) panel.setStatus("aria2 连不上：稍后点面板「刷新」可重试", "info");
 				return;
 			}
 			maybeClaimActiveTasks();
@@ -4030,12 +4033,20 @@
 				if (!silent) panel.setStatus(`回填失败：${describeError(error)}`, "error");
 				return;
 			}
-			const urls = [];
+			const entries = [];
 			for (const task of tasks) {
 				if (task.status !== "complete") continue;
-				for (const file of task.files) if (file.uri && !urls.includes(file.uri)) urls.push(file.uri);
+				for (const file of task.files) {
+					const uri = file.uri ?? "";
+					if (!uri) continue;
+					if (entries.some((entry) => entry.uri === uri)) continue;
+					entries.push({
+						uri,
+						path: file.path ?? ""
+					});
+				}
 			}
-			if (!urls.length) {
+			if (!entries.length) {
 				if (!silent) panel.setStatus("aria2 里没有已完成任务", "error");
 				return;
 			}
@@ -4047,11 +4058,23 @@
 			const currentModId = source.backfillModId ?? 0;
 			let skipped = 0;
 			let failed = 0;
-			for (let index = 0; index < urls.length; index += 1) {
-				if (!silent && index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${urls.length}…`);
-				const parsed = parseNexusCdnUrl(urls[index]);
+			for (let index = 0; index < entries.length; index += 1) {
+				if (!silent && index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${entries.length}…`);
+				const parsed = parseNexusCdnUrl(entries[index].uri);
 				if (!parsed) {
-					skipped += 1;
+					const byPath = matchByPath({ files: [{ path: entries[index].path }] }, toClaimFiles(currentFiles));
+					if (!byPath) {
+						skipped += 1;
+						continue;
+					}
+					if (done[byPath] || seen.has(byPath)) {
+						already.push(byPath);
+						continue;
+					}
+					seen.add(byPath);
+					markDownloaded(byPath);
+					marked.push(byPath);
+					panel.rowOf(byPath)?.setAttribute("state", "done");
 					continue;
 				}
 				if (onlyCurrentMod && currentModId > 0 && String(parsed.modId) !== String(currentModId)) {

@@ -8,6 +8,8 @@ import {
   normalizeOut,
   parseTask,
   ping,
+  STATUS_KEYS,
+  TASK_KEYS,
   taskUriLeaf,
   tellStatus,
 } from '../src/channel/aria2-tasks';
@@ -109,6 +111,18 @@ describe('查询', () => {
       throw new Error('aria2 拒绝请求（1）：GID not found');
     });
     await expect(tellStatus(post, CONFIG, 'gone')).resolves.toBeNull();
+  });
+
+  it('字段不全（解析不出任务）必须抛错，不能返回 null', async () => {
+    // null 的语义是「任务不在了」。若解析失败也返回 null，轮询会以为任务消失而自我停止，
+    // 表现就是「进度只更新一次，之后再也不动」
+    const post = vi.fn(async () => JSON.stringify({ result: { status: 'active' } }));
+    await expect(tellStatus(post, CONFIG, 'g1')).rejects.toThrow('无法解析');
+  });
+
+  it('窄字段集必须含 gid（解析任务的前提）', () => {
+    expect(STATUS_KEYS).toContain('gid');
+    expect(TASK_KEYS).toContain('gid');
   });
 
   it('活跃任务列表过滤掉坏数据', async () => {

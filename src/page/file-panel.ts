@@ -19,7 +19,13 @@ import { extensionOf, fileNameFromUrl, parseNexusCdnUrl } from '../core/url';
 import { SpeedMeter, formatSourceLabel } from '../core/speed-meter';
 import { DEFAULT_SETTINGS, aria2Connections, loadSettings, type Settings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
-import { type ClaimFile, claimTasks, pickFileIdByUrl, summarizeSkipReasons } from '../channel/aria2-claim';
+import {
+  type ClaimFile,
+  claimTasks,
+  matchByPath,
+  pickFileIdByUrl,
+  summarizeSkipReasons,
+} from '../channel/aria2-claim';
 import { createSender, type Aria2SenderLike } from '../channel/aria2-send';
 import { type Aria2Task, getGlobalStat, listActive, listStoppedRange, ping } from '../channel/aria2-tasks';
 import { type DownloadPlan, type DownloadResult, downloadWithRetry } from '../channel/browser';
@@ -357,7 +363,10 @@ export async function mountFilePanel(
     // 探测结果回来再刷一遍行状态：首屏可能已经画好了
     if (currentFiles.length) renderRows(currentFiles);
     if (!reachable) {
-      panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+      // 只降级按钮，不覆盖状态行：aria2 重启期间短暂探不到是常态，
+      // 把红字钉在面板上会盖掉「正在下载 / 已保存」这类更该被看到的信息
+      const busy = /正在下载|已交给 aria2|已发起|正在获取下载地址/.test(panel.statusText());
+      if (!busy) panel.setStatus('aria2 连不上：稍后点面板「刷新」可重试', 'info');
       return;
     }
     maybeClaimActiveTasks();
@@ -931,14 +940,19 @@ export async function mountFilePanel(
     }
 
     // 同一 URL 在 uris 里会重复多份（aria2 为每个连接记一条），按 URL 去重
-    const urls: string[] = [];
+    // 同时留下落盘路径：站点会给内容哈希直链（URL 里没有 mod/file 信息），
+    // 那种只能靠路径认，与认领用的是同一套判据
+    const entries: Array<{ uri: string; path: string }> = [];
     for (const task of tasks) {
       if (task.status !== 'complete') continue;
       for (const file of task.files) {
-        if (file.uri && !urls.includes(file.uri)) urls.push(file.uri);
+        const uri = file.uri ?? '';
+        if (!uri) continue;
+        if (entries.some((entry) => entry.uri === uri)) continue;
+        entries.push({ uri, path: file.path ?? '' });
       }
     }
-    if (!urls.length) {
+    if (!entries.length) {
       if (!silent) panel.setStatus('aria2 里没有已完成任务', 'error');
       return;
     }
@@ -954,12 +968,28 @@ export async function mountFilePanel(
     let skipped = 0;
     let failed = 0;
 
-    for (let index = 0; index < urls.length; index += 1) {
-      if (!silent && index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${urls.length}…`);
+    for (let index = 0; index < entries.length; index += 1) {
+      if (!silent && index % 5 === 0) panel.setStatus(`回填 ${index + 1}/${entries.length}…`);
 
-      const parsed = parseNexusCdnUrl(urls[index]);
+      const parsed = parseNexusCdnUrl(entries[index].uri);
       if (!parsed) {
-        skipped += 1;
+        // 内容哈希直链：URL 里没有 mod/file 信息，退回用落盘路径在当前清单里认
+        const byPath = matchByPath(
+          { files: [{ path: entries[index].path }] } as unknown as Aria2Task,
+          toClaimFiles(currentFiles),
+        );
+        if (!byPath) {
+          skipped += 1;
+          continue;
+        }
+        if (done[byPath] || seen.has(byPath)) {
+          already.push(byPath);
+          continue;
+        }
+        seen.add(byPath);
+        markDownloaded(byPath);
+        marked.push(byPath);
+        panel.rowOf(byPath)?.setAttribute('state', 'done');
         continue;
       }
 

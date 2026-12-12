@@ -22,8 +22,19 @@ export const TASK_KEYS = ['gid', 'status', 'files', 'completedLength', 'totalLen
  *
  * 每秒问一次，没必要把整个 files 数组（每个来源一条 uri）拉回来 ——
  * 认领/回填才需要 files，进度回显只要状态与字节数。
+ *
+ * `gid` 必须在里面：解析任务时它是必填字段，缺了会让每一轮解析都失败，
+ * 而失败又被轮询的 catch 静默吞掉 —— 表现就是「行内进度永远停在发送中」。
  */
-export const STATUS_KEYS = ['status', 'completedLength', 'totalLength', 'downloadSpeed', 'errorCode', 'errorMessage'];
+export const STATUS_KEYS = [
+  'gid',
+  'status',
+  'completedLength',
+  'totalLength',
+  'downloadSpeed',
+  'errorCode',
+  'errorMessage',
+];
 
 /** 已结束任务只要状态与文件 */
 export const STOPPED_KEYS = ['gid', 'status', 'files'];
@@ -173,7 +184,12 @@ export async function tellStatus(
 ): Promise<Aria2Task | null> {
   try {
     const result = await callRpc(post, config, 'aria2.tellStatus', [gid, keys]);
-    return parseTask(result);
+    const parsed = parseTask(result);
+    // 解析失败必须抛出，不能返回 null：null 的语义是「aria2 说这个任务不在了」，
+    // 一旦混用，字段集少一个（比如漏了 gid）就会让轮询以为任务消失而自我停止，
+    // 表现是「进度只更新一次就再也不动」。
+    if (!parsed) throw new Error(`aria2 返回的任务数据无法解析（请求字段：${keys.join(',')}）`);
+    return parsed;
   } catch (error) {
     if (isGidMissing(error)) return null;
     throw error;

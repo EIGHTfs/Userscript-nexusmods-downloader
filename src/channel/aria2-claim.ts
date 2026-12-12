@@ -170,7 +170,7 @@ export function claimTasks(input: {
  *   - 父目录名：合集里就是 mod 名
  * 两者任一对上就算命中。
  */
-function matchByPath(task: Aria2Task, files: ClaimFile[]): string {
+export function matchByPath(task: Aria2Task, files: ClaimFile[]): string {
   const path = task.files?.[0]?.path ?? '';
   if (!path) return '';
 
