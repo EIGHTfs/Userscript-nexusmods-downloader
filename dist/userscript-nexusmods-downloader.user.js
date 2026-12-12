@@ -1599,9 +1599,20 @@
 		for (const task of Array.isArray(input.tasks) ? input.tasks : []) {
 			const parsed = parseNexusCdnUrl(task.files?.[0]?.uri ?? "");
 			if (!parsed) {
-				skipped.push({
+				const byPath = matchByPath(task, files);
+				if (!byPath) {
+					skipped.push({
+						gid: task.gid,
+						reason: "不是 N 网 CDN 直链"
+					});
+					continue;
+				}
+				claimed.push({
 					gid: task.gid,
-					reason: "不是 N 网 CDN 直链"
+					fileId: byPath,
+					status: task.status,
+					completed: task.status === "complete",
+					fileName: normalizeFileName(task.files?.[0]?.path ?? "")
 				});
 				continue;
 			}
@@ -1612,7 +1623,11 @@
 				});
 				continue;
 			}
-			const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+			let fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+			if (!fileId) {
+				const sameMod = files.filter((file) => Number(file.modId) === Number(parsed.modId));
+				if (sameMod.length === 1) fileId = sameMod[0].fileId;
+			}
 			if (!fileId) {
 				skipped.push({
 					gid: task.gid,
@@ -1639,6 +1654,21 @@
 			claimed,
 			skipped
 		};
+	}
+	function matchByPath(task, files) {
+		const path = task.files?.[0]?.path ?? "";
+		if (!path) return "";
+		const segments = path.split("/").filter(Boolean);
+		const leaf = normalizeFileName(segments[segments.length - 1] ?? "");
+		const parent = normalizeFileName(segments[segments.length - 2] ?? "");
+		const stem = (value) => value.replace(/\.[A-Za-z0-9]{1,8}$/, "");
+		for (const file of files) {
+			const name = normalizeFileName(file.name);
+			if (!name) continue;
+			if (stem(leaf) === stem(name)) return file.fileId;
+			if (parent === name) return file.fileId;
+		}
+		return "";
 	}
 	function summarizeSkipReasons(skipped) {
 		const counts = new Map();
@@ -3245,7 +3275,8 @@
 			fileId: file.fileId,
 			name: file.name,
 			version: file.version ?? "",
-			...file.uri ? { uri: file.uri } : {}
+			...file.uri ? { uri: file.uri } : {},
+			...file.modId ? { modId: file.modId } : {}
 		}));
 	}
 	async function mountFilePanel(container, source, deps = {}) {
@@ -3926,6 +3957,7 @@
 				sizeInBytes: file.sizeInBytes,
 				category: file.category,
 				uri: file.uri,
+				modId: context.modId,
 				downloaded: matchDownloadedByName(file.name, pageDownloaded)
 			};
 		}
@@ -4376,7 +4408,8 @@
 			name: file.modName,
 			note: file.fileName || void 0,
 			sizeInBytes: file.sizeInBytes,
-			category: file.optional ? "OPTIONAL" : "MAIN"
+			category: file.optional ? "OPTIONAL" : "MAIN",
+			modId: file.modId
 		};
 	}
 	async function mountCollectionPanel(container, deps = {}) {

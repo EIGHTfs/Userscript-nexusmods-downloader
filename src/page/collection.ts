@@ -64,6 +64,8 @@ function toSeed(file: CollectionDetail['files'][number]): PanelFileSeed {
     note: file.fileName || undefined,
     sizeInBytes: file.sizeInBytes,
     category: file.optional ? 'OPTIONAL' : 'MAIN',
+    // 合集里一个 mod 一个文件：modId 是认领时唯一可靠的键
+    modId: file.modId,
   };
 }
 

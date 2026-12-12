@@ -17,6 +17,14 @@ export interface ClaimFile {
   name: string;
   version: string;
   uri?: string;
+  /**
+   * 所属 mod。
+   *
+   * 合集里一个 mod 只有一个文件，modId 就是唯一键 —— 靠它认领最稳。
+   * 用户可能下的是该 mod 的**另一个**文件（不是合集锁定的那个 fileId），
+   * 这时文件名里的 fileId 与清单对不上，只有 modId 还对得上。
+   */
+  modId?: number;
 }
 
 export interface ClaimedTask {
@@ -105,7 +113,20 @@ export function claimTasks(input: {
     const uri = task.files?.[0]?.uri ?? '';
     const parsed = parseNexusCdnUrl(uri);
     if (!parsed) {
-      skipped.push({ gid: task.gid, reason: '不是 N 网 CDN 直链' });
+      // 站点会给内容哈希直链（没有 mod/file 信息），这种只能靠落盘路径认，
+      // 否则合集的每条任务都会被当成「不是 N 网 CDN 直链」丢掉
+      const byPath = matchByPath(task, files);
+      if (!byPath) {
+        skipped.push({ gid: task.gid, reason: '不是 N 网 CDN 直链' });
+        continue;
+      }
+      claimed.push({
+        gid: task.gid,
+        fileId: byPath,
+        status: task.status,
+        completed: task.status === 'complete',
+        fileName: normalizeFileName(task.files?.[0]?.path ?? ''),
+      });
       continue;
     }
     // 没给 modId 就是不限 mod（合集页）：归属靠下文的 knownIds 判，不会误认
@@ -113,7 +134,13 @@ export function claimTasks(input: {
       skipped.push({ gid: task.gid, reason: '不属于当前 mod' });
       continue;
     }
-    const fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+    let fileId = pickFileIdByUrl(files, parsed.fileName, parsed.modId);
+    if (!fileId) {
+      // 退一步按 modId 认：合集里一个 mod 只有一个文件，modId 唯一即可定；
+      // 用户下的可能是该 mod 的另一个文件，文件名里的 fileId 与清单本来就不一致
+      const sameMod = files.filter((file) => Number(file.modId) === Number(parsed.modId));
+      if (sameMod.length === 1) fileId = sameMod[0].fileId;
+    }
     if (!fileId) {
       skipped.push({ gid: task.gid, reason: '匹配不到 fileId' });
       continue;
@@ -133,6 +160,34 @@ export function claimTasks(input: {
 
   return { claimed, skipped };
 }
+
+/**
+ * 直链解析不出 mod 信息时，用**落盘路径**兜底认。
+ *
+ * 站点现在会发内容哈希直链（`nexus-cdn.com/17/cd/25/<uuid>?md5=…`），末段是 UUID、
+ * 没有 modId/fileId，靠 URL 永远认不出来。但落盘路径是我们自己定的：
+ *   - 末段去扩展名：合集里等于「mod 名」，详情页里等于站点真文件名
+ *   - 父目录名：合集里就是 mod 名
+ * 两者任一对上就算命中。
+ */
+function matchByPath(task: Aria2Task, files: ClaimFile[]): string {
+  const path = task.files?.[0]?.path ?? '';
+  if (!path) return '';
+
+  const segments = path.split('/').filter(Boolean);
+  const leaf = normalizeFileName(segments[segments.length - 1] ?? '');
+  const parent = normalizeFileName(segments[segments.length - 2] ?? '');
+  const stem = (value: string): string => value.replace(/\.[A-Za-z0-9]{1,8}$/, '');
+
+  for (const file of files) {
+    const name = normalizeFileName(file.name);
+    if (!name) continue;
+    if (stem(leaf) === stem(name)) return file.fileId;
+    if (parent === name) return file.fileId;
+  }
+  return '';
+}
+
 
 /** 跳过原因归类计数：几十条明细直接铺在状态行里没人看得完 */
 export function summarizeSkipReasons(skipped: ClaimSkipped[]): string {

@@ -53,6 +53,13 @@ export interface PanelFileSeed {
    * 传丢了就只剩标题+版本这类弱判据，认领会大面积失败。
    */
   uri?: string;
+  /**
+   * 文件所属 mod。
+   *
+   * 认领 aria2 任务时按 modId 兜底：合集里一个 mod 只有一个文件，
+   * 而用户可能下的是该 mod 的另一个文件，fileId 对不上但 modId 对得上。
+   */
+  modId?: number;
   /** 页面自己判断的已下载（详情页读站点标记；合集页没有这一项） */
   downloaded?: boolean;
 }
@@ -209,6 +216,7 @@ export function toClaimFiles(files: PanelFileSeed[]): ClaimFile[] {
     name: file.name,
     version: file.version ?? '',
     ...(file.uri ? { uri: file.uri } : {}),
+    ...(file.modId ? { modId: file.modId } : {}),
   }));
 }
 

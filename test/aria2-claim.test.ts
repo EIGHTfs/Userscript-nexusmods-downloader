@@ -220,3 +220,96 @@ describe('已完成任务回填', () => {
     expect(result).toEqual({ marked: [], already: [], skipped: [] });
   });
 });
+
+/**
+ * 站点现在会发内容哈希直链，URL 里没有任何 mod/file 信息。
+ *
+ * 下面这条是实测从 aria2 里取的原始数据（合集「Just Body Physics r1」里正在下载的一项）：
+ *   uri  : https://files.nexus-cdn.com/17/cd/25/17cd25d9-…?md5=…&expires=…&user_id=…
+ *   path : …/Just Body Physics r1/BodySlide and Outfit Studio/BodySlide and Outfit Studio.zip
+ * 这种任务靠 URL 永远认不出，只能靠落盘路径（父目录名 / 末段去扩展名）。
+ */
+describe('内容哈希直链靠落盘路径认领', () => {
+  const HASH_URI =
+    'https://files.nexus-cdn.com/17/cd/25/17cd25d9-e46b-49dc-b5f0-d74cb502bde1?md5=mCooue8kCUFIeeXbwOa7rQ&expires=1797059523&user_id=177624066';
+
+  const collectionFiles: ClaimFile[] = [
+    { fileId: '600100', name: 'BodySlide and Outfit Studio', version: '5.6.3' },
+    { fileId: '852863', name: 'CBPC - Physics with Collisions for SSE and VR', version: '1.5.1' },
+  ];
+
+  function taskWithPath(path: string, status = 'active'): Aria2Task {
+    return {
+      gid: 'gid-hash',
+      status,
+      completedLength: 512,
+      totalLength: 1024,
+      downloadSpeed: 0,
+      files: [{ path, uri: HASH_URI }],
+      errorMessage: '',
+    };
+  }
+
+  it('父目录名等于 mod 名时能认出来', () => {
+    const task = taskWithPath(
+      '/downloads/Skyrim Special Edition/Just Body Physics r1/BodySlide and Outfit Studio/BodySlide and Outfit Studio.zip',
+    );
+    const { claimed, skipped } = claimTasks({ tasks: [task], files: collectionFiles });
+    expect(skipped).toEqual([]);
+    expect(claimed).toHaveLength(1);
+    expect(claimed[0].fileId).toBe('600100');
+    expect(claimed[0].status).toBe('active');
+  });
+
+  it('末段去扩展名等于 mod 名时也能认出来', () => {
+    const task = taskWithPath('/downloads/Skyrim Special Edition/Just Body Physics r1/BodySlide and Outfit Studio.zip');
+    const { claimed } = claimTasks({ tasks: [task], files: collectionFiles });
+    expect(claimed[0]?.fileId).toBe('600100');
+  });
+
+  it('路径也对不上时仍然跳过，不瞎认', () => {
+    const task = taskWithPath('/downloads/未知目录/未知文件.zip');
+    const { claimed, skipped } = claimTasks({ tasks: [task], files: collectionFiles });
+    expect(claimed).toEqual([]);
+    expect(skipped[0]?.reason).toBe('不是 N 网 CDN 直链');
+  });
+});
+
+/**
+ * 标准文件名但 fileId 与合集清单不一致。
+ *
+ * 实测例子：`XP32 Maximum Skeleton Special Extended-1988-5-06-1707663131.7z`
+ * —— 名字里 fileId 是 5，而合集 revision 锁定的那个文件是另一个 fileId。
+ * 用户下的常常是该 mod 的另一个文件，所以按 fileId 永远认不出来。
+ * 合集里一个 mod 只有一个文件，modId 才是唯一键。
+ */
+describe('按 modId 兜底认领', () => {
+  const xp32 = 'XP32 Maximum Skeleton Special Extended-1988-5-06-1707663131.7z';
+
+  it('fileId 与清单不一致时，按 modId 认回来', () => {
+    const files: ClaimFile[] = [
+      { fileId: '469854', name: 'XP32 Maximum Skeleton Special Extended', version: '5.06', modId: 1988 },
+    ];
+    const { claimed, skipped } = claimTasks({ tasks: [taskOf(cdn(xp32, '1988'))], files });
+    expect(skipped).toEqual([]);
+    expect(claimed[0]?.fileId).toBe('469854');
+  });
+
+  it('同一个 mod 有多个文件时不按 modId 乱认（详情页就是这种情况）', () => {
+    const files: ClaimFile[] = [
+      { fileId: '1', name: 'A', version: '1.0', modId: 1988 },
+      { fileId: '2', name: 'B', version: '1.0', modId: 1988 },
+    ];
+    const { claimed, skipped } = claimTasks({ tasks: [taskOf(cdn(xp32, '1988'))], files });
+    expect(claimed).toEqual([]);
+    expect(skipped[0]?.reason).toBe('匹配不到 fileId');
+  });
+
+  it('modId 对不上时不认（防止把别的 mod 的任务画到这一行）', () => {
+    const files: ClaimFile[] = [
+      { fileId: '469854', name: 'XP32 Maximum Skeleton Special Extended', version: '5.06', modId: 9999 },
+    ];
+    const { claimed } = claimTasks({ tasks: [taskOf(cdn(xp32, '1988'))], files });
+    expect(claimed).toEqual([]);
+  });
+});
