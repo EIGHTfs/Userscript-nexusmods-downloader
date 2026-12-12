@@ -25,13 +25,17 @@ Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod�
 | 悬浮球进度 | 有任务时悬浮球变环形进度，球下显示速度 |
 | 刷新后接回 | 页面刷新后自动认领 aria2 里在跑的任务，并补记已完成的 |
 | 站内跳转接管 | 在 mod 之间切换时不刷新页面也能换面板 |
+| 列表页更新汇总 | 列表页点悬浮球，列出本页站点标记「有更新」的 mod，点标题直达 |
+
+![列表页更新汇总](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/update-panel.png)
 
 ## 使用
 
-1. 在 Tampermonkey / ScriptCat 里安装 `dist/nexus-mods-plus-userscript.user.js`
+1. 在 Tampermonkey / ScriptCat 里安装 `dist/userscript-nexusmods-downloader.user.js`
 2. 打开任意 mod 的详情页（`https://www.nexusmods.com/<游戏>/mods/<id>`）
 3. 点右下角悬浮球展开面板
 4. 第一次下载会要求选一个归档目录，之后自动复用
+5. 在列表页（`https://www.nexusmods.com/<游戏>/mods`）点悬浮球，可看本页有多少 mod 有更新
 
 ## 设置
 
@@ -47,12 +51,18 @@ Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod�
 | 单任务连接数 | aria2 每个文件的连接数，1–16 |
 | 图片批量上限 | 一次投递多少张图片，1–50 |
 | 图片单独放进 images 子目录 | 关掉后图片与 mod 文件落在同一目录 |
-| 从 aria2 回填已下载 | 把 aria2 历史里已完成、但本机没记录的文件补记为已下载（扫最近 1000 条） |
+| 从 aria2 回填已下载 | 把 aria2 历史里已完成、但本机没记录的文件补记为已下载（扫最近 2000 条） |
+
+## 计划
+
+| 功能 | 状态 | 说明 |
+|---|---|---|
+| 合集批量下载 | 待开发 | 从合集页取清单，按 `<归档根>/<游戏名>/<合集名 r编号>/<Mod名>/` 归档；优先交 aria2，未配置时退浏览器通道 |
 
 ## 产物
 
 ```
-dist/nexus-mods-plus-userscript.user.js
+dist/userscript-nexusmods-downloader.user.js
 ```
 
 ## 开发

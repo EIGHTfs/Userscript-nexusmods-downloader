@@ -2780,10 +2780,24 @@
 			return null;
 		}
 		if (/^(localhost|127\.0\.0\.1)$/i.test(url.hostname)) {
+			const domain = url.searchParams.get("domain") || "preview";
+			const forcedMode = url.searchParams.get("mode");
+			if (forcedMode === "list") return {
+				mode: "list",
+				domain,
+				modId: 0,
+				collectionSlug: ""
+			};
+			if (forcedMode === "collection") return {
+				mode: "collection",
+				domain,
+				modId: 0,
+				collectionSlug: url.searchParams.get("slug") || ""
+			};
 			const forcedModId = Number.parseInt(url.searchParams.get("modId") ?? "", 10);
 			if (Number.isFinite(forcedModId) && forcedModId > 0) return {
 				mode: "detail",
-				domain: url.searchParams.get("domain") || "preview",
+				domain,
 				modId: forcedModId,
 				collectionSlug: ""
 			};
@@ -3815,6 +3829,309 @@
 			panel
 		};
 	}
+	var UPDATE_TEMPLATE = document.createElement("template");
+	UPDATE_TEMPLATE.innerHTML = `
+  <style>
+    :host {
+      /* 与下载面板同一套收缩规则：内容多了不能把外面的容器顶穿，溢出由列表自己滚 */
+      display: flex;
+      flex-direction: column;
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow: hidden;
+      font: ${ref("font-body")};
+      color: ${ref("text")};
+    }
+    :host([hidden]) { display: none; }
+    [hidden] { display: none !important; }
+
+    .head {
+      display: flex;
+      align-items: center;
+      gap: ${ref("gap")};
+      padding: 10px ${ref("pad")} 6px;
+      background: linear-gradient(180deg, ${ref("bg-raised")}, ${ref("bg-panel")});
+      flex: none;
+    }
+    .badge {
+      flex: 0 1 auto;
+      min-width: 0;
+      padding: 1px 8px;
+      border-radius: 4px;
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text")};
+      border: 1px solid ${ref("border-strong")};
+      background: ${ref("bg-raised")};
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    /* 有可更新项时才用强调色，没有时保持中性，避免整块面板都在喊 */
+    .badge[data-tone="alert"] {
+      color: ${ref("accent")};
+      border-color: ${ref("accent")};
+      background: ${ref("accent-soft")};
+    }
+    .gear {
+      flex: none;
+      margin-left: auto;
+      width: 24px;
+      height: 24px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: ${ref("radius-sm")};
+      border: 1px solid transparent;
+      background: transparent;
+      color: ${ref("text-muted")};
+      cursor: pointer;
+    }
+    .gear:hover { color: ${ref("accent-hover")}; border-color: ${ref("border-strong")}; }
+    .gear:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
+
+    .status {
+      flex: none;
+      padding: 0 ${ref("pad")} 8px;
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+      border-bottom: 1px solid ${ref("border")};
+      background: ${ref("bg-panel")};
+    }
+
+    .list {
+      flex: 1 1 auto;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 6px ${ref("pad")} ${ref("pad")};
+      display: flex;
+      flex-direction: column;
+      gap: ${ref("gap-sm")};
+      background: ${ref("bg-panel")};
+    }
+    .list::-webkit-scrollbar { width: 8px; }
+    .list::-webkit-scrollbar-thumb { background: ${ref("border-strong")}; border-radius: 4px; }
+    .list::-webkit-scrollbar-track { background: transparent; }
+
+    .item {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 6px 8px;
+      border-radius: ${ref("radius-sm")};
+      border: 1px solid ${ref("border")};
+      background: ${ref("bg-row")};
+      color: ${ref("text")};
+      text-decoration: none;
+    }
+    .item:hover { background: ${ref("bg-hover")}; border-color: ${ref("accent")}; }
+    .item:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
+    .item-title {
+      font-size: ${ref("font-size-sm")};
+      line-height: 1.35;
+      overflow: hidden;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      word-break: break-word;
+    }
+    .item-meta {
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+      display: flex;
+      gap: 8px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+
+    .empty {
+      flex: 1 1 auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: ${ref("pad")};
+      font-size: ${ref("font-size-sm")};
+      color: ${ref("text-muted")};
+      text-align: center;
+      background: ${ref("bg-panel")};
+    }
+  </style>
+  <div class="head">
+    <span class="badge" id="game"></span>
+    <span class="badge" id="count"></span>
+    <button class="gear" id="gear" type="button" aria-label="打开设置" title="设置">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3" />
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.09a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.09a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+      </svg>
+    </button>
+  </div>
+  <div class="status" id="status"></div>
+  <div class="list" id="list"></div>
+  <div class="empty" id="empty" hidden></div>
+`;
+	function datePart(iso) {
+		return iso ? iso.slice(0, 10) : "";
+	}
+	var UpdatePanelElement = class extends HTMLElement {
+		#game = null;
+		#count = null;
+		#status = null;
+		#list = null;
+		#empty = null;
+		#gameName = "";
+		connectedCallback() {
+			if (this.shadowRoot) return;
+			const root = this.attachShadow({ mode: "open" });
+			root.append(UPDATE_TEMPLATE.content.cloneNode(true));
+			this.#game = root.querySelector("#game");
+			this.#count = root.querySelector("#count");
+			this.#status = root.querySelector("#status");
+			this.#list = root.querySelector("#list");
+			this.#empty = root.querySelector("#empty");
+			if (this.#gameName) this.setGame(this.#gameName);
+			root.querySelector("#gear")?.addEventListener("click", () => {
+				this.dispatchEvent(new CustomEvent(eventName("toolbar"), {
+					bubbles: true,
+					composed: true,
+					detail: { tool: "settings" }
+				}));
+			});
+		}
+		setGame(name) {
+			this.#gameName = name;
+			if (this.#game) this.#game.textContent = name;
+		}
+		setResult(result) {
+			const updates = result.updates;
+			if (this.#count) {
+				this.#count.textContent = updates.length ? `${updates.length} 个可更新` : "无需更新";
+				this.#count.dataset.tone = updates.length ? "alert" : "calm";
+			}
+			if (this.#status) this.#status.textContent = result.total ? `本页 ${result.total} 个 mod，其中 ${result.downloaded} 个你下载过` : "这一页还没读到 mod 卡片";
+			if (!this.#list || !this.#empty) return;
+			this.#list.replaceChildren();
+			this.#list.hidden = updates.length === 0;
+			this.#empty.hidden = updates.length > 0;
+			this.#empty.textContent = result.total ? "本页没有站点标记为「有更新」的 mod" : "往下滚动或翻页后再看";
+			for (const update of updates) this.#list.append(this.#itemOf(update));
+		}
+		#itemOf(update) {
+			const anchor = document.createElement("a");
+			anchor.className = "item";
+			anchor.href = update.url;
+			anchor.title = update.title;
+			const title = document.createElement("span");
+			title.className = "item-title";
+			title.textContent = update.title;
+			anchor.append(title);
+			const meta = document.createElement("span");
+			meta.className = "item-meta";
+			const updated = datePart(update.updatedAt);
+			meta.textContent = [updated ? `更新于 ${updated}` : "更新时间未知", update.category].filter(Boolean).join(" · ");
+			anchor.append(meta);
+			return anchor;
+		}
+	};
+	if (!customElements.get(tag("update-panel"))) customElements.define(tag("update-panel"), UpdatePanelElement);
+	var MOD_TILE_SELECTOR = "[data-e2eid=\"mod-tile\"]";
+	var TITLE_SELECTOR = "[data-e2eid=\"mod-tile-title\"]";
+	var UPDATE_SELECTOR = "[data-e2eid=\"mod-tile-update-available\"]";
+	var DOWNLOADED_SELECTOR = "[data-e2eid=\"mod-tile-downloaded\"]";
+	var UPDATED_SELECTOR = "[data-e2eid=\"mod-tile-updated\"] time[datetime]";
+	var CATEGORY_SELECTOR = "[data-e2eid=\"mod-tile-category\"]";
+	var RESCAN_DEBOUNCE_MS = 250;
+	function textOf(element) {
+		return (element?.textContent ?? "").replace(/\s+/g, " ").trim();
+	}
+	function absoluteUrl(href) {
+		if (!href) return "";
+		try {
+			return new URL(href, location.href).toString();
+		} catch {
+			return "";
+		}
+	}
+	function readModId(href) {
+		const parsed = parsePageContext(absoluteUrl(href));
+		return parsed && parsed.mode === "detail" ? parsed.modId : 0;
+	}
+	function byUpdatedDesc(left, right) {
+		if (left.updatedAt === right.updatedAt) return left.modId - right.modId;
+		if (!left.updatedAt) return 1;
+		if (!right.updatedAt) return -1;
+		return left.updatedAt < right.updatedAt ? 1 : -1;
+	}
+	function scanModTiles(root = document) {
+		const tiles = Array.from(root.querySelectorAll(MOD_TILE_SELECTOR));
+		const updates = [];
+		let downloaded = 0;
+		for (const tile of tiles) {
+			if (tile.querySelector(DOWNLOADED_SELECTOR)) downloaded += 1;
+			if (!tile.querySelector(UPDATE_SELECTOR)) continue;
+			const anchor = tile.querySelector(TITLE_SELECTOR);
+			const href = anchor?.getAttribute("href") ?? "";
+			const modId = readModId(href);
+			if (!modId) continue;
+			updates.push({
+				modId,
+				title: textOf(anchor) || `Mod ${modId}`,
+				updatedAt: tile.querySelector(UPDATED_SELECTOR)?.getAttribute("datetime") ?? "",
+				category: textOf(tile.querySelector(CATEGORY_SELECTOR)),
+				url: absoluteUrl(href)
+			});
+		}
+		updates.sort(byUpdatedDesc);
+		return {
+			total: tiles.length,
+			downloaded,
+			updates
+		};
+	}
+	function signatureOf(result) {
+		const modIds = result.updates.map((item) => `${item.modId}@${item.updatedAt}`).join(",");
+		return `${result.total}|${result.downloaded}|${modIds}`;
+	}
+	function watchListUpdates(onChange, options = {}) {
+		const root = options.root ?? document;
+		let lastSignature = "";
+		const emit = () => {
+			const result = scanModTiles(root);
+			const signature = signatureOf(result);
+			if (signature === lastSignature) return;
+			lastSignature = signature;
+			onChange(result);
+		};
+		if (options.immediate !== false) emit();
+		let timer = 0;
+		const observer = new MutationObserver(() => {
+			window.clearTimeout(timer);
+			timer = window.setTimeout(emit, RESCAN_DEBOUNCE_MS);
+		});
+		observer.observe(document.body, {
+			childList: true,
+			subtree: true
+		});
+		return () => {
+			window.clearTimeout(timer);
+			observer.disconnect();
+		};
+	}
+	function gameNameFromTitle(title) {
+		return title.replace(/\s*[-–—]\s*Nexus Mods\s*$/i, "").trim().replace(/\s+Mods$/i, "").trim();
+	}
+	function mountListPanel(container) {
+		const panel = document.createElement(tag("update-panel"));
+		if (!(panel instanceof UpdatePanelElement)) throw new Error("update-panel 未注册");
+		container.append(panel);
+		panel.setGame(gameNameFromTitle(document.title));
+		const stopWatching = watchListUpdates((result) => panel.setResult(result));
+		return { stop() {
+			stopWatching();
+			panel.remove();
+		} };
+	}
 	function routeKey(context) {
 		if (!context) return "none";
 		if (context.mode === "detail") return `detail:${context.domain}:${context.modId}`;
@@ -3923,9 +4240,17 @@
 		return () => showSettings(true);
 	}
 	var currentPanel = null;
+	var listPanelStop = null;
+	var REPLACED_PANEL_TAGS = [tag("panel"), tag("update-panel")];
 	function mountPanelInto(dock) {
-		for (const child of Array.from(dock.children)) child.remove();
+		listPanelStop?.();
+		listPanelStop = null;
+		for (const child of Array.from(dock.children)) if (REPLACED_PANEL_TAGS.includes(child.tagName.toLowerCase())) child.remove();
 		currentPanel = null;
+		if (parsePageContext(location.href)?.mode === "list") {
+			listPanelStop = mountListPanel(dock).stop;
+			return;
+		}
 		mountDetailPanel(dock).then((controller) => {
 			currentPanel = controller;
 		}).catch(() => void 0);

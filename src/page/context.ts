@@ -30,14 +30,27 @@ export function parsePageContext(href: string): PageContext | null {
     return null;
   }
 
-  // 本地回环仅用于端到端自测：带上 modId 参数就按详情页处理，
-  // 否则一律 other。这段不影响线上判断（线上只看下面那条 nexumods 域名分支）。
+  // 本地回环仅用于端到端自测：带 mode 参数就按指定页面处理，带 modId 按详情页，
+  // 都没有则 other。这段不影响线上判断（线上只看下面那条 nexusmods 域名分支）。
   if (/^(localhost|127\.0\.0\.1)$/i.test(url.hostname)) {
+    const domain = url.searchParams.get('domain') || 'preview';
+    const forcedMode = url.searchParams.get('mode');
+    if (forcedMode === 'list') {
+      return { mode: 'list', domain, modId: 0, collectionSlug: '' };
+    }
+    if (forcedMode === 'collection') {
+      return {
+        mode: 'collection',
+        domain,
+        modId: 0,
+        collectionSlug: url.searchParams.get('slug') || '',
+      };
+    }
     const forcedModId = Number.parseInt(url.searchParams.get('modId') ?? '', 10);
     if (Number.isFinite(forcedModId) && forcedModId > 0) {
       return {
         mode: 'detail',
-        domain: url.searchParams.get('domain') || 'preview',
+        domain,
         modId: forcedModId,
         collectionSlug: '',
       };

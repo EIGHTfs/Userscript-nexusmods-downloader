@@ -14,6 +14,7 @@ import type { DockElement } from './components/dock';
 import { type SettingsDraft, type SettingsElement } from './components/settings';
 import './components/settings';
 import { type DetailController, mountDetailPanel } from './page/detail';
+import { mountListPanel } from './page/list-panel';
 import { parsePageContext } from './page/context';
 import { ROUTE_POLL_MS, routeKey } from './page/route-key';
 import { installGuardStyle } from './ui/guard-style';
@@ -149,10 +150,39 @@ function bindSettingsPanel(dock: DockElement): () => void {
  */
 /** 当前面板控制器：设置里的「从 aria2 回填」按钮要用它 */
 let currentPanel: DetailController | null = null;
+/** 列表页面板的收尾回调：换路由前必须先停掉旧观察器，否则它会继续扫新页面的 DOM */
+let listPanelStop: (() => void) | null = null;
 
+/**
+ * 换页时要摘掉的面板元素。
+ *
+ * 设置面板不在其中：它被摘掉后 mapSettingsPanel 里的引用就成了游离节点，
+ * 再点设置只会改一个已经不在文档里的元素，界面毫无反应。
+ */
+const REPLACED_PANEL_TAGS = [tag('panel'), tag('update-panel')];
+
+/**
+ * 按页面类型挂对应面板。
+ *
+ * 三种页面要的数据完全不同（详情页取文件列表、列表页扫卡片、合集页取清单），
+ * 塞进一个组件会让每种页面都背上另外两种的状态与轮询。
+ */
 function mountPanelInto(dock: DockElement): void {
-  for (const child of Array.from(dock.children)) child.remove();
+  listPanelStop?.();
+  listPanelStop = null;
+  for (const child of Array.from(dock.children)) {
+    if (REPLACED_PANEL_TAGS.includes(child.tagName.toLowerCase())) child.remove();
+  }
   currentPanel = null;
+
+  const context = parsePageContext(location.href);
+
+  // 列表页只关心「哪些 mod 有更新」，没有文件列表可读，也不需要 aria2
+  if (context?.mode === 'list') {
+    listPanelStop = mountListPanel(dock).stop;
+    return;
+  }
+
   void mountDetailPanel(dock)
     .then((controller) => {
       currentPanel = controller;
@@ -204,7 +234,7 @@ function mountDock(): void {
     GM_registerMenuCommand('Nexus Mods 下载增强：设置', openSettings);
   }
 
-  // 详情页才挂面板；其它页面悬浮球单独存在（后续合集/历史页各接各的模块）
+  // 按页面类型挂面板：详情页是文件列表，列表页是本页可更新汇总
   mountPanelInto(dock);
   // 站内跳转不刷新页面：订阅路由键变化，换页时重挂面板
   watchRoute(dock);

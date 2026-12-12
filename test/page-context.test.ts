@@ -65,6 +65,18 @@ describe('页面上下文', () => {
     expect(isModDetailPage(parsePageContext('https://www.nexusmods.com/x/mods'))).toBe(false);
     expect(isModDetailPage(null)).toBe(false);
   });
+
+  it('本地回环按 ?mode= 声明页面类型（端到端自测通道）', () => {
+    expect(parsePageContext('http://127.0.0.1:5173/list-e2e.html?mode=list&domain=samplegame')).toMatchObject({
+      mode: 'list',
+      domain: 'samplegame',
+    });
+    expect(
+      parsePageContext('http://127.0.0.1:5173/x.html?mode=collection&domain=samplegame&slug=vmsfa4'),
+    ).toMatchObject({ mode: 'collection', domain: 'samplegame', collectionSlug: 'vmsfa4' });
+    // 没声明就是 other：本地随便一个页面不该被当成站内列表页去扫卡片
+    expect(parsePageContext('http://127.0.0.1:5173/index.html')).toMatchObject({ mode: 'other' });
+  });
 });
 
 describe('文件列表归一化', () => {
