@@ -75,7 +75,7 @@ describe('订阅进度', () => {
     expect(calls()).toBe(callsAtStop);
   });
 
-  it('gid 查不到时静默停止轮询，不把任务标成中断', async () => {
+  it('gid 查不到时上报 removed 并停止轮询（否则进度登记永远清不掉）', async () => {
     vi.useFakeTimers();
     const { post } = makeStub([null]);
     const sender = createSender(post, CONFIG, { intervalMs: 1000 });
@@ -84,8 +84,9 @@ describe('订阅进度', () => {
     sender.watch('g1', (task) => updates.push(task.status));
     await vi.advanceTimersByTimeAsync(3500);
 
-    // 任务被删只是「不在了」，不是下载失败：报成中断会把界面染红并清掉订阅
-    expect(updates).toEqual([]);
+    // 只停轮询不收尾的话，上层挂着的进度登记会让总进度永远卡住（实测踩过）。
+    // 报成 removed 而不是 error：完成出队也会走到这里，由上层按本地记录判成功还是中断。
+    expect(updates).toEqual(['removed']);
   });
 
   it('查询抛错只是跳过这一轮，后续照常推进（切后台超时）', async () => {

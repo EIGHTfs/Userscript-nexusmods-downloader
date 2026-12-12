@@ -81,10 +81,20 @@ export function createSender(post: HttpPost, config: Aria2Config, options: Sende
         }
         if (stopped) return;
 
-        // gid 真的查不到了（任务被删、或 aria2 重启清空了历史）：静默停止轮询即可。
-        // 这不是下载失败，不该把界面染成错误色；用户下次刷新页面会重新认领
+        // gid 真的查不到了（完成出队、被删、或 aria2 重启清空历史）。
+        // 不能只停轮询就完事：上层还挂着这个任务的进度登记，不收尾会让总进度永远卡住。
+        // 网络失败/超时走的是上面的 catch，不会被当成「任务消失」，两者已经分开。
         if (!task) {
           stop();
+          onUpdate({
+            gid,
+            status: 'removed',
+            completedLength: 0,
+            totalLength: 0,
+            downloadSpeed: 0,
+            files: [],
+            errorMessage: 'aria2 里已经没有这个任务了',
+          });
           return;
         }
 

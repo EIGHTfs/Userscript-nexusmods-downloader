@@ -483,7 +483,13 @@ export async function mountFilePanel(
   }
 
   function isDownloaded(file: PanelFileSeed): boolean {
-    // 「已下载」只有两个来源：本地记录（fileId 键）与页面自己的标记（seed 上已经算好）
+    // 正在跑的不算「已下载」。
+    //
+    // 同一个文件可以再下一次（暂停后继续、或者手动再点一次），本地记录里还留着
+    // 上次的完成痕迹；这时若照旧标「已下载」，行上就会同时出现徽章和进度条 ——
+    // 一个说下完了、一个说才 2%，自相矛盾。
+    if (activeTasks.has(file.fileId) || aria2Tasks.has(file.fileId)) return false;
+    // 其余只有两个来源：本地记录（fileId 键）与页面自己的标记（seed 上已经算好）
     return Boolean(loadDownloaded()[file.fileId]) || Boolean(file.downloaded);
   }
 
@@ -920,7 +926,15 @@ export async function mountFilePanel(
       return;
     }
     if (task.status === 'error' || task.status === 'removed') {
-      finishAria2(file, row, { ok: false, message: `aria2 中断：${task.errorMessage || task.status}` });
+      // removed = aria2 里这个 gid 已经查不到了。可能是「下完出队」（磁盘上就是完整文件），
+      // 也可能真被删了：以本地是否已记为完成来判，别把下好的文件标成失败
+      const finished = Boolean(loadDownloaded()[file.fileId]);
+      finishAria2(file, row, {
+        ok: finished,
+        message: finished
+          ? `aria2 里已没有这个任务（${file.name} 应当已下完，已记为完成）`
+          : `aria2 中断：${task.errorMessage || '任务已不在 aria2 里'}`,
+      });
       return;
     }
     const percent = percentOf(task.completedLength, task.totalLength);

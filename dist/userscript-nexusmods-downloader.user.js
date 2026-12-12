@@ -2065,6 +2065,15 @@
 					if (stopped) return;
 					if (!task) {
 						stop();
+						onUpdate({
+							gid,
+							status: "removed",
+							completedLength: 0,
+							totalLength: 0,
+							downloadSpeed: 0,
+							files: [],
+							errorMessage: "aria2 里已经没有这个任务了"
+						});
 						return;
 					}
 					onUpdate(task);
@@ -3773,6 +3782,7 @@
 			refreshTotal(true);
 		}
 		function isDownloaded(file) {
+			if (activeTasks.has(file.fileId) || aria2Tasks.has(file.fileId)) return false;
 			return Boolean(loadDownloaded()[file.fileId]) || Boolean(file.downloaded);
 		}
 		function renderRows(files) {
@@ -4105,9 +4115,10 @@
 				return;
 			}
 			if (task.status === "error" || task.status === "removed") {
+				const finished = Boolean(loadDownloaded()[file.fileId]);
 				finishAria2(file, row, {
-					ok: false,
-					message: `aria2 中断：${task.errorMessage || task.status}`
+					ok: finished,
+					message: finished ? `aria2 里已没有这个任务（${file.name} 应当已下完，已记为完成）` : `aria2 中断：${task.errorMessage || "任务已不在 aria2 里"}`
 				});
 				return;
 			}

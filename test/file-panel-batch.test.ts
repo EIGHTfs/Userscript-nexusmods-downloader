@@ -50,21 +50,33 @@ function stubFetch(): typeof fetch {
     })) as unknown as typeof fetch;
 }
 
-function stubSender(): Aria2SenderLike & { sent: string[]; removed: string[]; paused: string[]; unpaused: string[] } {
+function stubSender(): Aria2SenderLike & {
+  sent: string[];
+  removed: string[];
+  paused: string[];
+  unpaused: string[];
+  watchers: Array<(task: Aria2Task) => void>;
+} {
   const sent: string[] = [];
   const removed: string[] = [];
   const paused: string[] = [];
   const unpaused: string[] = [];
+  /** 订阅回调收集起来，测试可以手动推一次任务状态 */
+  const watchers: Array<(task: Aria2Task) => void> = [];
   const sender = {
     sent,
     removed,
     paused,
     unpaused,
+    watchers,
     send: vi.fn(async (request: { url: string }) => {
       sent.push(request.url);
       return `gid-${sent.length}`;
     }),
-    watch: vi.fn(() => ({ stop: () => undefined })),
+    watch: vi.fn((_gid: string, cb: (task: Aria2Task) => void) => {
+      watchers.push(cb);
+      return { stop: () => undefined };
+    }),
     remove: vi.fn(async (gid: string) => {
       removed.push(gid);
     }),
@@ -80,6 +92,7 @@ function stubSender(): Aria2SenderLike & { sent: string[]; removed: string[]; pa
     removed: string[];
     paused: string[];
     unpaused: string[];
+    watchers: Array<(task: Aria2Task) => void>;
   };
 }
 
@@ -333,6 +346,62 @@ describe('批量暂停与停止（两条通道一起管）', () => {
     await controller.control.resume();
     expect(sender.unpaused).toEqual(['gid-1']);
     expect(controller.control.isPaused()).toBe(false);
+  });
+});
+
+describe('任务从 aria2 消失时清账', () => {
+  it('removed 之后总进度收起、行不再显示下载中（不会永远卡在 2%）', async () => {
+    const uri = 'https://files.nexus-cdn.com/1704/500/sample-mod-500-1000-1.0-1762702023.zip';
+    const sender = stubSender();
+    const { mountFilePanel } = await import('../src/page/file-panel');
+    const container = document.getElementById('dock') as HTMLElement;
+    await mountFilePanel(
+      container,
+      {
+        summary: () => 'Sample Mod',
+        load: async () => ({
+          gameId: '1704',
+          files: [{ fileId: '1000', name: 'Sample Mod 0', version: '1.0', sizeInBytes: 1024, uri, modId: 500 }],
+        }),
+        modIdFor: () => 500,
+        folderFor: () => 'Sample Game/Sample Mod 0',
+        backfillModId: 500,
+      },
+      {
+        gqlTransport: stubTransport(1),
+        fetchImpl: stubFetch(),
+        settings: settingsOf(),
+        aria2Sender: sender,
+        aria2Ready: true,
+        listActiveTasks: async () => [],
+      },
+    );
+
+    const root = (document.querySelector('nexus-dl-panel') as HTMLElement).shadowRoot as ShadowRoot;
+    const row = root.querySelector('nexus-dl-file-row') as HTMLElement;
+    (row.shadowRoot?.querySelector('button.aria2') as HTMLButtonElement | null)?.click();
+    await vi.waitFor(() => expect(sender.sent.length).toBe(1), { timeout: 5000, interval: 50 });
+
+    // 真实 sender 的 watch 会立刻 tick 一次；桩不主动，手动推一次「在跑」
+    sender.watchers[0]?.({
+      gid: 'gid-1',
+      status: 'active',
+      completedLength: 100,
+      totalLength: 1024,
+    } as unknown as Aria2Task);
+    await vi.waitFor(() => expect((root.querySelector('.total') as HTMLElement).hidden).toBe(false), {
+      timeout: 5000,
+      interval: 50,
+    });
+
+    // 推一次 removed（真实场景：任务下完出队，tellStatus 就查不到了）
+    sender.watchers[0]?.({ gid: 'gid-1', status: 'removed', completedLength: 0, totalLength: 0 } as unknown as Aria2Task);
+
+    // 关键：进度登记必须被清掉，否则总进度会一直停在 0B/s
+    await vi.waitFor(() => expect((root.querySelector('.total') as HTMLElement).hidden).toBe(true), {
+      timeout: 5000,
+      interval: 50,
+    });
   });
 });
 
