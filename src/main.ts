@@ -61,8 +61,16 @@ function restoreDockPosition(dock: DockElement): void {
   if (isDockPosition(saved)) dock.setPosition(saved.left, saved.top);
 }
 
-/** 监听拖动结果并防抖落盘 */
+/**
+ * 监听拖动结果并防抖落盘。
+ *
+ * 只注册一次：悬浮球被站点重渲染抹掉后 `mountDock` 会重建、会再调到这里，
+ * 每次加一条 document 监听会让落盘回调随重建次数线性增长。
+ */
+let dockPersistBound = false;
 function persistDockPosition(): void {
+  if (dockPersistBound) return;
+  dockPersistBound = true;
   let timer = 0;
   document.addEventListener(eventName('dock-move'), (event) => {
     const detail = (event as CustomEvent<DockPosition>).detail;
@@ -81,6 +89,14 @@ function normalizeDraft(draft: SettingsDraft): SettingsDraft {
     archiveRoot: draft.archiveRoot.trim(),
     aria2Connections: normalizeInteger(draft.aria2Connections, DEFAULT_SETTINGS.aria2Connections, 1, 16),
     imageBatchLimit: normalizeInteger(draft.imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50),
+    // 0 是有效值（不限张数），不能用「空则回退默认」那一套
+    imageCollectLimit: normalizeInteger(draft.imageCollectLimit, DEFAULT_SETTINGS.imageCollectLimit, 0, 50),
+    collectionGapSeconds: normalizeInteger(
+      draft.collectionGapSeconds,
+      DEFAULT_SETTINGS.collectionGapSeconds,
+      1,
+      60,
+    ),
     imageFolder: Boolean(draft.imageFolder),
   };
 }
@@ -119,10 +135,26 @@ function bindSettingsPanel(dock: DockElement): () => void {
 
   dock.addEventListener(eventName('settings-close'), () => showSettings(false));
 
-  // 回填：先收起设置（用户要看到结果），再交给面板去扫 aria2 历史
+  // 回填：先收起设置（用户要看到结果），再交给当前页面的面板去扫 aria2 历史。
+  // 三种页面各挂各的面板，能回填的不止详情页 —— 谁在就交给谁，都不在就明说，
+  // 不要出现「点了按钮、设置收起、什么都没发生」。
   dock.addEventListener(eventName('settings-backfill'), () => {
     showSettings(false);
-    void currentPanel?.backfill();
+    const target = currentPanel ?? collectionPanel;
+    if (target) {
+      void target.backfill();
+      return;
+    }
+    // 列表页只有「有更新」汇总，没有文件列表可标，回填无从落笔：明说，别静默
+    const fallback = panelsOfDock()[0];
+    if (fallback) {
+      fallback.dispatchEvent(
+        new CustomEvent(eventName('status'), {
+          bubbles: false,
+          detail: { text: '回填需要文件列表：请到 mod 详情页或合集页使用', tone: 'error' },
+        }),
+      );
+    }
   });
 
   // 测试连接：只在设置面板里点，用的是表单里当前填的值（不必先保存）
@@ -175,6 +207,8 @@ let currentPanel: DetailController | null = null;
 let listPanelStop: (() => void) | null = null;
 /** 合集页面板的收尾回调；它异步取清单，挂上之前可能已经换页了 */
 let collectionPanel: CollectionController | null = null;
+/** 油猴菜单项只该出现一次：悬浮球重建会重复走到注册处 */
+let menuRegistered = false;
 
 /**
  * 按页面类型挂对应面板。
@@ -187,10 +221,12 @@ function mountPanelInto(dock: DockElement): void {
   listPanelStop = null;
   collectionPanel?.stop();
   collectionPanel = null;
+  // 详情面板也要收尾：它持有 aria2 订阅与 window 监听，不收就会在换页后继续轮询
+  currentPanel?.stop();
+  currentPanel = null;
   for (const child of Array.from(dock.children)) {
     if (REPLACED_PANEL_TAGS.includes(child.tagName.toLowerCase())) child.remove();
   }
-  currentPanel = null;
 
   const context = parsePageContext(location.href);
 
@@ -299,7 +335,9 @@ function mountDock(): DockElement | null {
   });
   document.documentElement.setAttribute(rootAttr('booted'), '1');
 
-  if (typeof GM_registerMenuCommand === 'function') {
+  if (typeof GM_registerMenuCommand === 'function' && !menuRegistered) {
+    // 只注册一次：悬浮球重建会再走到这里，重复注册会让脚本管理器菜单里出现多条同名项
+    menuRegistered = true;
     GM_registerMenuCommand('Nexus Mods 下载增强：设置', openSettings);
   }
 

@@ -17,7 +17,7 @@ import { sanitizeFileName } from '../core/filename';
 import { formatBytes, formatSpeed, percentOf } from '../core/format';
 import { extensionOf, fileNameFromUrl, parseNexusCdnUrl } from '../core/url';
 import { SpeedMeter, formatSourceLabel } from '../core/speed-meter';
-import { aria2Connections, loadSettings, type Settings } from '../core/settings';
+import { DEFAULT_SETTINGS, aria2Connections, loadSettings, type Settings } from '../core/settings';
 import { createGmPost } from '../channel/aria2-rpc';
 import { type ClaimFile, claimTasks, pickFileIdByUrl, summarizeSkipReasons } from '../channel/aria2-claim';
 import { createSender, type Aria2SenderLike } from '../channel/aria2-send';
@@ -72,8 +72,6 @@ export interface FilePanelSource {
   load: () => Promise<{
     gameId: string;
     files: PanelFileSeed[];
-    /** 页面 DOM 上标出的「已下载」文件名（详情页才有） */
-    pageDownloaded?: Set<string>;
   }>;
   /** 该文件用哪个 modId 换直链：详情页固定是当前 mod，合集页每个文件各不相同 */
   modIdFor: (file: PanelFileSeed) => number;
@@ -112,7 +110,12 @@ export interface FilePanelDeps {
   /** aria2 发送器：默认按设置创建；测试可注入假实现 */
   aria2Sender?: Aria2SenderLike | null;
   /** 设置快照：默认从存储读；测试直接给，省去准备 GM 存储 */
-  settings?: Settings;
+  /**
+   * 设置快照：默认从存储读；测试或调用方可以只给要覆盖的字段。
+   * 类型放宽成 Partial，缺的字段一律用默认值补齐 —— 否则每加一个设置项，
+   * 所有构造 Settings 的地方都要跟着改一遍。
+   */
+  settings?: Partial<Settings>;
   /** aria2 是否已连上：给了就跳过真实探测（测试用） */
   aria2Ready?: boolean;
   /** aria2 连通性探测：默认走真实 RPC；测试可注入以控制时序 */
@@ -131,6 +134,13 @@ export interface FilePanelController {
   panel: PanelElement;
   /** 页面自建入口（如整批下载）按 fileId 发一个文件，走与点行按钮完全相同的通道 */
   downloadFile: (fileId: string) => Promise<void>;
+  /**
+   * 换页时调用：停掉所有 aria2 订阅、摘掉 window/document 监听、移除面板。
+   *
+   * 不做这件事的话，站内换几次页就有几套 1Hz 轮询在后台跑，同一个 gid 还会被
+   * 两个面板同时订阅，进度互相覆盖。
+   */
+  stop: () => void;
 }
 
 /**
@@ -265,8 +275,6 @@ export async function mountFilePanel(
 
   let currentFiles: PanelFileSeed[] = [];
   let gameId = '';
-  /** 页面 DOM 上标的已下载（详情页才有；合集页为空集） */
-  let pageDownloaded = new Set<string>();
 
   /** 当前页面打开期间已确认可写的目录 */
   let activeDirectory: FileSystemDirectoryHandle | null = null;
@@ -295,7 +303,7 @@ export async function mountFilePanel(
   // 名字走公共入口：老站直接读 DOM，新站用头像里的 memberId 反查
   void resolveViewer(transport).then((viewer) => panel.setAccount(viewer.name, viewer.role));
 
-  const settings = deps.settings ?? loadSettings();
+  const settings: Settings = { ...DEFAULT_SETTINGS, ...(deps.settings ?? loadSettings()) };
   // 没配 aria2 → 不显示按钮；配了但还没探测完 → 先置灰，避免用户点了才报错
   let aria2State: Aria2State = settings.aria2Url ? 'offline' : 'hidden';
   panel.setAria2Ready(false);
@@ -337,8 +345,12 @@ export async function mountFilePanel(
     void backfillAll({ silent: true, limit: AUTO_BACKFILL_LOOKBACK, onlyCurrentMod: true });
   }
 
+  /** 是否已经跑过一次真实探测：用来区分「还没探」与「探过且失败」 */
+  let aria2Probed = false;
+
   /** 连通性结果统一在这里落地：状态、行渲染、以及「可以认领了」的通知 */
   function applyAria2Reachable(reachable: boolean): void {
+    aria2Probed = true;
     aria2State = reachable ? 'ready' : 'offline';
     aria2Connected = reachable;
     panel.setAria2Ready(reachable);
@@ -444,7 +456,8 @@ export async function mountFilePanel(
   }
 
   function isDownloaded(file: PanelFileSeed): boolean {
-    return Boolean(loadDownloaded()[file.fileId]) || Boolean(file.downloaded) || pageDownloaded.has(file.name);
+    // 「已下载」只有两个来源：本地记录（fileId 键）与页面自己的标记（seed 上已经算好）
+    return Boolean(loadDownloaded()[file.fileId]) || Boolean(file.downloaded);
   }
 
   function renderRows(files: PanelFileSeed[]): void {
@@ -476,11 +489,13 @@ export async function mountFilePanel(
 
   async function reload(): Promise<void> {
     panel.setStatus('正在读取文件列表…');
+    // 上次探测过且失败，就顺带重探一次：用户常常是「先把 aria2 起来，再回来点刷新」，
+    // 只改文件列表、不重探连通性的话，面板会一直停在 offline，像是点刷新没用
+    if (settings.aria2Url && aria2Probed && aria2State === 'offline') void refreshAria2();
     try {
       const loaded = await source.load();
       currentFiles = loaded.files;
       gameId = loaded.gameId;
-      pageDownloaded = loaded.pageDownloaded ?? new Set();
       renderRows(currentFiles);
       syncAuthState();
       panel.setStatus('');
@@ -605,8 +620,16 @@ export async function mountFilePanel(
       return { channel: 'none', directory: null };
     }
 
-    panel.setStatus('归档目录权限已失效，请点工具条的「选目录」重新授权', 'error');
-    return { channel: 'none', directory: null };
+    // 权限失效：不再弹目录框（每次刷新都弹一次太烦），但 GM 档仍能带子目录归档，
+    // 掉到「none」会让文件全落进浏览器下载根目录、名字也不保证 —— 那才是真的功能坏了
+    const fallbackChannel = hasGmDownloadApi() ? 'gm' : 'none';
+    panel.setStatus(
+      fallbackChannel === 'gm'
+        ? '归档目录权限已失效，本次交给浏览器下载：请点工具条的「选目录」重新授权'
+        : '归档目录权限已失效，请点工具条的「选目录」重新授权',
+      'error',
+    );
+    return { channel: fallbackChannel, directory: null };
   }
 
   const recentDownloads = new Map<string, number>();
@@ -671,8 +694,10 @@ export async function mountFilePanel(
       }
 
       if (target.channel === 'gm') {
-        // GM_download 是 URL 直传、下载完不能改名，落盘前先探一次真实文件名
-        const probedName = await probeFileName(url, fileName, deps.fetchImpl);
+        // GM_download 是 URL 直传、下载完不能改名，落盘前先探一次真实文件名；
+        // 探测结果来自响应头，必须在这里过一遍清洗才能拼进路径（命名逻辑只有这一处）
+        const probed = await probeFileName(url, fileName, deps.fetchImpl);
+        const probedName = sanitizeFileName(probed, fileName);
         await downloadViaGm(url, `${folder}/${probedName}`);
         markDownloaded(file.fileId);
         row?.setAttribute('state', 'done');
@@ -1075,6 +1100,15 @@ export async function mountFilePanel(
     }),
     backfill: () => backfillAll({ silent: false, onlyCurrentMod: false }),
     panel,
+    stop(): void {
+      // 订阅全部停掉：换页后旧面板的轮询若继续跑，同一个 gid 会被两处同时订阅
+      for (const entry of aria2Tasks.values()) entry.stop();
+      aria2Tasks.clear();
+      window.removeEventListener('resize', applyLayout);
+      window.removeEventListener('orientationchange', applyLayout);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      panel.remove();
+    },
     downloadFile: async (fileId: string) => {
       const file = currentFiles.find((entry) => entry.fileId === fileId);
       if (!file) return;

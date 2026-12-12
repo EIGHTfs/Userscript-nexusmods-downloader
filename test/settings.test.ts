@@ -11,6 +11,8 @@ const VALUES = {
   archiveRoot: '/data/downloads/nexus',
   aria2Connections: 8,
   imageBatchLimit: 20,
+  imageCollectLimit: 0,
+  collectionGapSeconds: 5,
   imageFolder: true,
 };
 

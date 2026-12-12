@@ -254,6 +254,21 @@ SETTINGS_TEMPLATE.innerHTML = `
         </label>
       </div>
 
+      <div class="row">
+        <label>
+          图片收集上限（0 = 不限）
+          <input class="image-collect-limit" type="number" min="0" max="50" step="1" inputmode="numeric" />
+        </label>
+        <label>
+          合集批量间隔（秒）
+          <input class="collection-gap" type="number" min="1" max="60" step="1" inputmode="numeric" />
+        </label>
+      </div>
+      <p class="hint">
+        「收集上限」决定一个 mod 最多收多少张图，「批量上限」决定一次往 aria2 投多少张，两者互不影响。
+        合集每个文件都要单独换一次下载直链，间隔太小容易被站点限流。
+      </p>
+
       <label class="check">
         <input class="image-folder" type="checkbox" />
         图片单独放进 images 子目录
@@ -273,7 +288,14 @@ SETTINGS_TEMPLATE.innerHTML = `
 /** 提交时抛出的值，键与 Settings 对齐，省得外层再翻译一遍 */
 export type SettingsDraft = Pick<
   Settings,
-  'aria2Url' | 'aria2Token' | 'aria2Connections' | 'imageBatchLimit' | 'archiveRoot' | 'imageFolder'
+  | 'aria2Url'
+  | 'aria2Token'
+  | 'aria2Connections'
+  | 'imageBatchLimit'
+  | 'imageCollectLimit'
+  | 'collectionGapSeconds'
+  | 'archiveRoot'
+  | 'imageFolder'
 >;
 
 export class SettingsElement extends HTMLElement {
@@ -284,6 +306,8 @@ export class SettingsElement extends HTMLElement {
   #archiveRoot: HTMLInputElement | null = null;
   #connections: HTMLInputElement | null = null;
   #imageLimit: HTMLInputElement | null = null;
+  #imageCollectLimit: HTMLInputElement | null = null;
+  #collectionGap: HTMLInputElement | null = null;
   #imageFolder: HTMLInputElement | null = null;
   #testButton: HTMLButtonElement | null = null;
   #testResult: HTMLElement | null = null;
@@ -309,6 +333,8 @@ export class SettingsElement extends HTMLElement {
       archiveRoot: '',
       aria2Connections: DEFAULT_SETTINGS.aria2Connections,
       imageBatchLimit: DEFAULT_SETTINGS.imageBatchLimit,
+      imageCollectLimit: DEFAULT_SETTINGS.imageCollectLimit,
+      collectionGapSeconds: DEFAULT_SETTINGS.collectionGapSeconds,
       imageFolder: DEFAULT_SETTINGS.imageFolder,
     });
     this.setTestResult('');
@@ -337,6 +363,8 @@ export class SettingsElement extends HTMLElement {
     this.#archiveRoot = root.querySelector('.archive-root');
     this.#connections = root.querySelector('.connections');
     this.#imageLimit = root.querySelector('.image-limit');
+    this.#imageCollectLimit = root.querySelector('.image-collect-limit');
+    this.#collectionGap = root.querySelector('.collection-gap');
     this.#imageFolder = root.querySelector('.image-folder');
     this.#testButton = root.querySelector('.test');
     this.#testResult = root.querySelector('.test-result');
@@ -365,6 +393,8 @@ export class SettingsElement extends HTMLElement {
     if (this.#archiveRoot) this.#archiveRoot.value = values.archiveRoot ?? '';
     if (this.#connections) this.#connections.value = String(values.aria2Connections ?? '');
     if (this.#imageLimit) this.#imageLimit.value = String(values.imageBatchLimit ?? '');
+    if (this.#imageCollectLimit) this.#imageCollectLimit.value = String(values.imageCollectLimit ?? '');
+    if (this.#collectionGap) this.#collectionGap.value = String(values.collectionGapSeconds ?? '');
     if (this.#imageFolder) this.#imageFolder.checked = values.imageFolder !== false;
   }
 
@@ -376,6 +406,8 @@ export class SettingsElement extends HTMLElement {
       archiveRoot: (this.#archiveRoot?.value ?? '').trim(),
       aria2Connections: Number(this.#connections?.value || 0),
       imageBatchLimit: Number(this.#imageLimit?.value || 0),
+      imageCollectLimit: Number(this.#imageCollectLimit?.value || 0),
+      collectionGapSeconds: Number(this.#collectionGap?.value || 0),
       imageFolder: Boolean(this.#imageFolder?.checked),
     };
   }

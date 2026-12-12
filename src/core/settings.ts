@@ -19,8 +19,22 @@ export interface Settings {
   aria2Connections: number;
   /** 一次最多投递多少张图片，避免把 aria2 队列瞬间塞满 */
   imageBatchLimit: number;
+  /**
+   * 从页面最多收集多少张图（0 = 不限）。
+   *
+   * 与 imageBatchLimit 是两件事：前者决定「收多少」，后者决定「一次投多少」。
+   * 合成一个值时，把批量调大（图少时更顺）会连带截断收集数量。
+   */
+  imageCollectLimit: number;
   /** 图片是否单独放进 images/ 子目录；关掉就与 mod 文件落在同一个目录 */
   imageFolder: boolean;
+  /**
+   * 合集整批下载时每个文件之间的间隔（秒）。
+   *
+   * 每个文件都要单独换一次下载直链，整份合集就是几百次同一个接口调用；
+   * 间隔太小（旧版实测 0.3s）免费账号很容易被站点限流甚至临时封。
+   */
+  collectionGapSeconds: number;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -30,7 +44,9 @@ export const DEFAULT_SETTINGS: Settings = {
   aria2Token: '',
   aria2Connections: 8,
   imageBatchLimit: 20,
+  imageCollectLimit: 0,
   imageFolder: true,
+  collectionGapSeconds: 5,
 };
 
 const SETTINGS_KEY = 'settings';
@@ -67,4 +83,20 @@ export function aria2Connections(): number {
 /** 配置里能直接用的图片批量（1-50，默认 20） */
 export function imageBatchLimit(): number {
   return normalizeInteger(loadSettings().imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50);
+}
+
+/** 从页面最多收集多少张图（0-50，0 = 不限） */
+export function imageCollectLimit(): number {
+  return normalizeInteger(loadSettings().imageCollectLimit, DEFAULT_SETTINGS.imageCollectLimit, 0, 50);
+}
+
+/** 合集整批下载的文件间隔（毫秒）：1-60 秒，默认 5 秒 */
+export function collectionGapMs(): number {
+  const seconds = normalizeInteger(
+    loadSettings().collectionGapSeconds,
+    DEFAULT_SETTINGS.collectionGapSeconds,
+    1,
+    60,
+  );
+  return seconds * 1000;
 }

@@ -40,7 +40,11 @@ export function hasGmDownloadApi(): boolean {
 
 /**
  * GM_download 是 URL 直传，下载完没法改名，只能先探一次响应头拿真实文件名。
- * 探不到就退回 URL 末段 —— 不要为了「好看」自己编一个名字。
+ *
+ * 优先级照站点真名来：Content-Disposition → URL 末段 → 调用方给的兜底名。
+ * 编一个「标题+版本」的名字比站点真名更容易落成打不开的文件，所以放在最后。
+ *
+ * 这里**只负责取名，不做清洗**：清洗统一由调用方做（命名逻辑只保留一处）。
  */
 export async function probeFileName(url: string, fallback = '', fetchImpl?: typeof fetch): Promise<string> {
   const doFetch = fetchImpl ?? fetch;
@@ -53,11 +57,18 @@ export async function probeFileName(url: string, fallback = '', fetchImpl?: type
   } catch {
     // 拿不到响应头不是错误：很多 CDN 不允许 HEAD，等下用 URL 末段
   }
-  return fallback || fileNameFromUrl(url) || 'download.bin';
+  return fileNameFromUrl(url) || fallback || 'download.bin';
 }
 
 export interface GmDownloadHooks {
   onLateError?: (reason: string) => void;
+  /**
+   * 发起即算完成，不等下载结束。
+   *
+   * 批量投递必须用这个语义：逐个等 onload 会让「整批下载」卡在第一个大文件上，
+   * 界面上看不出是在排队。之后的失败仍走 onLateError，不会静默丢掉。
+   */
+  startOnly?: boolean;
 }
 
 /**
@@ -99,5 +110,10 @@ export function downloadViaGm(url: string, relativePath: string, hooks: GmDownlo
     // 类型声明里 GM_download 的重载把对象形式写得过窄（且没有 downloadMode），
     // 这里直接按「接收一个请求对象」调用；参数内容才是要紧的，类型只做兜底。
     (GM_download as unknown as (request: Record<string, unknown>) => void)(request);
+
+    // 批量投递用的语义：发起即算成功，不等下载完成。
+    // 逐个等 onload 的话，几百 MB 的文件会让「整批下载」卡在第一个上，
+    // 后续的失败仍通过 onLateError 上报，不会丢。
+    if (hooks.startOnly) finish(null);
   });
 }

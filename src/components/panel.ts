@@ -475,6 +475,11 @@ export class PanelElement extends HTMLElement {
   }
 
   /** 状态行同样由外层给：进度、错误、成功提示都写这里，传空串即清空 */
+  /** 读当前状态文字：整批下载据此判断「上一个是不是失败了」，失败连着几次就停 */
+  statusText(): string {
+    return this.#status?.textContent ?? '';
+  }
+
   setStatus(text: string, tone: 'info' | 'ok' | 'error' = 'info'): void {
     if (!this.#status) return;
     this.#status.textContent = text;

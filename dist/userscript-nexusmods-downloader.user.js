@@ -766,6 +766,14 @@
 		"errorCode",
 		"errorMessage"
 	];
+	var STATUS_KEYS = [
+		"status",
+		"completedLength",
+		"totalLength",
+		"downloadSpeed",
+		"errorCode",
+		"errorMessage"
+	];
 	var STOPPED_KEYS = [
 		"gid",
 		"status",
@@ -815,7 +823,11 @@
 		const out = normalizeOut(options.out);
 		if (out) aria2Options.out = out;
 		const connections = Number(options.connections);
-		if (Number.isFinite(connections) && connections >= 1) aria2Options["max-connection-per-server"] = String(Math.trunc(connections));
+		if (Number.isFinite(connections) && connections >= 1) {
+			const value = String(Math.trunc(connections));
+			aria2Options.split = value;
+			aria2Options["max-connection-per-server"] = value;
+		}
 		return aria2Options;
 	}
 	async function addUri(post, config, options) {
@@ -829,9 +841,9 @@
 		const message = error?.message ?? "";
 		return /not\s*found/i.test(message);
 	}
-	async function tellStatus(post, config, gid) {
+	async function tellStatus(post, config, gid, keys = STATUS_KEYS) {
 		try {
-			return parseTask(await callRpc(post, config, "aria2.tellStatus", [gid, TASK_KEYS]));
+			return parseTask(await callRpc(post, config, "aria2.tellStatus", [gid, keys]));
 		} catch (error) {
 			if (isGidMissing(error)) return null;
 			throw error;
@@ -911,7 +923,9 @@
 		aria2Token: "",
 		aria2Connections: 8,
 		imageBatchLimit: 20,
-		imageFolder: true
+		imageCollectLimit: 0,
+		imageFolder: true,
+		collectionGapSeconds: 5
 	};
 	var SETTINGS_KEY = "settings";
 	function loadSettings() {
@@ -939,6 +953,12 @@
 	}
 	function imageBatchLimit() {
 		return normalizeInteger(loadSettings().imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50);
+	}
+	function imageCollectLimit() {
+		return normalizeInteger(loadSettings().imageCollectLimit, DEFAULT_SETTINGS.imageCollectLimit, 0, 50);
+	}
+	function collectionGapMs() {
+		return normalizeInteger(loadSettings().collectionGapSeconds, DEFAULT_SETTINGS.collectionGapSeconds, 1, 60) * 1e3;
 	}
 	var SETTINGS_TEMPLATE = document.createElement("template");
 	SETTINGS_TEMPLATE.innerHTML = `
@@ -1179,6 +1199,21 @@
         </label>
       </div>
 
+      <div class="row">
+        <label>
+          图片收集上限（0 = 不限）
+          <input class="image-collect-limit" type="number" min="0" max="50" step="1" inputmode="numeric" />
+        </label>
+        <label>
+          合集批量间隔（秒）
+          <input class="collection-gap" type="number" min="1" max="60" step="1" inputmode="numeric" />
+        </label>
+      </div>
+      <p class="hint">
+        「收集上限」决定一个 mod 最多收多少张图，「批量上限」决定一次往 aria2 投多少张，两者互不影响。
+        合集每个文件都要单独换一次下载直链，间隔太小容易被站点限流。
+      </p>
+
       <label class="check">
         <input class="image-folder" type="checkbox" />
         图片单独放进 images 子目录
@@ -1201,6 +1236,8 @@
 		#archiveRoot = null;
 		#connections = null;
 		#imageLimit = null;
+		#imageCollectLimit = null;
+		#collectionGap = null;
 		#imageFolder = null;
 		#testButton = null;
 		#testResult = null;
@@ -1224,6 +1261,8 @@
 				archiveRoot: "",
 				aria2Connections: DEFAULT_SETTINGS.aria2Connections,
 				imageBatchLimit: DEFAULT_SETTINGS.imageBatchLimit,
+				imageCollectLimit: DEFAULT_SETTINGS.imageCollectLimit,
+				collectionGapSeconds: DEFAULT_SETTINGS.collectionGapSeconds,
 				imageFolder: DEFAULT_SETTINGS.imageFolder
 			});
 			this.setTestResult("");
@@ -1250,6 +1289,8 @@
 			this.#archiveRoot = root.querySelector(".archive-root");
 			this.#connections = root.querySelector(".connections");
 			this.#imageLimit = root.querySelector(".image-limit");
+			this.#imageCollectLimit = root.querySelector(".image-collect-limit");
+			this.#collectionGap = root.querySelector(".collection-gap");
 			this.#imageFolder = root.querySelector(".image-folder");
 			this.#testButton = root.querySelector(".test");
 			this.#testResult = root.querySelector(".test-result");
@@ -1274,6 +1315,8 @@
 			if (this.#archiveRoot) this.#archiveRoot.value = values.archiveRoot ?? "";
 			if (this.#connections) this.#connections.value = String(values.aria2Connections ?? "");
 			if (this.#imageLimit) this.#imageLimit.value = String(values.imageBatchLimit ?? "");
+			if (this.#imageCollectLimit) this.#imageCollectLimit.value = String(values.imageCollectLimit ?? "");
+			if (this.#collectionGap) this.#collectionGap.value = String(values.collectionGapSeconds ?? "");
 			if (this.#imageFolder) this.#imageFolder.checked = values.imageFolder !== false;
 		}
 		readDraft() {
@@ -1283,6 +1326,8 @@
 				archiveRoot: (this.#archiveRoot?.value ?? "").trim(),
 				aria2Connections: Number(this.#connections?.value || 0),
 				imageBatchLimit: Number(this.#imageLimit?.value || 0),
+				imageCollectLimit: Number(this.#imageCollectLimit?.value || 0),
+				collectionGapSeconds: Number(this.#collectionGap?.value || 0),
 				imageFolder: Boolean(this.#imageFolder?.checked)
 			};
 		}
@@ -1395,6 +1440,8 @@
 			});
 		}
 	}
+	var STALL_MESSAGE = "下载中断：长时间没有数据（已落盘的部分会保留）";
+	var PROGRESS_THROTTLE_MS = 500;
 	async function ensureDirectory(root, directoryPath) {
 		let current = root;
 		const segments = directoryPath.split("/").map((segment) => segment.trim()).filter(Boolean);
@@ -1462,6 +1509,9 @@
 				}
 				hooks.onProgress?.(alreadyWritten + segmentBytes, totalBytes);
 			}
+		} catch (error) {
+			if (stalled && error?.name === "AbortError") throw new Error(STALL_MESSAGE);
+			throw error;
 		} finally {
 			clearInterval(watchdog);
 			if (writable) try {
@@ -1469,12 +1519,27 @@
 			} catch {}
 			reader.releaseLock();
 		}
-		if (stalled) throw new Error("下载中断：长时间没有数据（已落盘的部分会保留）");
+		if (stalled) throw new Error(STALL_MESSAGE);
 		return segmentBytes;
 	}
 	async function downloadToFolder(root, plan, hooks = {}) {
 		const directory = await ensureDirectory(root, plan.directoryPath);
-		const fileHandle = await directory.getFileHandle(plan.fileName, { create: true });
+		let fileName = plan.fileName;
+		let fileHandle = await directory.getFileHandle(fileName).catch(() => null);
+		const ensureHandle = async () => {
+			if (!fileHandle) fileHandle = await directory.getFileHandle(fileName, { create: true });
+			return fileHandle;
+		};
+		const uniquifyName = async (base) => {
+			const dot = base.lastIndexOf(".");
+			const stem = dot > 0 ? base.slice(0, dot) : base;
+			const extension = dot > 0 ? base.slice(dot) : "";
+			for (let index = 1; index <= 99; index += 1) {
+				const candidate = `${stem} (${index})${extension}`;
+				if (!await directory.getFileHandle(candidate).then(() => true).catch(() => false)) return candidate;
+			}
+			return `${stem} (${Date.now()})${extension}`;
+		};
 		const totalFromResponse = (response) => {
 			const contentRange = response.headers.get("content-range") ?? "";
 			const rangeTotal = /bytes\s+\d+-\d+\/(\d+)/i.exec(contentRange);
@@ -1485,15 +1550,25 @@
 			}
 			return 0;
 		};
+		let lastProgressAt = 0;
+		const reportHooks = {
+			...hooks,
+			onProgress: (done, total) => {
+				const now = Date.now();
+				if (!(total > 0 && done >= total) && now - lastProgressAt < PROGRESS_THROTTLE_MS) return;
+				lastProgressAt = now;
+				hooks.onProgress?.(done, total);
+			}
+		};
 		const finalize = async (writtenBytes, total, segmentCount) => {
 			if (writtenBytes <= 0) {
-				await directory.removeEntry(plan.fileName).catch(() => void 0);
+				await directory.removeEntry(fileName).catch(() => void 0);
 				throw new Error("下载内容为空（0 字节），已删除空文件");
 			}
 			const complete = total > 0 ? writtenBytes >= total : true;
 			if (!complete) throw new Error(`下载不完整（${writtenBytes} / ${total} 字节），可重试续传`);
 			return {
-				fileName: plan.fileName,
+				fileName,
 				bytesWritten: writtenBytes,
 				segments: segmentCount,
 				complete
@@ -1506,15 +1581,20 @@
 			const response = await fetchSegment(plan.url, null, signal);
 			if (!response.ok) throw new Error(`下载失败：HTTP ${response.status}`);
 			const total = totalFromResponse(response);
-			return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort()), total, 1);
+			return finalize(await writeSegment(await ensureHandle(), 0, response.body, reportHooks, 0, total, () => controller.abort()), total, 1);
 		}
 		const segmentBytes = effectiveSegmentBytes(planTotal);
-		const existingFile = await fileHandle.getFile().catch(() => null);
-		let written = Math.min(existingFile?.size ?? 0, planTotal);
+		const existingSize = (fileHandle ? await fileHandle.getFile().catch(() => null) : null)?.size ?? 0;
+		if (existingSize > 0 && existingSize >= planTotal) {
+			fileName = await uniquifyName(plan.fileName);
+			fileHandle = null;
+		}
+		let written = Math.min(fileHandle ? existingSize : 0, planTotal);
 		let totalBytes = planTotal;
 		hooks.onProgress?.(written, totalBytes);
 		let segments = 0;
 		let expectedEtag = "";
+		let restarts = 0;
 		for (;;) {
 			hooks.signal?.throwIfAborted();
 			await waitWhileHidden(hooks.signal);
@@ -1526,21 +1606,28 @@
 			if (response.status !== 206) {
 				if (response.status === 200) {
 					const total = totalFromResponse(response);
-					return finalize(await writeSegment(fileHandle, 0, response.body, hooks, 0, total, () => controller.abort()), total, 1);
+					return finalize(await writeSegment(await ensureHandle(), 0, response.body, reportHooks, 0, total, () => controller.abort()), total, 1);
 				}
 				throw new Error(`下载失败：HTTP ${response.status}`);
 			}
 			const contentRange = response.headers.get("content-range") ?? "";
 			const serverStart = /bytes\s+(\d+)-\d+\//i.exec(contentRange);
-			if (serverStart && Number(serverStart[1]) !== range.start) throw new Error(`服务器返回的起点（${serverStart[1]}）与请求（${range.start}）不一致，已中止`);
 			const etag = response.headers.get("etag") ?? "";
-			if (etag) {
-				if (!expectedEtag) expectedEtag = etag;
-				else if (etag !== expectedEtag) throw new Error("远端文件已更新（ETag 变化），请重新开始下载");
+			if (Boolean(serverStart) && Number(serverStart?.[1]) !== range.start || expectedEtag !== "" && etag !== "" && etag !== expectedEtag) {
+				if (restarts >= 1) throw new Error("远端文件在下载过程中持续变化，请稍后重试");
+				restarts += 1;
+				await response.body?.cancel().catch(() => void 0);
+				await directory.removeEntry(fileName).catch(() => void 0);
+				fileHandle = null;
+				written = 0;
+				expectedEtag = etag || "";
+				hooks.onProgress?.(0, totalBytes);
+				continue;
 			}
+			if (etag && !expectedEtag) expectedEtag = etag;
 			const serverTotal = totalFromResponse(response);
 			if (serverTotal > 0 && serverTotal !== totalBytes) totalBytes = serverTotal;
-			const got = await writeSegment(fileHandle, range.start, response.body, hooks, written, totalBytes, () => controller.abort());
+			const got = await writeSegment(await ensureHandle(), range.start, response.body, reportHooks, written, totalBytes, () => controller.abort());
 			if (got === 0) break;
 			written += got;
 			segments += 1;
@@ -1668,6 +1755,8 @@
 		return !!context && context.mode === "detail";
 	}
 	var DOWNLOADED_ICON = "i.material-icons[title*=\"downloaded\" i]";
+	var FILE_ROW = "[data-id]";
+	var ROW_STAT = ".stat-downloaded";
 	function nameOfIcon(icon) {
 		const sibling = icon.previousElementSibling;
 		if (sibling?.tagName === "P") return (sibling.textContent ?? "").trim();
@@ -1681,12 +1770,26 @@
 		}
 		return names;
 	}
+	function readDownloadedMarks(root = document) {
+		const ids = new Set();
+		for (const row of root.querySelectorAll(FILE_ROW)) {
+			const id = (row.getAttribute("data-id") ?? "").trim();
+			if (!/^\d+$/.test(id)) continue;
+			if (Boolean(row.querySelector(DOWNLOADED_ICON)) || Boolean(row.querySelector(ROW_STAT))) ids.add(id);
+		}
+		return {
+			ids,
+			names: readDownloadedFileNames(root)
+		};
+	}
 	function matchDownloadedByName(fileName, downloadedNames) {
 		const target = normalizeFileName(fileName);
 		if (!target || !downloadedNames.size) return false;
-		if (downloadedNames.has(target)) return true;
-		for (const name of downloadedNames) if (name.includes(target) || target.includes(name)) return true;
-		return false;
+		return downloadedNames.has(target);
+	}
+	function matchDownloaded(file, marks) {
+		if (marks.ids.size) return marks.ids.has(String(file.fileId));
+		return matchDownloadedByName(file.name, marks.names);
 	}
 	var DOWNLOADED_KEY = "downloaded";
 	var DOWNLOADED_MAX = 3e3;
@@ -1959,45 +2062,6 @@
 			}
 		};
 	}
-	async function downloadWithoutArchive(url, fileName) {
-		if (!url) return {
-			ok: false,
-			message: "没有可下载的地址"
-		};
-		if (typeof GM_download === "function") return new Promise((resolve) => {
-			GM_download({
-				url,
-				name: fileName,
-				saveAs: false,
-				onload: () => resolve({
-					ok: true,
-					message: "已交给浏览器下载"
-				}),
-				onerror: (error) => resolve({
-					ok: false,
-					message: `浏览器下载失败：${error?.error ?? "未知原因"}`
-				})
-			});
-		});
-		try {
-			const anchor = document.createElement("a");
-			anchor.href = url;
-			anchor.download = fileName;
-			anchor.rel = "noopener";
-			document.body.append(anchor);
-			anchor.click();
-			anchor.remove();
-			return {
-				ok: true,
-				message: "已交给浏览器下载（文件名可能由浏览器决定）"
-			};
-		} catch (error) {
-			return {
-				ok: false,
-				message: `浏览器下载失败：${error?.message ?? "未知原因"}`
-			};
-		}
-	}
 	function gmManagerName() {
 		try {
 			return typeof GM_info !== "undefined" && GM_info && GM_info.scriptHandler || "";
@@ -2020,7 +2084,7 @@
 			const candidate = matched?.[1] ? decodeURIComponent(matched[1].replace(/"/g, "")) : "";
 			if (candidate) return candidate;
 		} catch {}
-		return fallback || fileNameFromUrl(url) || "download.bin";
+		return fileNameFromUrl(url) || fallback || "download.bin";
 	}
 	function downloadViaGm(url, relativePath, hooks = {}) {
 		if (!hasGmDownloadApi()) return Promise.reject(new Error("当前脚本管理器不提供可用的下载接口"));
@@ -2046,7 +2110,44 @@
 				}
 			};
 			GM_download(request);
+			if (hooks.startOnly) finish(null);
 		});
+	}
+	async function downloadWithoutArchive(url, fileName) {
+		if (!url) return {
+			ok: false,
+			message: "没有可下载的地址"
+		};
+		if (hasGmDownloadApi()) try {
+			await downloadViaGm(url, fileName);
+			return {
+				ok: true,
+				message: "已交给浏览器下载"
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				message: `浏览器下载失败：${error?.message ?? "未知原因"}`
+			};
+		}
+		try {
+			const anchor = document.createElement("a");
+			anchor.href = url;
+			if (/\.[A-Za-z0-9]{1,8}$/.test(fileName)) anchor.download = fileName;
+			anchor.rel = "noopener";
+			document.body.append(anchor);
+			anchor.click();
+			anchor.remove();
+			return {
+				ok: true,
+				message: "已交给浏览器下载（文件名可能由浏览器决定）"
+			};
+		} catch (error) {
+			return {
+				ok: false,
+				message: `浏览器下载失败：${error?.message ?? "未知原因"}`
+			};
+		}
 	}
 	function realWindow() {
 		if (typeof unsafeWindow !== "undefined" && unsafeWindow) return unsafeWindow;
@@ -2832,6 +2933,9 @@
 		setSummary(text) {
 			if (this.#summary) this.#summary.textContent = text;
 		}
+		statusText() {
+			return this.#status?.textContent ?? "";
+		}
 		setStatus(text, tone = "info") {
 			if (!this.#status) return;
 			this.#status.textContent = text;
@@ -3071,9 +3175,10 @@
 		if (leaf && IMAGE_EXTENSION.test(leaf.split("?")[0])) return leaf;
 		return `image-${index + 1}.jpg`;
 	}
-	var BATCH_GAP_MS$1 = 300;
+	var BATCH_GAP_MS = 300;
 	function createImageBatch(deps) {
 		const { panel, settings } = deps;
+		const sentUrls = new Set();
 		const targetFolder = () => {
 			const folder = deps.folder();
 			return settings.imageFolder ? `${folder}/images` : folder;
@@ -3125,9 +3230,14 @@
 				panel.setStatus("aria2 连不上：请检查设置里的地址与 token", "error");
 				return;
 			}
-			const urls = await collect();
-			if (!urls.length) {
+			const collected = await collect();
+			if (!collected.length) {
 				panel.setStatus("这个页面没找到可下载的图片", "error");
+				return;
+			}
+			const urls = collected.filter((url) => !sentUrls.has(url));
+			if (!urls.length) {
+				panel.setStatus(`这 ${collected.length} 张图片已经交给过 aria2，未重复发送`, "info");
 				return;
 			}
 			const root = settings.archiveRoot.trim().replace(/\/+$/, "");
@@ -3143,11 +3253,12 @@
 						dir,
 						out: imageFileName(url, sent)
 					});
+					sentUrls.add(url);
 					sent += 1;
 				} catch (error) {
 					panel.setStatus(`第 ${sent + 1} 张发送失败：${error?.message ?? String(error)}`, "error");
 				}
-				if (index < batches.length - 1) await new Promise((resolve) => setTimeout(resolve, BATCH_GAP_MS$1));
+				if (index < batches.length - 1) await new Promise((resolve) => setTimeout(resolve, BATCH_GAP_MS));
 			}
 			panel.setStatus(`已交给 aria2 ${sent}/${urls.length} 张图片${dir ? `（${dir}）` : ""}`, sent === urls.length ? "ok" : "error");
 		}
@@ -3440,7 +3551,6 @@
 		window.addEventListener("orientationchange", applyLayout);
 		let currentFiles = [];
 		let gameId = "";
-		let pageDownloaded = new Set();
 		let activeDirectory = null;
 		const fileNameCache = new Map();
 		function fileNameFor(file, resolvedUrl) {
@@ -3454,7 +3564,10 @@
 		let rootExpired = false;
 		panel.setSummary("正在读取文件列表…");
 		resolveViewer(transport).then((viewer) => panel.setAccount(viewer.name, viewer.role));
-		const settings = deps.settings ?? loadSettings();
+		const settings = {
+			...DEFAULT_SETTINGS,
+			...deps.settings ?? loadSettings()
+		};
 		let aria2State = settings.aria2Url ? "offline" : "hidden";
 		panel.setAria2Ready(false);
 		const aria2Sender = deps.aria2Sender !== void 0 ? deps.aria2Sender : settings.aria2Url ? createSender(createGmPost(), {
@@ -3473,7 +3586,9 @@
 				onlyCurrentMod: true
 			});
 		}
+		let aria2Probed = false;
 		function applyAria2Reachable(reachable) {
+			aria2Probed = true;
 			aria2State = reachable ? "ready" : "offline";
 			aria2Connected = reachable;
 			panel.setAria2Ready(reachable);
@@ -3546,7 +3661,7 @@
 			refreshTotal(true);
 		}
 		function isDownloaded(file) {
-			return Boolean(loadDownloaded()[file.fileId]) || Boolean(file.downloaded) || pageDownloaded.has(file.name);
+			return Boolean(loadDownloaded()[file.fileId]) || Boolean(file.downloaded);
 		}
 		function renderRows(files) {
 			panel.setFiles(files.map((file) => ({
@@ -3568,11 +3683,11 @@
 		}
 		async function reload() {
 			panel.setStatus("正在读取文件列表…");
+			if (settings.aria2Url && aria2Probed && aria2State === "offline") refreshAria2();
 			try {
 				const loaded = await source.load();
 				currentFiles = loaded.files;
 				gameId = loaded.gameId;
-				pageDownloaded = loaded.pageDownloaded ?? new Set();
 				renderRows(currentFiles);
 				syncAuthState();
 				panel.setStatus("");
@@ -3679,9 +3794,10 @@
 					directory: null
 				};
 			}
-			panel.setStatus("归档目录权限已失效，请点工具条的「选目录」重新授权", "error");
+			const fallbackChannel = hasGmDownloadApi() ? "gm" : "none";
+			panel.setStatus(fallbackChannel === "gm" ? "归档目录权限已失效，本次交给浏览器下载：请点工具条的「选目录」重新授权" : "归档目录权限已失效，请点工具条的「选目录」重新授权", "error");
 			return {
-				channel: "none",
+				channel: fallbackChannel,
 				directory: null
 			};
 		}
@@ -3735,7 +3851,7 @@
 					return;
 				}
 				if (target.channel === "gm") {
-					const probedName = await probeFileName(url, fileName, deps.fetchImpl);
+					const probedName = sanitizeFileName(await probeFileName(url, fileName, deps.fetchImpl), fileName);
 					await downloadViaGm(url, `${folder}/${probedName}`);
 					markDownloaded(file.fileId);
 					row?.setAttribute("state", "done");
@@ -4039,6 +4155,14 @@
 				onlyCurrentMod: false
 			}),
 			panel,
+			stop() {
+				for (const entry of aria2Tasks.values()) entry.stop();
+				aria2Tasks.clear();
+				window.removeEventListener("resize", applyLayout);
+				window.removeEventListener("orientationchange", applyLayout);
+				document.removeEventListener("visibilitychange", onVisibilityChange);
+				panel.remove();
+			},
 			downloadFile: async (fileId) => {
 				const file = currentFiles.find((entry) => entry.fileId === fileId);
 				if (!file) return;
@@ -4058,7 +4182,10 @@
 		let viewerDownloaded = false;
 		let modName = "";
 		let folderPrefix = "";
-		let pageDownloaded = new Set();
+		let pageMarks = {
+			ids: new Set(),
+			names: new Set()
+		};
 		function toSeed(file) {
 			return {
 				fileId: file.fileId,
@@ -4068,7 +4195,10 @@
 				category: file.category,
 				uri: file.uri,
 				modId: context.modId,
-				downloaded: matchDownloadedByName(file.name, pageDownloaded)
+				downloaded: matchDownloaded({
+					fileId: file.fileId,
+					name: file.name
+				}, pageMarks)
 			};
 		}
 		const controller = await mountFilePanel(container, {
@@ -4080,12 +4210,11 @@
 				pictureUrl = detail.pictureUrl;
 				viewerDownloaded = detail.viewerDownloaded;
 				modName = detail.modName || `Mod ${context.modId}`;
-				pageDownloaded = readDownloadedFileNames();
+				pageMarks = readDownloadedMarks();
 				folderPrefix = archiveFolderPath(detail.gameName, detail.modName || `Mod ${context.modId}`);
 				return {
 					gameId,
-					files: rawFiles.map(toSeed),
-					pageDownloaded
+					files: rawFiles.map(toSeed)
 				};
 			},
 			modIdFor: () => context.modId,
@@ -4093,7 +4222,7 @@
 			backfillModId: context.modId,
 			images: () => collectImageUrls({
 				pictureUrl,
-				limit: imageBatchLimit()
+				limit: imageCollectLimit()
 			}),
 			imageFolder: () => folderPrefix
 		}, {
@@ -4107,17 +4236,25 @@
 			probeAria2: deps.probeAria2,
 			listActiveTasks: deps.listActiveTasks
 		});
+		if (viewerDownloaded && !rawFiles.some((file) => matchDownloaded({
+			fileId: file.fileId,
+			name: file.name
+		}, pageMarks))) controller.panel.setStatus("你下载过这个 mod（站点没有记录具体是哪个文件）", "info");
 		return {
 			reload: () => controller.reload(),
 			files: () => rawFiles,
 			stats: () => ({
 				total: rawFiles.length,
-				downloaded: rawFiles.filter((file) => matchDownloadedByName(file.name, pageDownloaded)).length,
+				downloaded: rawFiles.filter((file) => matchDownloaded({
+					fileId: file.fileId,
+					name: file.name
+				}, pageMarks)).length,
 				viewerDownloaded,
 				modName
 			}),
 			backfill: () => controller.backfill(),
-			panel: controller.panel
+			panel: controller.panel,
+			stop: () => controller.stop()
 		};
 	}
 	var UPDATE_TEMPLATE = document.createElement("template");
@@ -4423,7 +4560,6 @@
 			panel.remove();
 		} };
 	}
-	var BATCH_GAP_MS = 300;
 	function toSeed(file) {
 		return {
 			fileId: file.fileId,
@@ -4443,6 +4579,7 @@
 		let seeds = [];
 		const fileById = new Map();
 		let downloadingAll = false;
+		let aborted = false;
 		const controller = await mountFilePanel(container, {
 			summary: () => detail ? `${detail.collectionName} r${detail.revisionNumber}` : "合集",
 			load: async () => {
@@ -4491,15 +4628,29 @@
 		async function downloadAll() {
 			if (downloadingAll || !seeds.length) return;
 			downloadingAll = true;
+			aborted = false;
 			controller.panel.setDownloadAll("下载中…", true);
+			const gapMs = deps.settings?.collectionGapSeconds ? Math.max(0, deps.settings.collectionGapSeconds * 1e3) : collectionGapMs();
 			let started = 0;
+			let failures = 0;
 			try {
 				for (const seed of seeds) {
+					if (aborted) {
+						controller.panel.setStatus(`已停止（已发起 ${started}/${seeds.length}）`, "info");
+						return;
+					}
 					if (controller.panel.rowOf(seed.fileId)?.getAttribute("state") === "done") continue;
 					await controller.downloadFile(seed.fileId);
 					started += 1;
+					if (/失败|连不上|没有写入权限|未授权/.test(controller.panel.statusText())) {
+						failures += 1;
+						if (failures >= 3) {
+							controller.panel.setStatus("连续 3 个文件没发起成功，已停止：先检查 aria2 连接与目录授权", "error");
+							return;
+						}
+					} else failures = 0;
 					controller.panel.setStatus(`已发起 ${started}/${seeds.length}：${seed.name}`);
-					if (started < seeds.length) await new Promise((resolve) => setTimeout(resolve, BATCH_GAP_MS));
+					if (started < seeds.length) await new Promise((resolve) => setTimeout(resolve, gapMs));
 				}
 				controller.panel.setStatus(`已全部发起（${started} 个）`, "ok");
 			} finally {
@@ -4512,7 +4663,8 @@
 				await controller.reload();
 				applyCollectionHeader();
 			},
-			stop: () => controller.panel.remove()
+			backfill: () => controller.backfill(),
+			stop: () => controller.stop()
 		};
 	}
 	function routeKey(context) {
@@ -4551,7 +4703,10 @@
 		const saved = readJson(DOCK_POSITION_KEY, null);
 		if (isDockPosition(saved)) dock.setPosition(saved.left, saved.top);
 	}
+	var dockPersistBound = false;
 	function persistDockPosition() {
+		if (dockPersistBound) return;
+		dockPersistBound = true;
 		let timer = 0;
 		document.addEventListener(eventName("dock-move"), (event) => {
 			const detail = event.detail;
@@ -4567,6 +4722,8 @@
 			archiveRoot: draft.archiveRoot.trim(),
 			aria2Connections: normalizeInteger(draft.aria2Connections, DEFAULT_SETTINGS.aria2Connections, 1, 16),
 			imageBatchLimit: normalizeInteger(draft.imageBatchLimit, DEFAULT_SETTINGS.imageBatchLimit, 1, 50),
+			imageCollectLimit: normalizeInteger(draft.imageCollectLimit, DEFAULT_SETTINGS.imageCollectLimit, 0, 50),
+			collectionGapSeconds: normalizeInteger(draft.collectionGapSeconds, DEFAULT_SETTINGS.collectionGapSeconds, 1, 60),
 			imageFolder: Boolean(draft.imageFolder)
 		};
 	}
@@ -4590,7 +4747,19 @@
 		dock.addEventListener(eventName("settings-close"), () => showSettings(false));
 		dock.addEventListener(eventName("settings-backfill"), () => {
 			showSettings(false);
-			currentPanel?.backfill();
+			const target = currentPanel ?? collectionPanel;
+			if (target) {
+				target.backfill();
+				return;
+			}
+			const fallback = panelsOfDock()[0];
+			if (fallback) fallback.dispatchEvent(new CustomEvent(eventName("status"), {
+				bubbles: false,
+				detail: {
+					text: "回填需要文件列表：请到 mod 详情页或合集页使用",
+					tone: "error"
+				}
+			}));
 		});
 		dock.addEventListener(eventName("settings-test"), (event) => {
 			const draft = normalizeDraft(event.detail);
@@ -4626,13 +4795,15 @@
 	var currentPanel = null;
 	var listPanelStop = null;
 	var collectionPanel = null;
+	var menuRegistered = false;
 	function mountPanelInto(dock) {
 		listPanelStop?.();
 		listPanelStop = null;
 		collectionPanel?.stop();
 		collectionPanel = null;
-		for (const child of Array.from(dock.children)) if (REPLACED_PANEL_TAGS.includes(child.tagName.toLowerCase())) child.remove();
+		currentPanel?.stop();
 		currentPanel = null;
+		for (const child of Array.from(dock.children)) if (REPLACED_PANEL_TAGS.includes(child.tagName.toLowerCase())) child.remove();
 		const context = parsePageContext(location.href);
 		if (context?.mode === "list") {
 			listPanelStop = mountListPanel(dock).stop;
@@ -4696,7 +4867,10 @@
 			if (event.detail?.tool === "settings") openSettings();
 		});
 		document.documentElement.setAttribute(rootAttr("booted"), "1");
-		if (typeof GM_registerMenuCommand === "function") GM_registerMenuCommand("Nexus Mods 下载增强：设置", openSettings);
+		if (typeof GM_registerMenuCommand === "function" && !menuRegistered) {
+			menuRegistered = true;
+			GM_registerMenuCommand("Nexus Mods 下载增强：设置", openSettings);
+		}
 		return dock;
 	}
 	function start() {

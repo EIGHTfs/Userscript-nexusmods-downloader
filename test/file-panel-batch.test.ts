@@ -65,12 +65,22 @@ function stubSender(): Aria2SenderLike & { sent: string[] } {
 }
 
 function settingsOf(): Settings {
-  return { ...DEFAULT_SETTINGS, aria2Url: 'http://127.0.0.1:6800/jsonrpc', archiveRoot: '/downloads' };
+  return {
+    ...DEFAULT_SETTINGS,
+    aria2Url: 'http://127.0.0.1:6800/jsonrpc',
+    archiveRoot: '/downloads',
+    // 整批默认间隔 5 秒是防站点限流的，测试里压到最小以免跑几分钟
+    collectionGapSeconds: 1,
+  };
 }
 
 beforeEach(() => {
   document.body.innerHTML = '<div id="dock"></div>';
 });
+
+// 整批下载按设置留间隔（防站点限流），测试里压到 1 秒也仍比默认 5 秒慢，
+// 单条用例要跑过默认的 5 秒上限，所以统一放宽到 20 秒
+vi.setConfig({ testTimeout: 20_000 });
 
 describe('合集整批下载', () => {
   it('7 个文件就发 7 次，不是只发第一个', async () => {
@@ -256,11 +266,8 @@ describe('切后台回来能继续恢复订阅', () => {
     } as unknown as Aria2Task;
 
     // 首次挂载时 aria2 那边还没有任务（或读不到），回前台后才读到
-    let polls = 0;
-    const listActive = async (): Promise<Aria2Task[]> => {
-      polls += 1;
-      return polls === 1 ? [] : [task];
-    };
+    let hasTask = false;
+    const listActive = async (): Promise<Aria2Task[]> => (hasTask ? [task] : []);
 
     const { mountFilePanel } = await import('../src/page/file-panel');
     const container = document.getElementById('dock') as HTMLElement;
@@ -290,6 +297,7 @@ describe('切后台回来能继续恢复订阅', () => {
     expect(root.querySelector('nexus-dl-file-row')?.getAttribute('state')).not.toBe('downloading');
 
     // 模拟切后台再回来
+    hasTask = true;
     Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
     document.dispatchEvent(new Event('visibilitychange'));
 

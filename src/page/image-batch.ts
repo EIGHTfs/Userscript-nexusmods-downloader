@@ -51,6 +51,9 @@ export interface ImageBatch {
 export function createImageBatch(deps: ImageBatchDeps): ImageBatch {
   const { panel, settings } = deps;
 
+  /** 已经交给过 aria2 的图片：连点两次不该把同一批图再投一遍 */
+  const sentUrls = new Set<string>();
+
   const targetFolder = (): string => {
     const folder = deps.folder();
     return settings.imageFolder ? `${folder}/images` : folder;
@@ -116,9 +119,15 @@ export function createImageBatch(deps: ImageBatchDeps): ImageBatch {
       panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
       return;
     }
-    const urls = await collect();
-    if (!urls.length) {
+    const collected = await collect();
+    if (!collected.length) {
       panel.setStatus('这个页面没找到可下载的图片', 'error');
+      return;
+    }
+    // 只投还没投过的：图片一旦进了队列就不会自己消失，重复投只会让队列翻倍
+    const urls = collected.filter((url) => !sentUrls.has(url));
+    if (!urls.length) {
+      panel.setStatus(`这 ${collected.length} 张图片已经交给过 aria2，未重复发送`, 'info');
       return;
     }
 
@@ -134,7 +143,8 @@ export function createImageBatch(deps: ImageBatchDeps): ImageBatch {
       for (const url of batches[index]) {
         try {
           await sender.send({ url, dir, out: imageFileName(url, sent) });
-          // 发送成功才计数：失败的那张下次还能重投
+          // 发送成功才计数并登记：失败的那张下次还能重投
+          sentUrls.add(url);
           sent += 1;
         } catch (error) {
           panel.setStatus(

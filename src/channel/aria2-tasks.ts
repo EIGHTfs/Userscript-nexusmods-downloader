@@ -17,6 +17,14 @@ import { fileNameFromUrl } from '../core/url';
 /** 只取用得上的字段：响应体积能小一截，跨局域网时差别明显 */
 export const TASK_KEYS = ['gid', 'status', 'files', 'completedLength', 'totalLength', 'downloadSpeed', 'errorCode', 'errorMessage'];
 
+/**
+ * 订阅轮询用的窄字段集。
+ *
+ * 每秒问一次，没必要把整个 files 数组（每个来源一条 uri）拉回来 ——
+ * 认领/回填才需要 files，进度回显只要状态与字节数。
+ */
+export const STATUS_KEYS = ['status', 'completedLength', 'totalLength', 'downloadSpeed', 'errorCode', 'errorMessage'];
+
 /** 已结束任务只要状态与文件 */
 export const STOPPED_KEYS = ['gid', 'status', 'files'];
 
@@ -121,7 +129,11 @@ export function buildSendOptions(options: SendOptions): Record<string, string> {
 
   const connections = Number(options.connections);
   if (Number.isFinite(connections) && connections >= 1) {
-    aria2Options['max-connection-per-server'] = String(Math.trunc(connections));
+    const value = String(Math.trunc(connections));
+    // 两个键必须一起设：aria2 的实际连接数 = min(split, max-connection-per-server)，
+    // 只设后者时 split 仍是服务端默认值（常见为 5），用户调大也看不出变化
+    aria2Options.split = value;
+    aria2Options['max-connection-per-server'] = value;
   }
   return aria2Options;
 }
@@ -152,9 +164,15 @@ function isGidMissing(error: unknown): boolean {
  * 返回 null 仅代表「aria2 说这个 gid 不在了」；其它失败一律抛出，让调用方知道是读不到，
  * 而不是任务没了。
  */
-export async function tellStatus(post: HttpPost, config: Aria2Config, gid: string): Promise<Aria2Task | null> {
+export async function tellStatus(
+  post: HttpPost,
+  config: Aria2Config,
+  gid: string,
+  // 默认窄字段：这个方法主要被每秒一次的订阅轮询调用；要 files 的地方显式传 TASK_KEYS
+  keys: string[] = STATUS_KEYS,
+): Promise<Aria2Task | null> {
   try {
-    const result = await callRpc(post, config, 'aria2.tellStatus', [gid, TASK_KEYS]);
+    const result = await callRpc(post, config, 'aria2.tellStatus', [gid, keys]);
     return parseTask(result);
   } catch (error) {
     if (isGidMissing(error)) return null;

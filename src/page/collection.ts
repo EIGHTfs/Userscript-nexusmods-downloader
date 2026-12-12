@@ -12,7 +12,7 @@
 
 import { collectionFolderPath, collectionRootPath } from '../core/archive';
 import { formatBytes } from '../core/format';
-import type { Settings } from '../core/settings';
+import { collectionGapMs, type Settings } from '../core/settings';
 import type { Aria2SenderLike } from '../channel/aria2-send';
 import type { Aria2Task } from '../channel/aria2-tasks';
 import type { DownloadPlan, DownloadResult } from '../channel/browser';
@@ -26,16 +26,10 @@ import {
 } from './file-panel';
 import { type CollectionDetail, createGqlTransport, fetchCollection } from './gql';
 
-/**
- * 整批下载时两次发起之间的间隔。
- *
- * 每个文件都要单独调一次 GenerateDownloadUrl，整份合集就是几十上百次同一个接口；
- * 这个接口按账号限速，阈值未知，只能先保守留间隔。
- */
-const BATCH_GAP_MS = 300;
-
 export interface CollectionController {
   reload(): Promise<void>;
+  /** 手动回填：从 aria2 已完成记录里补记「本地没记录但确实下完了」的文件 */
+  backfill(): Promise<void>;
   stop(): void;
 }
 
@@ -84,6 +78,8 @@ export async function mountCollectionPanel(
   /** fileId → 合集条目：换直链要知道每个文件属于哪个 mod */
   const fileById = new Map<string, CollectionDetail['files'][number]>();
   let downloadingAll = false;
+  /** 离开页面时置位：批量循环每轮检查，立刻停止继续发起 */
+  let aborted = false;
 
   const controller: FilePanelController = await mountFilePanel(
     container,
@@ -160,15 +156,42 @@ export async function mountCollectionPanel(
   async function downloadAll(): Promise<void> {
     if (downloadingAll || !seeds.length) return;
     downloadingAll = true;
+    aborted = false;
     controller.panel.setDownloadAll('下载中…', true);
+    // 间隔从设置读（默认 5 秒）：每个文件都要单独换一次直链，连着打会被站点限流
+    // 间隔优先用调用方注入的设置（测试会压到很小），否则按存储里的用户配置
+    const gapMs = deps.settings?.collectionGapSeconds
+      ? Math.max(0, deps.settings.collectionGapSeconds * 1000)
+      : collectionGapMs();
     let started = 0;
+    /** 连续失败计数：未登录/目录没授权时继续打，只会刷几百条必然失败的请求 */
+    let failures = 0;
+
     try {
       for (const seed of seeds) {
+        // 离开页面或点了停止就不再往后发起
+        if (aborted) {
+          controller.panel.setStatus(`已停止（已发起 ${started}/${seeds.length}）`, 'info');
+          return;
+        }
         if (controller.panel.rowOf(seed.fileId)?.getAttribute('state') === 'done') continue;
+
         await controller.downloadFile(seed.fileId);
         started += 1;
+
+        // 下载通道不返回成败，只能看状态行文字：这是不侵入通道的判据
+        if (/失败|连不上|没有写入权限|未授权/.test(controller.panel.statusText())) {
+          failures += 1;
+          if (failures >= 3) {
+            controller.panel.setStatus('连续 3 个文件没发起成功，已停止：先检查 aria2 连接与目录授权', 'error');
+            return;
+          }
+        } else {
+          failures = 0;
+        }
+
         controller.panel.setStatus(`已发起 ${started}/${seeds.length}：${seed.name}`);
-        if (started < seeds.length) await new Promise((resolve) => setTimeout(resolve, BATCH_GAP_MS));
+        if (started < seeds.length) await new Promise((resolve) => setTimeout(resolve, gapMs));
       }
       controller.panel.setStatus(`已全部发起（${started} 个）`, 'ok');
     } finally {
@@ -183,6 +206,7 @@ export async function mountCollectionPanel(
       // 刷新会把状态行清空，重新把「共 N 个 mod · 合计 X」摆回去
       applyCollectionHeader();
     },
-    stop: () => controller.panel.remove(),
+    backfill: () => controller.backfill(),
+    stop: () => controller.stop(),
   };
 }
