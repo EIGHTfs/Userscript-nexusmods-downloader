@@ -84,7 +84,14 @@ export function pickFileIdByUrl(files: ClaimFile[], fileName: string, modId?: st
 export function claimTasks(input: {
   tasks: Aria2Task[];
   files: ClaimFile[];
-  modId: string | number;
+  /**
+   * 只认领属于这个 mod 的任务；**不传表示不过滤**。
+   *
+   * 合集页跨多个 mod，一个 modId 框不住整份清单，传 0 会把所有任务判成
+   * 「不属于当前 mod」而全部丢掉（而且不报错）。这里用 undefined 表达「不过滤」，
+   * 而不是拿 0 当哨兵值 —— 0 和「某个真实 modId」在类型上分不开。
+   */
+  modId?: string | number;
 }): ClaimResult {
   const files = Array.isArray(input.files) ? input.files : [];
   const claimed: ClaimedTask[] = [];
@@ -101,7 +108,8 @@ export function claimTasks(input: {
       skipped.push({ gid: task.gid, reason: '不是 N 网 CDN 直链' });
       continue;
     }
-    if (String(parsed.modId) !== String(input.modId)) {
+    // 没给 modId 就是不限 mod（合集页）：归属靠下文的 knownIds 判，不会误认
+    if (input.modId !== undefined && String(parsed.modId) !== String(input.modId)) {
       skipped.push({ gid: task.gid, reason: '不属于当前 mod' });
       continue;
     }

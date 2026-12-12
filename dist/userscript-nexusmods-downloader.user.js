@@ -1605,7 +1605,7 @@
 				});
 				continue;
 			}
-			if (String(parsed.modId) !== String(input.modId)) {
+			if (input.modId !== void 0 && String(parsed.modId) !== String(input.modId)) {
 				skipped.push({
 					gid: task.gid,
 					reason: "不属于当前 mod"
@@ -3240,6 +3240,14 @@
 			return false;
 		}
 	}
+	function toClaimFiles(files) {
+		return files.map((file) => ({
+			fileId: file.fileId,
+			name: file.name,
+			version: file.version ?? "",
+			...file.uri ? { uri: file.uri } : {}
+		}));
+	}
 	async function mountFilePanel(container, source, deps = {}) {
 		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
 		const downloadFile = deps.downloadFile ?? downloadWithRetry;
@@ -3657,16 +3665,11 @@
 			} catch {
 				return;
 			}
-			const modId = source.backfillModId ?? 0;
+			const modId = source.backfillModId && source.backfillModId > 0 ? source.backfillModId : void 0;
 			const { claimed, skipped } = claimTasks({
 				tasks,
-				files: currentFiles.map((file) => ({
-					fileId: file.fileId,
-					name: file.name,
-					version: file.version ?? "",
-					...file.uri ? { uri: file.uri } : {}
-				})),
-				modId
+				files: toClaimFiles(currentFiles),
+				...modId === void 0 ? {} : { modId }
 			});
 			let recovered = 0;
 			for (const item of claimed) {
@@ -3749,7 +3752,7 @@
 					skipped += 1;
 					continue;
 				}
-				if (onlyCurrentMod && String(parsed.modId) !== String(currentModId)) {
+				if (onlyCurrentMod && currentModId > 0 && String(parsed.modId) !== String(currentModId)) {
 					skipped += 1;
 					continue;
 				}

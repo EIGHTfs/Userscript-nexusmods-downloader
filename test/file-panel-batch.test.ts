@@ -138,7 +138,62 @@ describe('认领用的文件描述', () => {
   });
 });
 
-describe('刷新后认领 aria2 任务', () => {
+describe('合集页认领（跨多个 mod，没有单一 modId）', () => {
+  it('两个不同 mod 的在跑任务都能认领回来', async () => {
+    const uriA = 'https://files.nexus-cdn.com/1704/500/sample-mod-500-1000-1.0-1762702023.zip';
+    const uriB = 'https://files.nexus-cdn.com/1704/501/sample-mod2-501-1001-2.0-1762702099.zip';
+    const activeOf = (gid: string, uri: string) =>
+      ({
+        gid,
+        status: 'active',
+        completedLength: 256,
+        totalLength: 1024,
+        downloadSpeed: 0,
+        errorMessage: '',
+        dir: '/downloads',
+        files: [{ index: '1', path: '/x', length: '1024', completedLength: '256', selected: 'true', uri }],
+      }) as unknown as Aria2Task;
+
+    const { mountFilePanel } = await import('../src/page/file-panel');
+    const container = document.getElementById('dock') as HTMLElement;
+    await mountFilePanel(
+      container,
+      {
+        summary: () => 'Sample Collection',
+        load: async () => ({
+          gameId: '1704',
+          files: [
+            { fileId: '1000', name: 'Sample Mod', version: '1.0', sizeInBytes: 1024, uri: uriA },
+            { fileId: '1001', name: 'Sample Mod 2', version: '2.0', sizeInBytes: 1024, uri: uriB },
+          ],
+        }),
+        // 合集页不传 backfillModId：一个 id 框不住跨 mod 的清单
+        modIdFor: () => 0,
+        folderFor: () => 'Sample Game/Sample Collection r1',
+      },
+      {
+        gqlTransport: stubTransport(2),
+        settings: settingsOf(),
+        aria2Sender: stubSender(),
+        aria2Ready: true,
+        listActiveTasks: async () => [activeOf('gid-a', uriA), activeOf('gid-b', uriB)],
+      },
+    );
+
+    const root = (container.querySelector('nexus-dl-panel') as HTMLElement).shadowRoot as ShadowRoot;
+    await vi.waitFor(
+      () => {
+        const rows = root.querySelectorAll('nexus-dl-file-row');
+        expect(rows[0]?.getAttribute('state')).toBe('downloading');
+        expect(rows[1]?.getAttribute('state')).toBe('downloading');
+      },
+      { timeout: 5000, interval: 50 },
+    );
+    expect(root.querySelector('.status')?.textContent).toContain('已恢复 2 个');
+  });
+});
+
+describe('详情页认领（单一 modId）', () => {
   it('按直链精确匹配回来，并把行标成下载中', async () => {
     // 直链必须是站点真实形态 nexus-cdn.com/<gameId>/<modId>/<文件名>，
     // 认领靠这个形状切出 fileId；域名写错会直接解析失败、静默认不到

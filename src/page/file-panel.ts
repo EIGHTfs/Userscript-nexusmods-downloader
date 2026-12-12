@@ -72,8 +72,10 @@ export interface FilePanelSource {
   /** 归档目录（相对归档根）：详情页「游戏/Mod」，合集页「游戏/合集 rN/Mod」 */
   folderFor: (file: PanelFileSeed) => string;
   /**
-   * 回填时按哪个 mod 过滤；0 表示不过滤。
-   * 详情页填当前 mod，合集页给 0（合集跨多个 mod，逐条筛没有意义）。
+   * 认领与自动回填只处理属于这个 mod 的任务；**不传或传 0 表示不限 mod**。
+   *
+   * 详情页填当前 mod；合集页跨多个 mod，一个 id 框不住整份清单，所以不传 ——
+   * 传 0 而不是「不传」会被当成一个真实 modId，把全部任务判成「不属于当前 mod」。
    */
   backfillModId?: number;
   /** 页面额外的工具条动作（图片等）：返回 true 表示这个动作已被页面处理 */
@@ -778,16 +780,13 @@ export async function mountFilePanel(
       return;
     }
 
-    const modId = source.backfillModId ?? 0;
+    // 合集页的 backfillModId 是 0（跨多个 mod）：这里传 undefined 表示不限 mod。
+    // 传 0 会被认领逻辑当成「只认 modId=0 的任务」，结果一条都认不回来且不报错
+    const modId = source.backfillModId && source.backfillModId > 0 ? source.backfillModId : undefined;
     const { claimed, skipped } = claimTasks({
       tasks,
-      files: currentFiles.map((file) => ({
-        fileId: file.fileId,
-        name: file.name,
-        version: file.version ?? '',
-        ...(file.uri ? { uri: file.uri } : {}),
-      })),
-      modId,
+      files: toClaimFiles(currentFiles),
+      ...(modId === undefined ? {} : { modId }),
     });
     let recovered = 0;
 
@@ -900,8 +899,10 @@ export async function mountFilePanel(
         continue;
       }
 
-      // 自动触发只处理当前 mod：别的 mod 的文件不该在这个页面标徽章
-      if (onlyCurrentMod && String(parsed.modId) !== String(currentModId)) {
+      // 自动触发只处理当前 mod：别的 mod 的文件不该在这个页面标徽章。
+      // 合集页没有「当前 mod」（currentModId 为 0），这里改成不过滤，
+      // 否则每一条都会被「不属于当前 mod」挡掉，回填等于没跑
+      if (onlyCurrentMod && currentModId > 0 && String(parsed.modId) !== String(currentModId)) {
         skipped += 1;
         continue;
       }
