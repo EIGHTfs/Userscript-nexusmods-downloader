@@ -26,8 +26,11 @@ Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod�
 | 刷新后接回 | 页面刷新后自动认领 aria2 里在跑的任务，并补记已完成的 |
 | 站内跳转接管 | 在 mod 之间切换时不刷新页面也能换面板 |
 | 列表页更新汇总 | 列表页点悬浮球，列出本页站点标记「有更新」的 mod，点标题直达 |
+| 合集页清单与下载 | 合集页点悬浮球，列出合集内每个 mod 指定的文件与体积，逐个一键下载 |
 
 ![列表页更新汇总](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/update-panel.png)
+
+![合集页清单](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/collection-panel.png)
 
 ## 使用
 
@@ -36,6 +39,7 @@ Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod�
 3. 点右下角悬浮球展开面板
 4. 第一次下载会要求选一个归档目录，之后自动复用
 5. 在列表页（`https://www.nexusmods.com/<游戏>/mods`）点悬浮球，可看本页有多少 mod 有更新
+6. 在合集页（`https://www.nexusmods.com/games/<游戏>/collections/<合集>`）点悬浮球，可看合集清单并逐个下载
 
 ## 设置
 
@@ -57,7 +61,7 @@ Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod�
 
 | 功能 | 状态 | 说明 |
 |---|---|---|
-| 合集批量下载 | 待开发 | 从合集页取清单，按 `<归档根>/<游戏名>/<合集名 r编号>/<Mod名>/` 归档；优先交 aria2，未配置时退浏览器通道 |
+| 合集下载走 aria2 | 待开发 | 合集清单已能显示并逐个下载（浏览器通道）；aria2 通道与整批排队未接 |
 
 ## 产物
 
