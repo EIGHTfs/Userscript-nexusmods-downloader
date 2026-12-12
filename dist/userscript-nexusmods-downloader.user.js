@@ -825,11 +825,16 @@
 		if (!gid) throw new Error("aria2 没有返回任务 id");
 		return gid;
 	}
+	function isGidMissing(error) {
+		const message = error?.message ?? "";
+		return /not\s*found/i.test(message);
+	}
 	async function tellStatus(post, config, gid) {
 		try {
 			return parseTask(await callRpc(post, config, "aria2.tellStatus", [gid, TASK_KEYS]));
-		} catch {
-			return null;
+		} catch (error) {
+			if (isGidMissing(error)) return null;
+			throw error;
 		}
 	}
 	async function listActive(post, config) {
@@ -1908,7 +1913,6 @@
 		}
 		return [...counts.entries()].map(([reason, count]) => `${reason} ${count}`).join("、");
 	}
-	var GONE_THRESHOLD = 3;
 	function createSender(post, config, options = {}) {
 		const connections = options.connections;
 		const intervalMs = Math.max(200, options.intervalMs ?? 1e3);
@@ -1923,7 +1927,6 @@
 			},
 			watch(gid, onUpdate) {
 				let stopped = false;
-				let missingCount = 0;
 				let timer = null;
 				const stop = () => {
 					if (stopped) return;
@@ -1933,25 +1936,17 @@
 				};
 				const tick = async () => {
 					if (stopped) return;
-					const task = await tellStatus(post, config, gid);
-					if (stopped) return;
-					if (!task) {
-						missingCount += 1;
-						if (missingCount >= GONE_THRESHOLD) {
-							stop();
-							onUpdate({
-								gid,
-								status: "removed",
-								completedLength: 0,
-								totalLength: 0,
-								downloadSpeed: 0,
-								files: [],
-								errorMessage: "任务已从 aria2 消失（可能被删除或 aria2 重启）"
-							});
-						}
+					let task;
+					try {
+						task = await tellStatus(post, config, gid);
+					} catch {
 						return;
 					}
-					missingCount = 0;
+					if (stopped) return;
+					if (!task) {
+						stop();
+						return;
+					}
 					onUpdate(task);
 					if (task.status === "complete" || task.status === "error" || task.status === "removed") stop();
 				};
@@ -3478,12 +3473,7 @@
 				onlyCurrentMod: true
 			});
 		}
-		if (deps.aria2Ready !== void 0) {
-			aria2State = deps.aria2Ready ? "ready" : "offline";
-			aria2Connected = deps.aria2Ready;
-			panel.setAria2Ready(deps.aria2Ready);
-			maybeClaimActiveTasks();
-		} else if (settings.aria2Url) (deps.probeAria2 ?? (() => probeAria2(settings.aria2Url, settings.aria2Token)))().then((reachable) => {
+		function applyAria2Reachable(reachable) {
 			aria2State = reachable ? "ready" : "offline";
 			aria2Connected = reachable;
 			panel.setAria2Ready(reachable);
@@ -3493,7 +3483,13 @@
 				return;
 			}
 			maybeClaimActiveTasks();
-		});
+		}
+		async function refreshAria2() {
+			if (!settings.aria2Url) return;
+			applyAria2Reachable(await (deps.probeAria2 ?? (() => probeAria2(settings.aria2Url, settings.aria2Token)))().catch(() => false));
+		}
+		if (deps.aria2Ready !== void 0) applyAria2Reachable(deps.aria2Ready);
+		else if (settings.aria2Url) refreshAria2();
 		function syncAuthState() {
 			panel.setAuthState({
 				channel: archiveChannel,
@@ -4022,6 +4018,15 @@
 		await reload();
 		restoreDirectory();
 		syncAuthState();
+		function onVisibilityChange() {
+			if (document.visibilityState !== "visible") return;
+			if (!panel.isConnected) {
+				document.removeEventListener("visibilitychange", onVisibilityChange);
+				return;
+			}
+			refreshAria2();
+		}
+		document.addEventListener("visibilitychange", onVisibilityChange);
 		return {
 			reload,
 			files: () => currentFiles,

@@ -337,26 +337,39 @@ export async function mountFilePanel(
     void backfillAll({ silent: true, limit: AUTO_BACKFILL_LOOKBACK, onlyCurrentMod: true });
   }
 
+  /** 连通性结果统一在这里落地：状态、行渲染、以及「可以认领了」的通知 */
+  function applyAria2Reachable(reachable: boolean): void {
+    aria2State = reachable ? 'ready' : 'offline';
+    aria2Connected = reachable;
+    panel.setAria2Ready(reachable);
+    // 探测结果回来再刷一遍行状态：首屏可能已经画好了
+    if (currentFiles.length) renderRows(currentFiles);
+    if (!reachable) {
+      panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
+      return;
+    }
+    maybeClaimActiveTasks();
+  }
+
+  /**
+   * 重新对一遍 aria2：探测连通性 + 认领在跑的任务。
+   *
+   * 除启动时调用，也在「页面回到前台」时调用 —— 切后台期间请求会被浏览器挂起、
+   * 定时器也被节流，而服务端的下载照旧在跑；回前台重新对一次，进度就接上了，
+   * 不必让用户手动刷新页面。
+   */
+  async function refreshAria2(): Promise<void> {
+    if (!settings.aria2Url) return;
+    const probe = deps.probeAria2 ?? (() => probeAria2(settings.aria2Url, settings.aria2Token));
+    const reachable = await probe().catch(() => false);
+    applyAria2Reachable(reachable);
+  }
+
   if (deps.aria2Ready !== undefined) {
     // 测试或其他调用方已经知道连通性时，没必要再发一次真实请求
-    aria2State = deps.aria2Ready ? 'ready' : 'offline';
-    aria2Connected = deps.aria2Ready;
-    panel.setAria2Ready(deps.aria2Ready);
-    maybeClaimActiveTasks();
+    applyAria2Reachable(deps.aria2Ready);
   } else if (settings.aria2Url) {
-    const probe = deps.probeAria2 ?? (() => probeAria2(settings.aria2Url, settings.aria2Token));
-    void probe().then((reachable) => {
-      aria2State = reachable ? 'ready' : 'offline';
-      aria2Connected = reachable;
-      panel.setAria2Ready(reachable);
-      // 探测结果回来再刷一遍行状态：首屏可能已经画好了
-      if (currentFiles.length) renderRows(currentFiles);
-      if (!reachable) {
-        panel.setStatus('aria2 连不上：请检查设置里的地址与 token', 'error');
-        return;
-      }
-      maybeClaimActiveTasks();
-    });
+    void refreshAria2();
   }
 
   function syncAuthState(): void {
@@ -1033,6 +1046,25 @@ export async function mountFilePanel(
   // 恢复上次授权的目录（不阻塞首屏：面板先显示文件列表，句柄在后台恢复）
   void restoreDirectory();
   syncAuthState();
+
+  /**
+   * 回到前台时重新对一遍 aria2。
+   *
+   * 切到后台后浏览器会挂起请求、定时器也被节流，订阅可能长时间收不到进度；
+   * 而服务端的下载照旧在跑（实测：页面在后台时 aria2 那边字节数仍在涨）。
+   * 回前台主动认领一次，进度就接上了，不用让用户手动刷新。
+   *
+   * 面板被换掉（换路由）后自动解绑：这里挂在 document 上，不清理会随每次换页累积。
+   */
+  function onVisibilityChange(): void {
+    if (document.visibilityState !== 'visible') return;
+    if (!panel.isConnected) {
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      return;
+    }
+    void refreshAria2();
+  }
+  document.addEventListener('visibilitychange', onVisibilityChange);
 
   return {
     reload,

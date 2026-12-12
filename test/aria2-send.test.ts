@@ -75,28 +75,39 @@ describe('订阅进度', () => {
     expect(calls()).toBe(callsAtStop);
   });
 
-  it('单次查不到不停（可能只是瞬时网络问题）', async () => {
+  it('gid 查不到时静默停止轮询，不把任务标成中断', async () => {
     vi.useFakeTimers();
-    const { post } = makeStub([null, { gid: 'g1', status: 'active', completedLength: 1, totalLength: 10 }]);
-    const sender = createSender(post, CONFIG, { intervalMs: 1000 });
-    const updates: string[] = [];
-
-    sender.watch('g1', (task) => updates.push(task.status));
-    await vi.advanceTimersByTimeAsync(1200);
-
-    expect(updates).toEqual(['active']);
-  });
-
-  it('连续多次查不到才当作任务消失并停止', async () => {
-    vi.useFakeTimers();
-    const { post } = makeStub([null, null, null, null]);
+    const { post } = makeStub([null]);
     const sender = createSender(post, CONFIG, { intervalMs: 1000 });
     const updates: string[] = [];
 
     sender.watch('g1', (task) => updates.push(task.status));
     await vi.advanceTimersByTimeAsync(3500);
 
-    expect(updates[updates.length - 1]).toBe('removed');
+    // 任务被删只是「不在了」，不是下载失败：报成中断会把界面染红并清掉订阅
+    expect(updates).toEqual([]);
+  });
+
+  it('查询抛错只是跳过这一轮，后续照常推进（切后台超时）', async () => {
+    vi.useFakeTimers();
+    let polls = 0;
+    const post = vi.fn(async (_url: string, body: string) => {
+      const parsed = JSON.parse(body) as { method: string };
+      if (parsed.method === 'aria2.addUri') return JSON.stringify({ result: 'gid-new' });
+      polls += 1;
+      // 前两次模拟标签页切到后台时的请求超时，第三次正常返回
+      if (polls <= 2) throw new Error('timeout');
+      return JSON.stringify({ result: { gid: 'g1', status: 'active', completedLength: 5, totalLength: 10 } });
+    }) as unknown as HttpPost;
+    const sender = createSender(post, CONFIG, { intervalMs: 1000 });
+    const updates: string[] = [];
+
+    sender.watch('g1', (task) => updates.push(task.status));
+    await vi.advanceTimersByTimeAsync(3500);
+
+    // 关键：前两次失败不能被当成「任务消失」，之后的轮询照常回报进度
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates.every((status) => status === 'active')).toBe(true);
   });
 
   it('stop 之后不再轮询', async () => {

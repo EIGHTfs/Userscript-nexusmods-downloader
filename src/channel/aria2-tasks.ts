@@ -134,13 +134,31 @@ export async function addUri(post: HttpPost, config: Aria2Config, options: SendO
   return gid;
 }
 
+/**
+ * aria2 是否明确说了「没有这个 gid」。
+ *
+ * 只有这一种情况算任务消失（被删、或 aria2 重启后历史清空）；
+ * 网络失败、超时、HTTP 错误都属于「暂时读不到」，必须区分开 ——
+ * 标签页切到后台时浏览器会挂起请求，把超时当成消失会把还在跑的任务标成「中断」。
+ */
+function isGidMissing(error: unknown): boolean {
+  const message = (error as Error | null)?.message ?? '';
+  return /not\s*found/i.test(message);
+}
+
+/**
+ * 查单个任务。
+ *
+ * 返回 null 仅代表「aria2 说这个 gid 不在了」；其它失败一律抛出，让调用方知道是读不到，
+ * 而不是任务没了。
+ */
 export async function tellStatus(post: HttpPost, config: Aria2Config, gid: string): Promise<Aria2Task | null> {
   try {
     const result = await callRpc(post, config, 'aria2.tellStatus', [gid, TASK_KEYS]);
     return parseTask(result);
-  } catch {
-    // 任务被删、aria2 重启后历史清空都会让 gid 失效，这不是异常情况，交给调用方按「查不到」处理
-    return null;
+  } catch (error) {
+    if (isGidMissing(error)) return null;
+    throw error;
   }
 }
 

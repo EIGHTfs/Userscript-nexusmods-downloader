@@ -240,3 +240,64 @@ describe('详情页认领（单一 modId）', () => {
     expect(root.querySelector('.status')?.textContent).toContain('已恢复 1 个');
   });
 });
+
+describe('切后台回来能继续恢复订阅', () => {
+  it('页面回到前台时重新认领在跑的任务', async () => {
+    const uri = 'https://files.nexus-cdn.com/1704/500/sample-mod-500-1000-1.0-1762702023.zip';
+    const task = {
+      gid: 'gid-late',
+      status: 'active',
+      completedLength: 256,
+      totalLength: 1024,
+      downloadSpeed: 0,
+      errorMessage: '',
+      dir: '/downloads',
+      files: [{ index: '1', path: '/x', length: '1024', completedLength: '256', selected: 'true', uri }],
+    } as unknown as Aria2Task;
+
+    // 首次挂载时 aria2 那边还没有任务（或读不到），回前台后才读到
+    let polls = 0;
+    const listActive = async (): Promise<Aria2Task[]> => {
+      polls += 1;
+      return polls === 1 ? [] : [task];
+    };
+
+    const { mountFilePanel } = await import('../src/page/file-panel');
+    const container = document.getElementById('dock') as HTMLElement;
+    await mountFilePanel(
+      container,
+      {
+        summary: () => 'Sample Mod',
+        load: async () => ({
+          gameId: '1704',
+          files: [{ fileId: '1000', name: 'Sample Mod 0', version: '1.0', sizeInBytes: 1024, uri, modId: 500 }],
+        }),
+        modIdFor: () => 500,
+        folderFor: () => 'Sample Game/Sample Mod 0',
+        backfillModId: 500,
+      },
+      {
+        gqlTransport: stubTransport(1),
+        settings: settingsOf(),
+        aria2Sender: stubSender(),
+        probeAria2: async () => true,
+        listActiveTasks: listActive,
+      },
+    );
+
+    const root = (container.querySelector('nexus-dl-panel') as HTMLElement).shadowRoot as ShadowRoot;
+    // 首次没任务，行还是普通状态
+    expect(root.querySelector('nexus-dl-file-row')?.getAttribute('state')).not.toBe('downloading');
+
+    // 模拟切后台再回来
+    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+
+    await vi.waitFor(
+      () => expect(root.querySelector('nexus-dl-file-row')?.getAttribute('state')).toBe('downloading'),
+      { timeout: 5000, interval: 50 },
+    );
+    expect(root.querySelector('.status')?.textContent).toContain('已恢复 1 个');
+  });
+});
+

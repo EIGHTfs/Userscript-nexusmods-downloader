@@ -37,9 +37,6 @@ export interface SenderOptions {
   intervalMs?: number;
 }
 
-/** 连续这么多次查不到，才当作任务已消失（单次多半是瞬时网络问题） */
-const GONE_THRESHOLD = 3;
-
 export function createSender(post: HttpPost, config: Aria2Config, options: SenderOptions = {}): Aria2SenderLike {
   const connections = options.connections;
   const intervalMs = Math.max(200, options.intervalMs ?? 1000);
@@ -56,7 +53,6 @@ export function createSender(post: HttpPost, config: Aria2Config, options: Sende
 
     watch(gid, onUpdate) {
       let stopped = false;
-      let missingCount = 0;
       // Node 的定时器返回对象、浏览器返回数字，统一用 ReturnType 免得两边都对不上
       let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -69,28 +65,24 @@ export function createSender(post: HttpPost, config: Aria2Config, options: Sende
 
       const tick = async (): Promise<void> => {
         if (stopped) return;
-        const task = await tellStatus(post, config, gid);
+
+        let task: Aria2Task | null;
+        try {
+          task = await tellStatus(post, config, gid);
+        } catch {
+          // 一次查失败不是终态：网络抖动、标签页切到后台被浏览器挂起都会走到这里。
+          // 这时任务在服务端往往照旧在下，停掉轮询或报错都会把还在跑的任务标成「中断」
+          return;
+        }
         if (stopped) return;
 
+        // gid 真的查不到了（任务被删、或 aria2 重启清空了历史）：静默停止轮询即可。
+        // 这不是下载失败，不该把界面染成错误色；用户下次刷新页面会重新认领
         if (!task) {
-          missingCount += 1;
-          // 单次查不到不停；连续多次才当作「任务已不存在」（aria2 重启会清空历史）
-          if (missingCount >= GONE_THRESHOLD) {
-            stop();
-            onUpdate({
-              gid,
-              status: 'removed',
-              completedLength: 0,
-              totalLength: 0,
-              downloadSpeed: 0,
-              files: [],
-              errorMessage: '任务已从 aria2 消失（可能被删除或 aria2 重启）',
-            });
-          }
+          stop();
           return;
         }
 
-        missingCount = 0;
         onUpdate(task);
         if (task.status === 'complete' || task.status === 'error' || task.status === 'removed') stop();
       };
