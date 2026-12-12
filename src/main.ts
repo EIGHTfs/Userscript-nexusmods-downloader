@@ -18,6 +18,14 @@ import { mountListPanel } from './page/list-panel';
 import { type CollectionController, mountCollectionPanel } from './page/collection';
 import { parsePageContext } from './page/context';
 import { ROUTE_POLL_MS, routeKey } from './page/route-key';
+
+/**
+ * 悬浮球被站点重渲染抹掉后隔多久重建。
+ *
+ * 站点一次回退渲染会在极短时间内连删带加，立刻重建只会跟它互相拉扯；
+ * 120ms 既躲开这一阵，用户也基本看不出断档。
+ */
+const DOCK_RECOVER_DELAY_MS = 120;
 import { installGuardStyle } from './ui/guard-style';
 import { installTokens } from './ui/tokens';
 
@@ -216,10 +224,45 @@ function mountPanelInto(dock: DockElement): void {
  * 也没有跨版本可靠的路由事件；只能「popstate + 定时比对路由键」两条腿走路。
  * 判定逻辑本身在 page/route-key 里，这里只负责在键变化时重挂。
  */
-function watchRoute(dock: DockElement): void {
+function currentDock(): DockElement | null {
+  return document.querySelector<DockElement>(tag('dock'));
+}
+
+/**
+ * 看住悬浮球。
+ *
+ * 站点是客户端渲染，React 回退重渲染会把挂上去的节点连根清掉 —— 只在启动时挂一次，
+ * 现象就是「刷新瞬间有、随即消失」。这里观察 <html> 的直接子节点（不含子树，成本极低），
+ * 发现悬浮球没了就重建；重建节流到一秒一次，避免与站点渲染互相拉扯。
+ */
+function guardDock(): void {
+  let timer = 0;
+  const observer = new MutationObserver(() => {
+    if (currentDock()) return;
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => {
+      if (currentDock()) return;
+      const dock = mountDock();
+      if (dock) mountPanelInto(dock);
+    }, DOCK_RECOVER_DELAY_MS);
+  });
+  observer.observe(document.documentElement, { childList: true });
+}
+
+function watchRoute(): void {
   let lastKey = routeKey(parsePageContext(location.href));
 
   const check = (): void => {
+    // 悬浮球被站点重渲染抹掉时，轮询这一路也要能把它接回来（MutationObserver 之外的兜底）
+    const dock = currentDock();
+    if (!dock) {
+      const rebuilt = mountDock();
+      if (rebuilt) {
+        lastKey = routeKey(parsePageContext(location.href));
+        mountPanelInto(rebuilt);
+      }
+      return;
+    }
     const nextKey = routeKey(parsePageContext(location.href));
     if (nextKey === lastKey) return;
     lastKey = nextKey;
@@ -230,9 +273,16 @@ function watchRoute(dock: DockElement): void {
   window.setInterval(check, ROUTE_POLL_MS);
 }
 
-function mountDock(): void {
-  if (!isNexusModsPage()) return;
-  if (document.querySelector(tag('dock'))) return;
+/**
+ * 建悬浮球外壳。幂等：已经有了就直接返回，不重复建。
+ *
+ * 只负责外壳与设置入口，不挂面板、不起轮询 —— 那两件事由 start()/看护逻辑负责，
+ * 否则被站点抹掉后重建时会把定时器越叠越多。
+ */
+function mountDock(): DockElement | null {
+  if (!isNexusModsPage()) return null;
+  const existing = currentDock();
+  if (existing) return existing;
 
   const dock = document.createElement(tag('dock')) as DockElement;
   restoreDockPosition(dock);
@@ -253,17 +303,24 @@ function mountDock(): void {
     GM_registerMenuCommand('Nexus Mods 下载增强：设置', openSettings);
   }
 
-  // 按页面类型挂面板：详情页是文件列表，列表页是本页可更新汇总
+  return dock;
+}
+
+function start(): void {
+  const dock = mountDock();
+  if (!dock) return;
+  // 按页面类型挂面板：详情页是文件列表，列表页是本页可更新汇总，合集页是清单
   mountPanelInto(dock);
-  // 站内跳转不刷新页面：订阅路由键变化，换页时重挂面板
-  watchRoute(dock);
+  // 站内跳转不刷新页面：订阅路由键变化，换页时重挂面板；顺带兜底重建被抹掉的悬浮球
+  watchRoute();
+  guardDock();
 }
 
 function boot(): void {
   installTokens();
   installGuardStyle();
-  // 挂载是异步的（要取文件列表），但启动本身不该等它：出错也不影响悬浮球可用
-  void mountDock();
+  // 面板挂载是异步的（要取数据），但启动本身不该等它：出错也不影响悬浮球可用
+  start();
 }
 
 if (document.readyState === 'loading') {

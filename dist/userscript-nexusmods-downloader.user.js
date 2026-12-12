@@ -4376,6 +4376,7 @@
 		styleElement.textContent = GUARD_CSS;
 		document.head.append(styleElement);
 	}
+	var DOCK_RECOVER_DELAY_MS = 120;
 	var DOCK_POSITION_KEY = "dock-position";
 	var POSITION_SAVE_DELAY_MS = 300;
 	function isDockPosition(value) {
@@ -4487,9 +4488,33 @@
 			currentPanel = controller;
 		}).catch(() => void 0);
 	}
-	function watchRoute(dock) {
+	function currentDock() {
+		return document.querySelector(tag("dock"));
+	}
+	function guardDock() {
+		let timer = 0;
+		new MutationObserver(() => {
+			if (currentDock()) return;
+			window.clearTimeout(timer);
+			timer = window.setTimeout(() => {
+				if (currentDock()) return;
+				const dock = mountDock();
+				if (dock) mountPanelInto(dock);
+			}, DOCK_RECOVER_DELAY_MS);
+		}).observe(document.documentElement, { childList: true });
+	}
+	function watchRoute() {
 		let lastKey = routeKey(parsePageContext(location.href));
 		const check = () => {
+			const dock = currentDock();
+			if (!dock) {
+				const rebuilt = mountDock();
+				if (rebuilt) {
+					lastKey = routeKey(parsePageContext(location.href));
+					mountPanelInto(rebuilt);
+				}
+				return;
+			}
 			const nextKey = routeKey(parsePageContext(location.href));
 			if (nextKey === lastKey) return;
 			lastKey = nextKey;
@@ -4499,8 +4524,9 @@
 		window.setInterval(check, 800);
 	}
 	function mountDock() {
-		if (!isNexusModsPage()) return;
-		if (document.querySelector(tag("dock"))) return;
+		if (!isNexusModsPage()) return null;
+		const existing = currentDock();
+		if (existing) return existing;
 		const dock = document.createElement(tag("dock"));
 		restoreDockPosition(dock);
 		document.documentElement.append(dock);
@@ -4511,13 +4537,19 @@
 		});
 		document.documentElement.setAttribute(rootAttr("booted"), "1");
 		if (typeof GM_registerMenuCommand === "function") GM_registerMenuCommand("Nexus Mods 下载增强：设置", openSettings);
+		return dock;
+	}
+	function start() {
+		const dock = mountDock();
+		if (!dock) return;
 		mountPanelInto(dock);
-		watchRoute(dock);
+		watchRoute();
+		guardDock();
 	}
 	function boot() {
 		installTokens();
 		installGuardStyle();
-		mountDock();
+		start();
 	}
 	if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
 	else boot();
