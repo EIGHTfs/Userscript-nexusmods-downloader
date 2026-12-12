@@ -490,6 +490,16 @@ export class PanelElement extends HTMLElement {
   }
 
   /** 当前登录账号与身份；空名字显示「未登录」，让用户一眼知道是不是没登录导致取不到文件 */
+  /**
+   * 藏掉账号徽章。
+   *
+   * 合集页不查账号（它要的是合集清单，与谁登录无关），留着空徽章只会显示成
+   * 「未登录」——那是一句与当前页面无关、还可能说错的话。
+   */
+  setAccountHidden(hidden: boolean): void {
+    if (this.#account) this.#account.hidden = hidden;
+  }
+
   setAccount(name: string, role: AccountRole = 'member'): void {
     if (!this.#account) return;
     const text = String(name ?? '').trim();

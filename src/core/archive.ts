@@ -38,3 +38,25 @@ export function archiveFolderPath(gameName: string | null | undefined, modFolder
   const game = String(gameName ?? '').trim() ? sanitizeFolderName(gameName, '') : '';
   return game ? `${game}/${mod}` : mod;
 }
+
+/**
+ * 合集归档目录：比零散下载多一层「合集名 r编号」。
+ *
+ * 为什么带编号：合集更新 revision 后，同一个 mod 指到的文件会换版本，
+ * 不分开就会把 r1 和 r2 的文件混在一个目录里，事后分不清哪份是哪套组合。
+ *
+ * 合集名拿不到时退化成两级，不塞一个「未知合集」的中间层。
+ */
+export function collectionFolderPath(
+  gameName: string | null | undefined,
+  collectionName: string | null | undefined,
+  revisionNumber: number,
+  modFolder: string,
+): string {
+  const mod = sanitizeFolderName(modFolder, 'unknown-mod');
+  const collection = String(collectionName ?? '').trim()
+    ? sanitizeFolderName(`${collectionName} r${revisionNumber || 1}`, '')
+    : '';
+  const game = String(gameName ?? '').trim() ? sanitizeFolderName(gameName, '') : '';
+  return [game, collection, mod].filter(Boolean).join('/');
+}

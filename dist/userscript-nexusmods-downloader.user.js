@@ -1327,6 +1327,15 @@
 		const game = String(gameName ?? "").trim() ? sanitizeFolderName(gameName, "") : "";
 		return game ? `${game}/${mod}` : mod;
 	}
+	function collectionFolderPath(gameName, collectionName, revisionNumber, modFolder) {
+		const mod = sanitizeFolderName(modFolder, "unknown-mod");
+		const collection = String(collectionName ?? "").trim() ? sanitizeFolderName(`${collectionName} r${revisionNumber || 1}`, "") : "";
+		return [
+			String(gameName ?? "").trim() ? sanitizeFolderName(gameName, "") : "",
+			collection,
+			mod
+		].filter(Boolean).join("/");
+	}
 	function splitIntoBatches(items, size) {
 		const batchSize = Math.max(1, Math.floor(size) || 1);
 		const batches = [];
@@ -2118,6 +2127,9 @@
     }
     /* 版本与体积之间的分隔点，避免写进文本节点 */
     .size:not(:empty)::before { content: ' · '; }
+    /* 说明文本比版本长得多（合集里是文件名），超长按容器宽度截断 */
+    .note:not(:empty) { max-width: 14em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+    .note:not(:empty)::before { content: '· '; }
     button {
       display: inline-flex;
       align-items: center;
@@ -2163,7 +2175,7 @@
     </div>
 
     <div class="actions">
-      <span class="meta"><span class="version"></span><span class="size"></span></span>
+      <span class="meta"><span class="version"></span><span class="note"></span><span class="size"></span></span>
       <button class="download" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
@@ -2184,12 +2196,14 @@
 			"state",
 			"name",
 			"version",
+			"note",
 			"size",
 			"aria2-state",
 			"category"
 		];
 		#name = null;
 		#version = null;
+		#note = null;
 		#size = null;
 		#category = null;
 		#badge = null;
@@ -2205,6 +2219,7 @@
 			root.append(ROW_TEMPLATE.content.cloneNode(true));
 			this.#name = root.querySelector(".name");
 			this.#version = root.querySelector(".version");
+			this.#note = root.querySelector(".note");
 			this.#size = root.querySelector(".size");
 			this.#category = root.querySelector(".category");
 			this.#badge = root.querySelector(".badge");
@@ -2250,6 +2265,7 @@
 		setInfo(info) {
 			this.setAttribute("name", info.name);
 			this.setAttribute("version", info.version ?? "");
+			this.setAttribute("note", info.note ?? "");
 			this.setAttribute("size", info.sizeLabel ?? "");
 			this.setAttribute("aria2-state", info.aria2State ?? "hidden");
 			if (info.category) this.setAttribute("category", info.category);
@@ -2273,11 +2289,13 @@
 			const state = this.getAttribute("state") ?? "idle";
 			const name = this.getAttribute("name") ?? "";
 			const version = this.getAttribute("version") ?? "";
+			const note = this.getAttribute("note") ?? "";
 			const size = this.getAttribute("size") ?? "";
 			const category = this.getAttribute("category") ?? "";
 			const aria2State = this.getAttribute("aria2-state") ?? "hidden";
 			if (this.#name) this.#name.textContent = name;
 			if (this.#version) this.#version.textContent = version ? `v${version}` : "";
+			if (this.#note) this.#note.textContent = note;
 			if (this.#size) this.#size.textContent = size;
 			if (this.#category) {
 				this.#category.hidden = !category;
@@ -2688,6 +2706,9 @@
 				if (this.#status?.textContent === text) this.setStatus("");
 			}, ERROR_LINGER_MS);
 		}
+		setAccountHidden(hidden) {
+			if (this.#account) this.#account.hidden = hidden;
+		}
 		setAccount(name, role = "member") {
 			if (!this.#account) return;
 			const text = String(name ?? "").trim();
@@ -2968,6 +2989,17 @@
     fileId name version sizeInBytes category primary totalDownloads uri
   }
 }`;
+	var COLLECTION_MODS_QUERY = `query CollectionRevisionMods($slug: String!, $domain: String) {
+  collectionRevision(slug: $slug, domainName: $domain, viewAdultContent: true) {
+    modCount revisionNumber totalSize
+    collection { id name slug }
+    modFiles {
+      optional
+      fileId
+      file { name sizeInBytes mod { modId name pictureUrl game { id domainName name } } }
+    }
+  }
+}`;
 	function createGqlTransport(options = {}) {
 		const endpoint = options.endpoint ?? "https://api.nexusmods.com/v2/graphql";
 		const doFetch = options.fetchImpl ?? fetch;
@@ -3043,6 +3075,44 @@
 			modName: String(modData?.mod?.name ?? "").trim(),
 			viewerDownloaded: Boolean(modData?.mod?.viewerDownloaded),
 			pictureUrl: String(modData?.mod?.pictureUrl ?? "").trim(),
+			files
+		};
+	}
+	async function fetchCollection(transport, slug, domain) {
+		if (!slug) throw new Error("缺少合集标识");
+		const revision = (await transport(COLLECTION_MODS_QUERY, {
+			slug,
+			domain
+		}, "CollectionRevisionMods"))?.collectionRevision;
+		if (!revision) throw new Error(`未找到合集：${slug}`);
+		const rawFiles = Array.isArray(revision.modFiles) ? revision.modFiles : [];
+		const files = [];
+		let gameId = "";
+		let gameName = "";
+		for (const raw of rawFiles) {
+			const fileId = String(raw.fileId ?? "").trim();
+			const modId = Number.parseInt(String(raw.file?.mod?.modId ?? ""), 10);
+			if (!fileId || !Number.isFinite(modId) || modId <= 0) continue;
+			gameId ||= String(raw.file?.mod?.game?.id ?? "");
+			gameName ||= String(raw.file?.mod?.game?.name ?? "");
+			files.push({
+				fileId,
+				modId,
+				modName: String(raw.file?.mod?.name ?? "").trim() || `Mod ${modId}`,
+				fileName: String(raw.file?.name ?? "").trim(),
+				sizeInBytes: Number.parseInt(String(raw.file?.sizeInBytes ?? "0"), 10) || 0,
+				optional: Boolean(raw.optional)
+			});
+		}
+		if (!files.length) throw new Error("合集里没有可下载的文件");
+		return {
+			gameId,
+			gameName,
+			collectionName: String(revision.collection?.name ?? "").trim() || slug,
+			collectionSlug: String(revision.collection?.slug ?? "").trim() || slug,
+			revisionNumber: Number.parseInt(String(revision.revisionNumber ?? "1"), 10) || 1,
+			modCount: Number.parseInt(String(revision.modCount ?? files.length), 10) || files.length,
+			totalSize: Number.parseInt(String(revision.totalSize ?? "0"), 10) || files.reduce((sum, file) => sum + file.sizeInBytes, 0),
 			files
 		};
 	}
@@ -4132,6 +4202,159 @@
 			panel.remove();
 		} };
 	}
+	function messageOf(error) {
+		return error?.message ?? String(error);
+	}
+	function toPanelFile(file) {
+		return {
+			fileId: file.fileId,
+			name: file.modName,
+			note: file.fileName || void 0,
+			sizeLabel: file.sizeInBytes ? formatBytes(file.sizeInBytes) : void 0,
+			category: file.optional ? "OPTIONAL" : "MAIN"
+		};
+	}
+	async function mountCollectionPanel(container, deps = {}) {
+		const parsed = parsePageContext(deps.href ?? location.href);
+		if (!parsed || parsed.mode !== "collection") return null;
+		const context = parsed;
+		const panel = document.createElement(tag("panel"));
+		if (!(panel instanceof PanelElement)) throw new Error("panel 未注册");
+		container.append(panel);
+		const transport = deps.gqlTransport ?? createGqlTransport({ fetchImpl: deps.fetchImpl });
+		const downloadFile = deps.downloadFile ?? downloadWithRetry;
+		let detail = null;
+		let rootHandle = deps.rootHandle ?? null;
+		let stopped = false;
+		let queue = Promise.resolve();
+		panel.setSummary("合集");
+		panel.setStatus("正在读取合集清单…");
+		panel.setAccountHidden(true);
+		panel.setAuthState({ channel: "fsa" });
+		async function pickArchiveRoot() {
+			const picker = pickerApi();
+			if (!picker) {
+				panel.setStatus("当前环境不提供目录选择器，合集下载需要归档目录", "error");
+				return;
+			}
+			try {
+				const handle = await picker({
+					id: scopedId("archive"),
+					mode: "readwrite"
+				});
+				if (!handle) return;
+				rootHandle = handle;
+				await saveRootHandle(handle);
+				await refreshAuth();
+				panel.setStatus(`归档目录：${handle.name}`, "ok");
+			} catch (error) {
+				panel.setStatus(`选择目录失败：${messageOf(error)}`, "error");
+			}
+		}
+		async function refreshAuth() {
+			if (!rootHandle) rootHandle = await loadRootHandle().catch(() => null);
+			if (!rootHandle) {
+				panel.setAuthState({ channel: "fsa" });
+				return;
+			}
+			const permitted = await hasRootPermission(rootHandle).catch(() => false);
+			panel.setAuthState({
+				authorized: permitted,
+				expired: !permitted,
+				channel: "fsa",
+				folder: rootHandle.name
+			});
+		}
+		async function reload() {
+			panel.setStatus("正在读取合集清单…");
+			let loaded;
+			try {
+				loaded = await fetchCollection(transport, context.collectionSlug, context.domain);
+			} catch (error) {
+				panel.setStatus(`读取合集失败：${messageOf(error)}`, "error");
+				return;
+			}
+			if (stopped) return;
+			detail = loaded;
+			panel.setSummary(`${loaded.collectionName} r${loaded.revisionNumber}`);
+			panel.setStatus(`共 ${loaded.modCount} 个 mod · 合计 ${formatBytes(loaded.totalSize)}`);
+			panel.setFiles(loaded.files.map(toPanelFile));
+			await refreshAuth();
+		}
+		async function downloadOne(file, row) {
+			if (!detail) return;
+			if (!rootHandle) {
+				panel.setStatus("还没有归档目录：请先在任意 mod 详情页选一次目录", "error");
+				return;
+			}
+			if (!(await hasRootPermission(rootHandle).catch(() => false) || await requestRootPermission(rootHandle).catch(() => false))) {
+				panel.setStatus("归档目录没有写入权限，请重新授权", "error");
+				return;
+			}
+			row?.setAttribute("state", "downloading");
+			row?.setProgress(0, "正在获取下载地址…");
+			panel.setStatus("正在获取下载地址…");
+			try {
+				const url = await resolveDownloadUrl({ fetchImpl: deps.fetchImpl }, {
+					domain: context.domain,
+					modId: file.modId,
+					fileId: file.fileId,
+					gameId: detail.gameId
+				});
+				const directoryPath = collectionFolderPath(detail.gameName, detail.collectionName, detail.revisionNumber, file.modName);
+				const fileName = fileNameFromUrl(url) || normalizeFileName(file.fileName) || "download.bin";
+				panel.setStatus(`正在下载 ${file.modName}…`);
+				const result = await downloadFile(rootHandle, {
+					url,
+					directoryPath,
+					fileName,
+					totalBytes: file.sizeInBytes || void 0
+				}, {
+					onProgress: (done, total) => {
+						const percent = percentOf(done, total);
+						row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
+					},
+					onRetry: (attempt, maxAttempts, reason) => {
+						panel.setStatus(`第 ${attempt}/${maxAttempts} 次重试（${reason}）`, "info");
+					}
+				});
+				row?.setAttribute("state", "done");
+				row?.setProgress(100, `${formatBytes(result.bytesWritten)} · 已归档`);
+				row?.setInfo({
+					...toPanelFile(file),
+					downloaded: true
+				});
+				panel.setStatus(`已归档：${directoryPath}/${fileName}`, "ok");
+			} catch (error) {
+				row?.setAttribute("state", "error");
+				row?.setProgress(0, "下载失败");
+				panel.setStatus(`下载失败：${messageOf(error)}`, "error");
+			}
+		}
+		panel.addEventListener(eventName("download"), (event) => {
+			const payload = event.detail;
+			const file = detail?.files.find((item) => item.fileId === payload.fileId);
+			if (!file) return;
+			if (payload.channel === "aria2") {
+				panel.setStatus("合集下载目前只走浏览器通道，aria2 通道还没接", "info");
+				return;
+			}
+			queue = queue.then(() => downloadOne(file, payload.row)).catch(() => void 0);
+		});
+		panel.addEventListener(eventName("toolbar"), (event) => {
+			const tool = event.detail?.tool;
+			if (tool === "refresh") reload();
+			if (tool === "pair") pickArchiveRoot();
+		});
+		await reload();
+		return {
+			reload,
+			stop() {
+				stopped = true;
+				panel.remove();
+			}
+		};
+	}
 	function routeKey(context) {
 		if (!context) return "none";
 		if (context.mode === "detail") return `detail:${context.domain}:${context.modId}`;
@@ -4241,13 +4464,23 @@
 	}
 	var currentPanel = null;
 	var listPanelStop = null;
+	var collectionPanel = null;
 	function mountPanelInto(dock) {
 		listPanelStop?.();
 		listPanelStop = null;
+		collectionPanel?.stop();
+		collectionPanel = null;
 		for (const child of Array.from(dock.children)) if (REPLACED_PANEL_TAGS.includes(child.tagName.toLowerCase())) child.remove();
 		currentPanel = null;
-		if (parsePageContext(location.href)?.mode === "list") {
+		const context = parsePageContext(location.href);
+		if (context?.mode === "list") {
 			listPanelStop = mountListPanel(dock).stop;
+			return;
+		}
+		if (context?.mode === "collection") {
+			mountCollectionPanel(dock).then((controller) => {
+				collectionPanel = controller;
+			}).catch(() => void 0);
 			return;
 		}
 		mountDetailPanel(dock).then((controller) => {

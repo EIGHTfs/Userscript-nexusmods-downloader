@@ -15,6 +15,7 @@ import { type SettingsDraft, type SettingsElement } from './components/settings'
 import './components/settings';
 import { type DetailController, mountDetailPanel } from './page/detail';
 import { mountListPanel } from './page/list-panel';
+import { type CollectionController, mountCollectionPanel } from './page/collection';
 import { parsePageContext } from './page/context';
 import { ROUTE_POLL_MS, routeKey } from './page/route-key';
 import { installGuardStyle } from './ui/guard-style';
@@ -164,6 +165,8 @@ function bindSettingsPanel(dock: DockElement): () => void {
 let currentPanel: DetailController | null = null;
 /** 列表页面板的收尾回调：换路由前必须先停掉旧观察器，否则它会继续扫新页面的 DOM */
 let listPanelStop: (() => void) | null = null;
+/** 合集页面板的收尾回调；它异步取清单，挂上之前可能已经换页了 */
+let collectionPanel: CollectionController | null = null;
 
 /**
  * 按页面类型挂对应面板。
@@ -174,6 +177,8 @@ let listPanelStop: (() => void) | null = null;
 function mountPanelInto(dock: DockElement): void {
   listPanelStop?.();
   listPanelStop = null;
+  collectionPanel?.stop();
+  collectionPanel = null;
   for (const child of Array.from(dock.children)) {
     if (REPLACED_PANEL_TAGS.includes(child.tagName.toLowerCase())) child.remove();
   }
@@ -184,6 +189,16 @@ function mountPanelInto(dock: DockElement): void {
   // 列表页只关心「哪些 mod 有更新」，没有文件列表可读，也不需要 aria2
   if (context?.mode === 'list') {
     listPanelStop = mountListPanel(dock).stop;
+    return;
+  }
+
+  // 合集页要的是合集清单，不是当前 mod 的文件：它连 modId 都没有
+  if (context?.mode === 'collection') {
+    void mountCollectionPanel(dock)
+      .then((controller) => {
+        collectionPanel = controller;
+      })
+      .catch(() => undefined);
     return;
   }
 

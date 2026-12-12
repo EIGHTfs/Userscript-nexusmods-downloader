@@ -38,6 +38,7 @@ export const MOD_FILES_QUERY = `query ModFiles($modId: ID!, $gameId: ID!) {
 export const COLLECTION_MODS_QUERY = `query CollectionRevisionMods($slug: String!, $domain: String) {
   collectionRevision(slug: $slug, domainName: $domain, viewAdultContent: true) {
     modCount revisionNumber totalSize
+    collection { id name slug }
     modFiles {
       optional
       fileId
@@ -196,4 +197,107 @@ export async function fetchDetailFiles(
   );
   const pictureUrl = String((modData as { mod?: { pictureUrl?: unknown } } | null)?.mod?.pictureUrl ?? '').trim();
   return { gameId, gameName, modName, viewerDownloaded, pictureUrl, files };
+}
+
+/**
+ * 合集里的一个条目。
+ *
+ * 合集锁定的是「revision 里指定的那个文件」，不是各 mod 的最新版 —— 这是合集的语义，
+ * 照它给的 fileId 下即可，不要自己去换最新文件，否则整套就不是作者验过的组合了。
+ */
+export interface CollectionFile {
+  fileId: string;
+  /** 每个文件属于不同 mod，换直链时要用它自己的 modId */
+  modId: number;
+  modName: string;
+  /** 合集里这个 mod 指定要下的那个文件的显示名，常被当作版本看待 */
+  fileName: string;
+  sizeInBytes: number;
+  /** true = 可选文件；合集默认全下，这里只用于界面标注 */
+  optional: boolean;
+}
+
+export interface CollectionDetail {
+  gameId: string;
+  gameName: string;
+  collectionName: string;
+  collectionSlug: string;
+  revisionNumber: number;
+  modCount: number;
+  totalSize: number;
+  files: CollectionFile[];
+}
+
+interface RawCollectionFile {
+  optional?: unknown;
+  fileId?: unknown;
+  file?: {
+    name?: unknown;
+    sizeInBytes?: unknown;
+    mod?: { modId?: unknown; name?: unknown; game?: { id?: unknown; name?: unknown } | null } | null;
+  } | null;
+}
+
+/**
+ * 取合集清单。
+ *
+ * 合集页的表格里只有 mod 名字与作者，连 modId 都没有（展开是客户端行为），
+ * 所以清单只能走接口；这里同时把游戏 id 一并带回来，省掉再查一次游戏。
+ */
+export async function fetchCollection(
+  transport: GqlTransport,
+  slug: string,
+  domain: string,
+): Promise<CollectionDetail> {
+  if (!slug) throw new Error('缺少合集标识');
+  const data = (await transport(
+    COLLECTION_MODS_QUERY,
+    { slug, domain },
+    'CollectionRevisionMods',
+  )) as {
+    collectionRevision?: {
+      modCount?: unknown;
+      revisionNumber?: unknown;
+      totalSize?: unknown;
+      collection?: { name?: unknown; slug?: unknown } | null;
+      modFiles?: unknown;
+    } | null;
+  } | null;
+
+  const revision = data?.collectionRevision;
+  if (!revision) throw new Error(`未找到合集：${slug}`);
+
+  const rawFiles = Array.isArray(revision.modFiles) ? (revision.modFiles as RawCollectionFile[]) : [];
+  const files: CollectionFile[] = [];
+  let gameId = '';
+  let gameName = '';
+
+  for (const raw of rawFiles) {
+    const fileId = String(raw.fileId ?? '').trim();
+    const modId = Number.parseInt(String(raw.file?.mod?.modId ?? ''), 10);
+    if (!fileId || !Number.isFinite(modId) || modId <= 0) continue;
+    gameId ||= String(raw.file?.mod?.game?.id ?? '');
+    gameName ||= String(raw.file?.mod?.game?.name ?? '');
+    files.push({
+      fileId,
+      modId,
+      modName: String(raw.file?.mod?.name ?? '').trim() || `Mod ${modId}`,
+      fileName: String(raw.file?.name ?? '').trim(),
+      sizeInBytes: Number.parseInt(String(raw.file?.sizeInBytes ?? '0'), 10) || 0,
+      optional: Boolean(raw.optional),
+    });
+  }
+
+  if (!files.length) throw new Error('合集里没有可下载的文件');
+
+  return {
+    gameId,
+    gameName,
+    collectionName: String(revision.collection?.name ?? '').trim() || slug,
+    collectionSlug: String(revision.collection?.slug ?? '').trim() || slug,
+    revisionNumber: Number.parseInt(String(revision.revisionNumber ?? '1'), 10) || 1,
+    modCount: Number.parseInt(String(revision.modCount ?? files.length), 10) || files.length,
+    totalSize: Number.parseInt(String(revision.totalSize ?? '0'), 10) || files.reduce((sum, file) => sum + file.sizeInBytes, 0),
+    files,
+  };
 }

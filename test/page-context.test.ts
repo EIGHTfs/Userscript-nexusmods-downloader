@@ -60,6 +60,26 @@ describe('页面上下文', () => {
     expect(isModDetailPage(context)).toBe(false);
   });
 
+  it('站点实际使用的两种地址都能认出来', () => {
+    // 列表页：新式路径 + 排序与翻页参数
+    expect(
+      parsePageContext('https://www.nexusmods.com/games/snowbreakcontainmentzone/mods?sort=updatedAt&page=10'),
+    ).toMatchObject({ mode: 'list', domain: 'snowbreakcontainmentzone' });
+
+    // 合集页：末尾带 /mods 标签段，合集标识在中间
+    expect(
+      parsePageContext('https://www.nexusmods.com/games/skyrimspecialedition/collections/vmsfa4/mods'),
+    ).toMatchObject({ mode: 'collection', domain: 'skyrimspecialedition', collectionSlug: 'vmsfa4' });
+  });
+
+  it('合集页不会被当成详情页或列表页', () => {
+    const context = parsePageContext(
+      'https://www.nexusmods.com/games/skyrimspecialedition/collections/vmsfa4/mods',
+    );
+    expect(context?.mode).toBe('collection');
+    expect(isModDetailPage(context)).toBe(false);
+  });
+
   it('只有详情页才需要挂面板', () => {
     expect(isModDetailPage(parsePageContext('https://www.nexusmods.com/x/mods/1'))).toBe(true);
     expect(isModDetailPage(parsePageContext('https://www.nexusmods.com/x/mods'))).toBe(false);

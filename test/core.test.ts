@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { archiveFolderPath, sanitizeFolderName } from '../src/core/archive';
+import { archiveFolderPath, collectionFolderPath, sanitizeFolderName } from '../src/core/archive';
 import { sanitizeFileName } from '../src/core/filename';
 import {
   fileNameFromUrl,
@@ -93,6 +93,22 @@ describe('归档目录', () => {
   it('游戏名缺失时只留 Mod 名一级，不塞无意义的中间层', () => {
     expect(archiveFolderPath('', 'Mod A')).toBe('Mod A');
     expect(archiveFolderPath(null, 'Mod A')).toBe('Mod A');
+  });
+
+  it('合集目录多一层「合集名 r编号」', () => {
+    expect(collectionFolderPath('Skyrim Special Edition', 'Just Body Physics', 1, 'CBBE 3BA (3BBB)')).toBe(
+      'Skyrim Special Edition/Just Body Physics r1/CBBE 3BA (3BBB)',
+    );
+  });
+
+  it('合集名缺失时退化成两级，不编一个合集目录', () => {
+    expect(collectionFolderPath('Skyrim Special Edition', '', 1, 'Mod A')).toBe('Skyrim Special Edition/Mod A');
+    expect(collectionFolderPath('', '', 1, 'Mod A')).toBe('Mod A');
+  });
+
+  it('合集编号缺失时按 r1 记，避免目录名里出现 r0 或 rNaN', () => {
+    expect(collectionFolderPath('G', 'C', 0, 'M')).toBe('G/C r1/M');
+    expect(collectionFolderPath('G', 'C', Number.NaN, 'M')).toBe('G/C r1/M');
   });
 
   it('目录名去掉点结尾，否则 Windows 建不出来', () => {

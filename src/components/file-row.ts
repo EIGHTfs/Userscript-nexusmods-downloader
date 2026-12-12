@@ -19,6 +19,8 @@ export type RowState = 'idle' | 'downloading' | 'done' | 'error';
 export interface FileRowInfo {
   name: string;
   version?: string;
+  /** 一段不带 v 前缀的说明文本（合集里放的是这个 mod 指定的文件名） */
+  note?: string;
   sizeLabel?: string;
   downloaded?: boolean;
   aria2State?: Aria2State;
@@ -137,6 +139,9 @@ ROW_TEMPLATE.innerHTML = `
     }
     /* 版本与体积之间的分隔点，避免写进文本节点 */
     .size:not(:empty)::before { content: ' · '; }
+    /* 说明文本比版本长得多（合集里是文件名），超长按容器宽度截断 */
+    .note:not(:empty) { max-width: 14em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
+    .note:not(:empty)::before { content: '· '; }
     button {
       display: inline-flex;
       align-items: center;
@@ -182,7 +187,7 @@ ROW_TEMPLATE.innerHTML = `
     </div>
 
     <div class="actions">
-      <span class="meta"><span class="version"></span><span class="size"></span></span>
+      <span class="meta"><span class="version"></span><span class="note"></span><span class="size"></span></span>
       <button class="download" type="button">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" y1="15" x2="12" y2="3" />
@@ -200,10 +205,11 @@ ROW_TEMPLATE.innerHTML = `
 `;
 
 export class FileRowElement extends HTMLElement {
-  static readonly observedAttributes = ['state', 'name', 'version', 'size', 'aria2-state', 'category'];
+  static readonly observedAttributes = ['state', 'name', 'version', 'note', 'size', 'aria2-state', 'category'];
 
   #name: HTMLElement | null = null;
   #version: HTMLElement | null = null;
+  #note: HTMLElement | null = null;
   #size: HTMLElement | null = null;
   #category: HTMLElement | null = null;
   #badge: HTMLElement | null = null;
@@ -220,6 +226,7 @@ export class FileRowElement extends HTMLElement {
     root.append(ROW_TEMPLATE.content.cloneNode(true));
     this.#name = root.querySelector('.name') as HTMLElement | null;
     this.#version = root.querySelector('.version') as HTMLElement | null;
+    this.#note = root.querySelector('.note') as HTMLElement | null;
     this.#size = root.querySelector('.size') as HTMLElement | null;
     this.#category = root.querySelector('.category') as HTMLElement | null;
     this.#badge = root.querySelector('.badge') as HTMLElement | null;
@@ -270,6 +277,7 @@ export class FileRowElement extends HTMLElement {
   setInfo(info: FileRowInfo): void {
     this.setAttribute('name', info.name);
     this.setAttribute('version', info.version ?? '');
+    this.setAttribute('note', info.note ?? '');
     this.setAttribute('size', info.sizeLabel ?? '');
     this.setAttribute('aria2-state', info.aria2State ?? 'hidden');
     if (info.category) this.setAttribute('category', info.category);
@@ -308,12 +316,14 @@ export class FileRowElement extends HTMLElement {
     const state = (this.getAttribute('state') ?? 'idle') as RowState;
     const name = this.getAttribute('name') ?? '';
     const version = this.getAttribute('version') ?? '';
+    const note = this.getAttribute('note') ?? '';
     const size = this.getAttribute('size') ?? '';
     const category = this.getAttribute('category') ?? '';
     const aria2State = (this.getAttribute('aria2-state') ?? 'hidden') as Aria2State;
 
     if (this.#name) this.#name.textContent = name;
     if (this.#version) this.#version.textContent = version ? `v${version}` : '';
+    if (this.#note) this.#note.textContent = note;
     // 体积只放数值，前面的分隔点交给 CSS，避免文本节点里混进空格
     if (this.#size) this.#size.textContent = size;
 
