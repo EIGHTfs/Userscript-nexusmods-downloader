@@ -30,6 +30,12 @@ export interface CollectionController {
   reload(): Promise<void>;
   /** 手动回填：从 aria2 已完成记录里补记「本地没记录但确实下完了」的文件 */
   backfill(): Promise<void>;
+  /** 暂停整批：浏览器当前段中断 + aria2 任务暂停 */
+  pause(): Promise<void>;
+  /** 继续整批：aria2 unpause + 被中断的那个从断点重新发起 */
+  resume(): Promise<void>;
+  /** 停止整批但不退出页面：浏览器中断 + aria2 任务移除 */
+  stopBatch(): Promise<void>;
   stop(): void;
 }
 
@@ -169,8 +175,13 @@ export async function mountCollectionPanel(
 
     try {
       for (const seed of seeds) {
+        // 暂停：停在新任务之前，不打断正在下的那个（正在下的由 control.pause 处理，
+        // 浏览器段会被中断、aria2 任务会停住但保留进度）
+        while (controller.control.isPaused() && !aborted) {
+          await new Promise((resolve) => setTimeout(resolve, 200));
+        }
         // 离开页面或点了停止就不再往后发起
-        if (aborted) {
+        if (aborted || controller.control.isStopped()) {
           controller.panel.setStatus(`已停止（已发起 ${started}/${seeds.length}）`, 'info');
           return;
         }
@@ -207,6 +218,17 @@ export async function mountCollectionPanel(
       applyCollectionHeader();
     },
     backfill: () => controller.backfill(),
-    stop: () => controller.stop(),
+    pause: () => controller.control.pause(),
+    resume: () => controller.control.resume(),
+    stopBatch: async () => {
+      aborted = true;
+      await controller.control.stop();
+    },
+    stop: () => {
+      // 换页：先停掉在跑的（浏览器段 + aria2 任务），再摘面板
+      aborted = true;
+      void controller.control.stop();
+      controller.stop();
+    },
   };
 }

@@ -111,7 +111,12 @@ export interface FilePanelDeps {
   downloadFile?: (
     directory: FileSystemDirectoryHandle,
     plan: DownloadPlan,
-    hooks: { onProgress?: (done: number, total: number) => void },
+    hooks: {
+      onProgress?: (done: number, total: number) => void;
+      onRetry?: (attempt: number, maxAttempts: number, reason: string) => void;
+      /** 中断信号：暂停/停止时要能打断正在写的这一段 */
+      signal?: AbortSignal;
+    },
   ) => Promise<DownloadResult>;
   /** aria2 发送器：默认按设置创建；测试可注入假实现 */
   aria2Sender?: Aria2SenderLike | null;
@@ -147,6 +152,19 @@ export interface FilePanelController {
    * 两个面板同时订阅，进度互相覆盖。
    */
   stop: () => void;
+  /**
+   * 批量任务的运行控制。两条通道一起管：
+   *   pause  —— 浏览器当前段中断 + aria2 任务 pause（保留队列位置）
+   *   resume —— aria2 unpause + 被中断的浏览器下载从断点重新发起
+   *   stop   —— 浏览器当前段中断 + aria2 任务 remove（终止）
+   */
+  control: {
+    pause: () => Promise<void>;
+    resume: () => Promise<void>;
+    stop: () => Promise<void>;
+    isPaused: () => boolean;
+    isStopped: () => boolean;
+  };
 }
 
 /**
@@ -585,7 +603,7 @@ export async function mountFilePanel(
       // 用取值器：aria2 发送器与连通性都是可变状态，取快照会把「后配上的」漏掉
       return { sender: aria2Sender, ready: () => aria2State === 'ready' };
     },
-    hasArchiveChannel: archiveChannel === 'fsa',
+    channel: archiveChannel,
   });
 
   /** 只有工具条「选目录」会走这里：弹一次目录选择器并落库 */
@@ -643,6 +661,19 @@ export async function mountFilePanel(
 
   const recentDownloads = new Map<string, number>();
 
+  /**
+   * 暂停 / 停止要能真的打断在跑的东西，不能只让批量循环别再发起。
+   *
+   * 两条通道分别处理：
+   *   - 浏览器通道：AbortSignal 中断当前这一段（已落盘的字节保留，续传从磁盘大小接着来）
+   *   - aria2：暂停用 `pause`（保留队列位置）、停止用 `remove`（终止任务）
+   */
+  let paused = false;
+  let stopped = false;
+  /** 当前浏览器通道正在写的文件：暂停后点继续要能把它接回来 */
+  let browserController: AbortController | null = null;
+  let interruptedFileId: string | null = null;
+
   function isTooSoon(fileId: string): boolean {
     const last = recentDownloads.get(fileId);
     return last !== undefined && Date.now() - last < REPEAT_GUARD_MS;
@@ -672,6 +703,7 @@ export async function mountFilePanel(
 
       if (target.channel === 'fsa' && target.directory) {
         panel.setStatus('正在下载…');
+        browserController = new AbortController();
         const result = await downloadFile(
           target.directory,
           {
@@ -682,6 +714,8 @@ export async function mountFilePanel(
             totalBytes: file.sizeInBytes || undefined,
           },
           {
+            // 暂停/停止靠它打断当前段：已落盘的字节不会丢，续传从磁盘大小接着来
+            signal: browserController.signal,
             onProgress: (done, total) => {
               const percent = percentOf(done, total);
               row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
@@ -693,6 +727,7 @@ export async function mountFilePanel(
             },
           },
         );
+        browserController = null;
         // 能走到这里说明通道已确认写满：0 字节与残缺都会在通道内抛错
         markDownloaded(file.fileId);
         row?.setAttribute('state', 'done');
@@ -726,11 +761,67 @@ export async function mountFilePanel(
       panel.setStatus(fallbackResult.message, 'ok');
     } catch (error) {
       // 失败后解除连点保护：用户想立刻重试不该被 30 秒挡在外面（断点还在）
-      recentDownloads.delete(file.fileId);
+      browserController = null;
       untrackTask(file.fileId);
+      // 被暂停打断不算失败：记下是哪个文件，点「继续」时把它从断点接回来
+      if (paused) {
+        interruptedFileId = file.fileId;
+        row?.setProgress(0, '已暂停');
+        panel.setStatus('已暂停：点工具条的「继续」接着下', 'info');
+        return;
+      }
+      recentDownloads.delete(file.fileId);
       row?.setAttribute('state', 'error');
       panel.setStatus(describeError(error), 'error');
     }
+  }
+
+  /** 暂停：批量循环停在新任务之前 + 浏览器当前段中断 + aria2 任务暂停 */
+  async function pauseAll(): Promise<void> {
+    paused = true;
+    browserController?.abort();
+    let pausedTasks = 0;
+    if (aria2Sender && aria2State === 'ready') {
+      for (const { gid } of aria2Tasks.values()) {
+        const ok = await aria2Sender.pause(gid).then(() => true).catch(() => false);
+        if (ok) pausedTasks += 1;
+      }
+    }
+    panel.setStatus(`已暂停（aria2 ${pausedTasks} 个任务暂停，保留队列位置）`, 'info');
+  }
+
+  /** 继续：批量循环恢复 + aria2 任务 unpause + 被中断的浏览器下载从断点重新发起 */
+  async function resumeAll(): Promise<void> {
+    paused = false;
+    if (aria2Sender && aria2State === 'ready') {
+      for (const { gid } of aria2Tasks.values()) {
+        await aria2Sender.unpause(gid).catch(() => undefined);
+      }
+    }
+    const interrupted = interruptedFileId;
+    interruptedFileId = null;
+    if (interrupted) {
+      const file = currentFiles.find((entry) => entry.fileId === interrupted);
+      if (file) void startDownload(file, panel.rowOf(interrupted));
+    }
+    panel.setStatus('已继续', 'info');
+  }
+
+  /** 停止：浏览器当前段中断 + aria2 在跑的任务移除（不只是停止轮询） */
+  async function stopAll(): Promise<void> {
+    paused = false;
+    stopped = true;
+    interruptedFileId = null;
+    browserController?.abort();
+    const entries = [...aria2Tasks.entries()];
+    aria2Tasks.clear();
+    for (const [, entry] of entries) {
+      entry.stop();
+      await aria2Sender?.remove(entry.gid).catch(() => undefined);
+    }
+    activeTasks.clear();
+    refreshTotal(true);
+    panel.setStatus(`已停止：${entries.length} 个 aria2 任务已移除`, 'info');
   }
 
   /**
@@ -1139,7 +1230,16 @@ export async function mountFilePanel(
       document.removeEventListener('visibilitychange', onVisibilityChange);
       panel.remove();
     },
+    control: {
+      pause: pauseAll,
+      resume: resumeAll,
+      stop: stopAll,
+      isPaused: () => paused,
+      isStopped: () => stopped,
+    },
     downloadFile: async (fileId: string) => {
+      // 已停止后不再发起：批量循环会退出，但行上的按钮仍可点，这里再兜一道
+      if (stopped) return;
       const file = currentFiles.find((entry) => entry.fileId === fileId);
       if (!file) return;
       // 有 aria2 就按通道走 aria2（既定顺序），否则走浏览器通道

@@ -50,18 +50,37 @@ function stubFetch(): typeof fetch {
     })) as unknown as typeof fetch;
 }
 
-function stubSender(): Aria2SenderLike & { sent: string[] } {
+function stubSender(): Aria2SenderLike & { sent: string[]; removed: string[]; paused: string[]; unpaused: string[] } {
   const sent: string[] = [];
+  const removed: string[] = [];
+  const paused: string[] = [];
+  const unpaused: string[] = [];
   const sender = {
     sent,
+    removed,
+    paused,
+    unpaused,
     send: vi.fn(async (request: { url: string }) => {
       sent.push(request.url);
       return `gid-${sent.length}`;
     }),
     watch: vi.fn(() => ({ stop: () => undefined })),
-    remove: vi.fn(async () => undefined),
+    remove: vi.fn(async (gid: string) => {
+      removed.push(gid);
+    }),
+    pause: vi.fn(async (gid: string) => {
+      paused.push(gid);
+    }),
+    unpause: vi.fn(async (gid: string) => {
+      unpaused.push(gid);
+    }),
   };
-  return sender as unknown as Aria2SenderLike & { sent: string[] };
+  return sender as unknown as Aria2SenderLike & {
+    sent: string[];
+    removed: string[];
+    paused: string[];
+    unpaused: string[];
+  };
 }
 
 function settingsOf(): Settings {
@@ -248,6 +267,72 @@ describe('详情页认领（单一 modId）', () => {
       { timeout: 5000, interval: 50 },
     );
     expect(root.querySelector('.status')?.textContent).toContain('已恢复 1 个');
+  });
+});
+
+describe('批量暂停与停止（两条通道一起管）', () => {
+  const uri = 'https://files.nexus-cdn.com/1704/500/sample-mod-500-1000-1.0-1762702023.zip';
+
+  async function mountWithSender(sender: ReturnType<typeof stubSender>) {
+    const { mountFilePanel } = await import('../src/page/file-panel');
+    const container = document.getElementById('dock') as HTMLElement;
+    const controller = await mountFilePanel(
+      container,
+      {
+        summary: () => 'Sample Mod',
+        load: async () => ({
+          gameId: '1704',
+          files: [{ fileId: '1000', name: 'Sample Mod 0', version: '1.0', sizeInBytes: 1024, uri, modId: 500 }],
+        }),
+        modIdFor: () => 500,
+        folderFor: () => 'Sample Game/Sample Mod 0',
+        backfillModId: 500,
+      },
+      {
+        gqlTransport: stubTransport(1),
+        fetchImpl: stubFetch(),
+        settings: settingsOf(),
+        aria2Sender: sender,
+        aria2Ready: true,
+        listActiveTasks: async () => [],
+      },
+    );
+    return { container, controller };
+  }
+
+  it('停止会同时移除 aria2 任务', async () => {
+    const sender = stubSender();
+    const { controller } = await mountWithSender(sender);
+    const root = (document.querySelector('nexus-dl-panel') as HTMLElement).shadowRoot as ShadowRoot;
+
+    // 先发一个任务，让面板持有 gid。
+    // 按钮在行的 shadowRoot 里，panel 的 querySelector 跨不过边界，要先进去再点
+    const row = root.querySelector('nexus-dl-file-row') as HTMLElement;
+    (row.shadowRoot?.querySelector('button.aria2') as HTMLButtonElement | null)?.click();
+    await vi.waitFor(() => expect(sender.sent.length).toBe(1), { timeout: 5000, interval: 50 });
+
+    await controller.control.stop();
+    // 关键：不只是停止轮询，还要真的把 aria2 那边终止掉
+    expect(sender.removed).toEqual(['gid-1']);
+    expect(controller.control.isStopped()).toBe(true);
+  });
+
+  it('暂停会同时暂停 aria2 任务，继续时再 unpause', async () => {
+    const sender = stubSender();
+    const { controller } = await mountWithSender(sender);
+    const root = (document.querySelector('nexus-dl-panel') as HTMLElement).shadowRoot as ShadowRoot;
+
+    const row = root.querySelector('nexus-dl-file-row') as HTMLElement;
+    (row.shadowRoot?.querySelector('button.aria2') as HTMLButtonElement | null)?.click();
+    await vi.waitFor(() => expect(sender.sent.length).toBe(1), { timeout: 5000, interval: 50 });
+
+    await controller.control.pause();
+    expect(sender.paused).toEqual(['gid-1']);
+    expect(controller.control.isPaused()).toBe(true);
+
+    await controller.control.resume();
+    expect(sender.unpaused).toEqual(['gid-1']);
+    expect(controller.control.isPaused()).toBe(false);
   });
 });
 

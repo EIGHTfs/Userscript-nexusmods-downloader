@@ -219,6 +219,21 @@ export async function removeTask(post: HttpPost, config: Aria2Config, gid: strin
   await callRpc(post, config, 'aria2.remove', [gid]);
 }
 
+/**
+ * 暂停一个任务。
+ *
+ * 与 `remove` 的区别要分清：暂停保留已下字节与队列位置，恢复后接着下；
+ * 移除是终止任务。界面上的「暂停」用这个，「停止」才用 remove。
+ */
+export async function pauseTask(post: HttpPost, config: Aria2Config, gid: string): Promise<void> {
+  await callRpc(post, config, 'aria2.pause', [gid]);
+}
+
+/** 继续一个被暂停的任务 */
+export async function unpauseTask(post: HttpPost, config: Aria2Config, gid: string): Promise<void> {
+  await callRpc(post, config, 'aria2.unpause', [gid]);
+}
+
 /** 连通性测试：返回版本号，顺手验证 token 是否正确 */
 export async function ping(post: HttpPost, config: Aria2Config): Promise<string> {
   const result = (await callRpc(post, config, 'aria2.getVersion')) as { version?: string } | null;

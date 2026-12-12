@@ -1,5 +1,5 @@
 import { type Aria2Config, type HttpPost } from './aria2-rpc';
-import { type Aria2Task, addUri, removeTask, tellStatus } from './aria2-tasks';
+import { type Aria2Task, addUri, pauseTask, removeTask, tellStatus, unpauseTask } from './aria2-tasks';
 
 /**
  * aria2 发送器：发任务 + 轮询进度，收尾动作只在这里实现一次。
@@ -27,7 +27,12 @@ export interface WatchHandle {
 export interface Aria2SenderLike {
   send: (request: SendRequest) => Promise<string>;
   watch: (gid: string, onUpdate: (task: Aria2Task) => void) => WatchHandle;
+  /** 终止任务：已下字节不保留在队列里 */
   remove: (gid: string) => Promise<void>;
+  /** 暂停：保留已下字节与队列位置，恢复后接着下 */
+  pause: (gid: string) => Promise<void>;
+  /** 继续一个被暂停的任务 */
+  unpause: (gid: string) => Promise<void>;
 }
 
 export interface SenderOptions {
@@ -96,6 +101,14 @@ export function createSender(post: HttpPost, config: Aria2Config, options: Sende
 
     async remove(gid) {
       await removeTask(post, config, gid);
+    },
+
+    async pause(gid) {
+      await pauseTask(post, config, gid);
+    },
+
+    async unpause(gid) {
+      await unpauseTask(post, config, gid);
     },
   };
 }

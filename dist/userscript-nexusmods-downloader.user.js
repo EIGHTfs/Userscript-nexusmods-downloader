@@ -859,6 +859,12 @@
 	async function removeTask(post, config, gid) {
 		await callRpc(post, config, "aria2.remove", [gid]);
 	}
+	async function pauseTask(post, config, gid) {
+		await callRpc(post, config, "aria2.pause", [gid]);
+	}
+	async function unpauseTask(post, config, gid) {
+		await callRpc(post, config, "aria2.unpause", [gid]);
+	}
 	async function ping(post, config) {
 		const result = await callRpc(post, config, "aria2.getVersion");
 		return String(result?.version ?? "unknown");
@@ -2062,6 +2068,12 @@
 			},
 			async remove(gid) {
 				await removeTask(post, config, gid);
+			},
+			async pause(gid) {
+				await pauseTask(post, config, gid);
+			},
+			async unpause(gid) {
+				await unpauseTask(post, config, gid);
 			}
 		};
 	}
@@ -3179,6 +3191,7 @@
 		return `image-${index + 1}.jpg`;
 	}
 	var BATCH_GAP_MS = 300;
+	var GM_IMAGE_GAP_MS = 400;
 	function createImageBatch(deps) {
 		const { panel, settings } = deps;
 		const sentUrls = new Set();
@@ -3191,13 +3204,17 @@
 			return Array.isArray(urls) ? urls.filter(Boolean) : [];
 		}
 		async function download() {
-			if (!deps.hasArchiveChannel) {
-				panel.setStatus("当前环境不支持归档目录，图片批量暂不可用", "error");
+			if (deps.channel === "none") {
+				panel.setStatus("当前环境既没有目录选择器也没有下载接口，图片批量不可用", "error");
 				return;
 			}
 			const urls = await collect();
 			if (!urls.length) {
 				panel.setStatus("这个页面没找到可下载的图片", "error");
+				return;
+			}
+			if (deps.channel === "gm") {
+				await downloadViaGmFolder(urls);
 				return;
 			}
 			const root = await deps.ensureDirectory();
@@ -3220,6 +3237,23 @@
 				} catch (error) {
 					panel.setStatus(`第 ${index + 1} 张失败：${error?.message ?? String(error)}`, "error");
 				}
+			}
+			panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${folder}` : "图片下载失败", saved ? "ok" : "error");
+		}
+		async function downloadViaGmFolder(urls) {
+			const folder = targetFolder();
+			let saved = 0;
+			for (let index = 0; index < urls.length; index += 1) {
+				panel.setStatus(`下载图片 ${index + 1}/${urls.length}…`);
+				const fallbackName = imageFileName(urls[index], index);
+				try {
+					const probed = await probeFileName(urls[index], fallbackName);
+					await downloadViaGm(urls[index], `${folder}/${sanitizeFileName(probed, fallbackName)}`);
+					saved += 1;
+				} catch (error) {
+					panel.setStatus(`第 ${index + 1} 张失败：${error?.message ?? String(error)}`, "error");
+				}
+				if (index < urls.length - 1) await new Promise((resolve) => setTimeout(resolve, GM_IMAGE_GAP_MS));
 			}
 			panel.setStatus(saved ? `图片已存 ${saved}/${urls.length} 张 → ${folder}` : "图片下载失败", saved ? "ok" : "error");
 		}
@@ -3756,7 +3790,7 @@
 					ready: () => aria2State === "ready"
 				};
 			},
-			hasArchiveChannel: archiveChannel === "fsa"
+			channel: archiveChannel
 		});
 		async function pickRoot() {
 			try {
@@ -3805,6 +3839,10 @@
 			};
 		}
 		const recentDownloads = new Map();
+		let paused = false;
+		let stopped = false;
+		let browserController = null;
+		let interruptedFileId = null;
 		function isTooSoon(fileId) {
 			const last = recentDownloads.get(fileId);
 			return last !== void 0 && Date.now() - last < REPEAT_GUARD_MS;
@@ -3831,12 +3869,14 @@
 				const folder = source.folderFor(file);
 				if (target.channel === "fsa" && target.directory) {
 					panel.setStatus("正在下载…");
+					browserController = new AbortController();
 					const result = await downloadFile(target.directory, {
 						url,
 						directoryPath: folder,
 						fileName,
 						totalBytes: file.sizeInBytes || void 0
 					}, {
+						signal: browserController.signal,
 						onProgress: (done, total) => {
 							const percent = percentOf(done, total);
 							row?.setProgress(percent, `${formatBytes(done)} / ${formatBytes(total)} · ${percent}%`);
@@ -3846,6 +3886,7 @@
 							panel.setStatus(`第 ${attempt}/${maxAttempts} 次重试（${reason}）`, "info");
 						}
 					});
+					browserController = null;
 					markDownloaded(file.fileId);
 					row?.setAttribute("state", "done");
 					untrackTask(file.fileId);
@@ -3871,11 +3912,53 @@
 				renderRows(currentFiles);
 				panel.setStatus(fallbackResult.message, "ok");
 			} catch (error) {
-				recentDownloads.delete(file.fileId);
+				browserController = null;
 				untrackTask(file.fileId);
+				if (paused) {
+					interruptedFileId = file.fileId;
+					row?.setProgress(0, "已暂停");
+					panel.setStatus("已暂停：点工具条的「继续」接着下", "info");
+					return;
+				}
+				recentDownloads.delete(file.fileId);
 				row?.setAttribute("state", "error");
 				panel.setStatus(describeError(error), "error");
 			}
+		}
+		async function pauseAll() {
+			paused = true;
+			browserController?.abort();
+			let pausedTasks = 0;
+			if (aria2Sender && aria2State === "ready") {
+				for (const { gid } of aria2Tasks.values()) if (await aria2Sender.pause(gid).then(() => true).catch(() => false)) pausedTasks += 1;
+			}
+			panel.setStatus(`已暂停（aria2 ${pausedTasks} 个任务暂停，保留队列位置）`, "info");
+		}
+		async function resumeAll() {
+			paused = false;
+			if (aria2Sender && aria2State === "ready") for (const { gid } of aria2Tasks.values()) await aria2Sender.unpause(gid).catch(() => void 0);
+			const interrupted = interruptedFileId;
+			interruptedFileId = null;
+			if (interrupted) {
+				const file = currentFiles.find((entry) => entry.fileId === interrupted);
+				if (file) startDownload(file, panel.rowOf(interrupted));
+			}
+			panel.setStatus("已继续", "info");
+		}
+		async function stopAll() {
+			paused = false;
+			stopped = true;
+			interruptedFileId = null;
+			browserController?.abort();
+			const entries = [...aria2Tasks.entries()];
+			aria2Tasks.clear();
+			for (const [, entry] of entries) {
+				entry.stop();
+				await aria2Sender?.remove(entry.gid).catch(() => void 0);
+			}
+			activeTasks.clear();
+			refreshTotal(true);
+			panel.setStatus(`已停止：${entries.length} 个 aria2 任务已移除`, "info");
 		}
 		function onAria2Update(file, row, task) {
 			if (task.status === "complete") {
@@ -4186,7 +4269,15 @@
 				document.removeEventListener("visibilitychange", onVisibilityChange);
 				panel.remove();
 			},
+			control: {
+				pause: pauseAll,
+				resume: resumeAll,
+				stop: stopAll,
+				isPaused: () => paused,
+				isStopped: () => stopped
+			},
 			downloadFile: async (fileId) => {
+				if (stopped) return;
 				const file = currentFiles.find((entry) => entry.fileId === fileId);
 				if (!file) return;
 				if (aria2Sender && aria2State === "ready") await startAria2Task(file, panel.rowOf(fileId));
@@ -4658,7 +4749,8 @@
 			let failures = 0;
 			try {
 				for (const seed of seeds) {
-					if (aborted) {
+					while (controller.control.isPaused() && !aborted) await new Promise((resolve) => setTimeout(resolve, 200));
+					if (aborted || controller.control.isStopped()) {
 						controller.panel.setStatus(`已停止（已发起 ${started}/${seeds.length}）`, "info");
 						return;
 					}
@@ -4687,7 +4779,17 @@
 				applyCollectionHeader();
 			},
 			backfill: () => controller.backfill(),
-			stop: () => controller.stop()
+			pause: () => controller.control.pause(),
+			resume: () => controller.control.resume(),
+			stopBatch: async () => {
+				aborted = true;
+				await controller.control.stop();
+			},
+			stop: () => {
+				aborted = true;
+				controller.control.stop();
+				controller.stop();
+			}
 		};
 	}
 	function routeKey(context) {
