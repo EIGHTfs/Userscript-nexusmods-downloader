@@ -856,6 +856,14 @@
 		const result = await callRpc(post, config, "aria2.tellActive", [TASK_KEYS]);
 		return (Array.isArray(result) ? result : []).map(parseTask).filter((task) => task !== null);
 	}
+	async function listPaused(post, config, limit = 100) {
+		const result = await callRpc(post, config, "aria2.tellPaused", [
+			0,
+			limit,
+			TASK_KEYS
+		]);
+		return (Array.isArray(result) ? result : []).map(parseTask).filter((task) => task !== null);
+	}
 	async function removeTask(post, config, gid) {
 		await callRpc(post, config, "aria2.remove", [gid]);
 	}
@@ -2436,6 +2444,18 @@
         </svg>
         <span>aria2</span>
       </button>
+      <button class="pause" type="button" title="暂停这一行的任务" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="9" y1="5" x2="9" y2="19" /><line x1="15" y1="5" x2="15" y2="19" />
+        </svg>
+        <span>暂停</span>
+      </button>
+      <button class="stop" type="button" title="停止这一行的任务" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="6" y="6" width="12" height="12" rx="1" />
+        </svg>
+        <span>停止</span>
+      </button>
     </div>
   </div>
 `;
@@ -2447,7 +2467,8 @@
 			"note",
 			"size",
 			"aria2-state",
-			"category"
+			"category",
+			"paused"
 		];
 		#name = null;
 		#version = null;
@@ -2461,6 +2482,8 @@
 		#download = null;
 		#downloadLabel = null;
 		#aria2 = null;
+		#pause = null;
+		#stop = null;
 		constructor() {
 			super();
 			const root = this.attachShadow({ mode: "open" });
@@ -2477,6 +2500,8 @@
 			this.#download = root.querySelector("button.download");
 			this.#downloadLabel = root.querySelector(".download-label");
 			this.#aria2 = root.querySelector("button.aria2");
+			this.#pause = root.querySelector("button.pause");
+			this.#stop = root.querySelector("button.stop");
 		}
 		#handleDownload = () => {
 			this.dispatchEvent(new CustomEvent(eventName("file-download"), {
@@ -2498,14 +2523,38 @@
 				}
 			}));
 		};
+		#handlePause = () => {
+			this.dispatchEvent(new CustomEvent(eventName("file-download"), {
+				bubbles: true,
+				composed: true,
+				detail: {
+					channel: "pause",
+					row: this
+				}
+			}));
+		};
+		#handleStop = () => {
+			this.dispatchEvent(new CustomEvent(eventName("file-download"), {
+				bubbles: true,
+				composed: true,
+				detail: {
+					channel: "stop",
+					row: this
+				}
+			}));
+		};
 		connectedCallback() {
 			this.#download?.addEventListener("click", this.#handleDownload);
 			this.#aria2?.addEventListener("click", this.#handleAria2);
+			this.#pause?.addEventListener("click", this.#handlePause);
+			this.#stop?.addEventListener("click", this.#handleStop);
 			this.#render();
 		}
 		disconnectedCallback() {
 			this.#download?.removeEventListener("click", this.#handleDownload);
 			this.#aria2?.removeEventListener("click", this.#handleAria2);
+			this.#pause?.removeEventListener("click", this.#handlePause);
+			this.#stop?.removeEventListener("click", this.#handleStop);
 		}
 		attributeChangedCallback() {
 			this.#render();
@@ -2560,6 +2609,14 @@
 				this.#aria2.disabled = aria2State !== "ready" || state === "downloading";
 				this.#aria2.title = aria2State === "offline" ? "aria2 连不上：请检查设置里的地址与 token" : "";
 			}
+			const running = state === "downloading";
+			const isPaused = this.hasAttribute("paused");
+			if (this.#pause) {
+				this.#pause.hidden = !running;
+				const label = this.#pause.querySelector("span");
+				if (label) label.textContent = isPaused ? "继续" : "暂停";
+			}
+			if (this.#stop) this.#stop.hidden = !running;
 		}
 	};
 	if (!customElements.get(tag("file-row"))) customElements.define(tag("file-row"), FileRowElement);
@@ -3842,7 +3899,9 @@
 		let paused = false;
 		let stopped = false;
 		let browserController = null;
+		let downloadingFileId = null;
 		let interruptedFileId = null;
+		let singleInterrupt = null;
 		function isTooSoon(fileId) {
 			const last = recentDownloads.get(fileId);
 			return last !== void 0 && Date.now() - last < REPEAT_GUARD_MS;
@@ -3870,6 +3929,7 @@
 				if (target.channel === "fsa" && target.directory) {
 					panel.setStatus("正在下载…");
 					browserController = new AbortController();
+					downloadingFileId = file.fileId;
 					const result = await downloadFile(target.directory, {
 						url,
 						directoryPath: folder,
@@ -3887,6 +3947,7 @@
 						}
 					});
 					browserController = null;
+					downloadingFileId = null;
 					markDownloaded(file.fileId);
 					row?.setAttribute("state", "done");
 					untrackTask(file.fileId);
@@ -3913,17 +3974,73 @@
 				panel.setStatus(fallbackResult.message, "ok");
 			} catch (error) {
 				browserController = null;
+				downloadingFileId = null;
 				untrackTask(file.fileId);
-				if (paused) {
-					interruptedFileId = file.fileId;
-					row?.setProgress(0, "已暂停");
-					panel.setStatus("已暂停：点工具条的「继续」接着下", "info");
+				if (singleInterrupt && interruptedFileId === file.fileId) {
+					const reason = singleInterrupt;
+					singleInterrupt = null;
+					interruptedFileId = null;
+					row?.setAttribute("state", "idle");
+					row?.setProgress(0, reason === "pause" ? "已暂停" : "已停止");
+					panel.setStatus(reason === "pause" ? "已暂停这一行：点「一键下载」可从断点续" : "已停止这一行", "info");
+					return;
+				}
+				if (paused || stopped) {
+					interruptedFileId = paused ? file.fileId : null;
+					row?.setAttribute("state", "idle");
+					row?.setProgress(0, paused ? "已暂停" : "已停止");
+					panel.setStatus(paused ? "已暂停这一行：点「一键下载」可从断点续" : "已停止这一行", "info");
 					return;
 				}
 				recentDownloads.delete(file.fileId);
 				row?.setAttribute("state", "error");
 				panel.setStatus(describeError(error), "error");
 			}
+		}
+		async function resumeOne(fileId) {
+			const entry = aria2Tasks.get(fileId);
+			if (!entry || !aria2Sender) {
+				panel.setStatus("这一行没有可继续的任务", "info");
+				return;
+			}
+			const ok = await aria2Sender.unpause(entry.gid).then(() => true).catch(() => false);
+			if (ok) panel.rowOf(fileId)?.removeAttribute("paused");
+			panel.setStatus(ok ? `已继续（gid ${entry.gid}）` : "继续失败：aria2 拒绝了请求", ok ? "info" : "error");
+		}
+		async function pauseOne(fileId) {
+			const entry = aria2Tasks.get(fileId);
+			if (entry && aria2Sender) {
+				const ok = await aria2Sender.pause(entry.gid).then(() => true).catch(() => false);
+				panel.setStatus(ok ? `已暂停（gid ${entry.gid}）` : "暂停失败：aria2 拒绝了请求", ok ? "info" : "error");
+				return;
+			}
+			if (browserController && downloadingFileId === fileId) {
+				singleInterrupt = "pause";
+				interruptedFileId = fileId;
+				browserController.abort();
+				return;
+			}
+			panel.setStatus("这一行现在没有在跑的任务", "info");
+		}
+		async function stopOne(fileId) {
+			const entry = aria2Tasks.get(fileId);
+			if (entry) {
+				entry.stop();
+				aria2Tasks.delete(fileId);
+				await aria2Sender?.remove(entry.gid).catch(() => void 0);
+				untrackTask(fileId);
+				const row = panel.rowOf(fileId);
+				row?.setAttribute("state", "idle");
+				row?.setProgress(0, "已停止");
+				panel.setStatus("已停止，并移除了 aria2 任务", "info");
+				return;
+			}
+			if (browserController && downloadingFileId === fileId) {
+				singleInterrupt = "stop";
+				browserController.abort();
+				return;
+			}
+			panel.setStatus("这一行现在没有在跑的任务", "info");
 		}
 		async function pauseAll() {
 			paused = true;
@@ -3961,6 +4078,7 @@
 			panel.setStatus(`已停止：${entries.length} 个 aria2 任务已移除`, "info");
 		}
 		function onAria2Update(file, row, task) {
+			row?.toggleAttribute("paused", task.status === "paused");
 			if (task.status === "complete") {
 				finishAria2(file, row, {
 					ok: true,
@@ -4046,10 +4164,15 @@
 			if (!aria2Sender || !settings.aria2Url || aria2State !== "ready") return;
 			let tasks = [];
 			try {
-				tasks = deps.listActiveTasks ? await deps.listActiveTasks() : await listActive(createGmPost(), {
-					url: settings.aria2Url,
-					token: settings.aria2Token
-				});
+				if (deps.listActiveTasks) tasks = await deps.listActiveTasks();
+				else {
+					const config = {
+						url: settings.aria2Url,
+						token: settings.aria2Token
+					};
+					const [active, paused] = await Promise.all([listActive(createGmPost(), config), listPaused(createGmPost(), config).catch(() => [])]);
+					tasks = [...active, ...paused];
+				}
 			} catch {
 				return;
 			}
@@ -4227,6 +4350,14 @@
 			const file = currentFiles.find((entry) => entry.fileId === payload?.fileId);
 			if (!file) return;
 			const row = panel.rowOf(file.fileId);
+			if (payload.channel === "pause") {
+				panel.rowOf(file.fileId)?.hasAttribute("paused") ? resumeOne(file.fileId) : pauseOne(file.fileId);
+				return;
+			}
+			if (payload.channel === "stop") {
+				stopOne(file.fileId);
+				return;
+			}
 			if (payload.channel === "aria2") {
 				startAria2Task(file, row);
 				return;

@@ -203,6 +203,19 @@ export async function listActive(post: HttpPost, config: Aria2Config): Promise<A
 }
 
 /**
+ * 取被暂停的任务。
+ *
+ * 必须单列一个接口：`tellActive` **不返回** paused 状态的任务。
+ * 不查这个，用户暂停后一刷新页面，那些任务就从界面上消失了 ——
+ * 连「继续」都没得点，只能去 aria2 那边手动恢复。
+ */
+export async function listPaused(post: HttpPost, config: Aria2Config, limit = 100): Promise<Aria2Task[]> {
+  const result = await callRpc(post, config, 'aria2.tellPaused', [0, limit, TASK_KEYS]);
+  const list = Array.isArray(result) ? result : [];
+  return list.map(parseTask).filter((task): task is Aria2Task => task !== null);
+}
+
+/**
  * 取最近结束的一批任务。
  *
  * offset 用负数：实测 tellStopped(0, 20) 拿到的是**最老**的 20 条，

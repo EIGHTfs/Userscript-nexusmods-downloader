@@ -33,7 +33,13 @@ export type ToolAction = 'refresh' | 'images' | 'images-aria2' | 'pair' | 'downl
 /** 面板对外抛出的事件载荷 */
 export interface PanelDownloadDetail {
   fileId: string;
-  channel: 'browser' | 'aria2';
+  /**
+   * 行内按钮的意图。
+   *   browser / aria2 —— 发起下载
+   *   pause —— 暂停这一行对应的任务（浏览器通道中断当前段 / aria2 任务暂停）
+   *   stop  —— 停止这一行对应的任务（浏览器通道中断 / aria2 任务移除）
+   */
+  channel: 'browser' | 'aria2' | 'pause' | 'stop';
   row?: FileRowElement;
 }
 

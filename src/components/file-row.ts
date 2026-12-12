@@ -200,12 +200,24 @@ ROW_TEMPLATE.innerHTML = `
         </svg>
         <span>aria2</span>
       </button>
+      <button class="pause" type="button" title="暂停这一行的任务" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="9" y1="5" x2="9" y2="19" /><line x1="15" y1="5" x2="15" y2="19" />
+        </svg>
+        <span>暂停</span>
+      </button>
+      <button class="stop" type="button" title="停止这一行的任务" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="6" y="6" width="12" height="12" rx="1" />
+        </svg>
+        <span>停止</span>
+      </button>
     </div>
   </div>
 `;
 
 export class FileRowElement extends HTMLElement {
-  static readonly observedAttributes = ['state', 'name', 'version', 'note', 'size', 'aria2-state', 'category'];
+  static readonly observedAttributes = ['state', 'name', 'version', 'note', 'size', 'aria2-state', 'category', 'paused'];
 
   #name: HTMLElement | null = null;
   #version: HTMLElement | null = null;
@@ -219,6 +231,8 @@ export class FileRowElement extends HTMLElement {
   #download: HTMLButtonElement | null = null;
   #downloadLabel: HTMLElement | null = null;
   #aria2: HTMLButtonElement | null = null;
+  #pause: HTMLButtonElement | null = null;
+  #stop: HTMLButtonElement | null = null;
 
   constructor() {
     super();
@@ -236,6 +250,8 @@ export class FileRowElement extends HTMLElement {
     this.#download = root.querySelector('button.download') as HTMLButtonElement | null;
     this.#downloadLabel = root.querySelector('.download-label') as HTMLElement | null;
     this.#aria2 = root.querySelector('button.aria2') as HTMLButtonElement | null;
+    this.#pause = root.querySelector('button.pause') as HTMLButtonElement | null;
+    this.#stop = root.querySelector('button.stop') as HTMLButtonElement | null;
   }
 
   #handleDownload = (): void => {
@@ -258,15 +274,40 @@ export class FileRowElement extends HTMLElement {
     );
   };
 
+  /** 暂停/停止只作用于这一行对应的任务，与发起下载走同一条上报路径 */
+  #handlePause = (): void => {
+    this.dispatchEvent(
+      new CustomEvent(eventName('file-download'), {
+        bubbles: true,
+        composed: true,
+        detail: { channel: 'pause', row: this },
+      }),
+    );
+  };
+
+  #handleStop = (): void => {
+    this.dispatchEvent(
+      new CustomEvent(eventName('file-download'), {
+        bubbles: true,
+        composed: true,
+        detail: { channel: 'stop', row: this },
+      }),
+    );
+  };
+
   connectedCallback(): void {
     this.#download?.addEventListener('click', this.#handleDownload);
     this.#aria2?.addEventListener('click', this.#handleAria2);
+    this.#pause?.addEventListener('click', this.#handlePause);
+    this.#stop?.addEventListener('click', this.#handleStop);
     this.#render();
   }
 
   disconnectedCallback(): void {
     this.#download?.removeEventListener('click', this.#handleDownload);
     this.#aria2?.removeEventListener('click', this.#handleAria2);
+    this.#pause?.removeEventListener('click', this.#handlePause);
+    this.#stop?.removeEventListener('click', this.#handleStop);
   }
 
   attributeChangedCallback(): void {
@@ -352,6 +393,17 @@ export class FileRowElement extends HTMLElement {
       this.#aria2.disabled = aria2State !== 'ready' || state === 'downloading';
       this.#aria2.title = aria2State === 'offline' ? 'aria2 连不上：请检查设置里的地址与 token' : '';
     }
+
+    // 暂停/停止只在「这一行真的在跑」时出现：没在下的行给这两个按钮没有意义。
+    // 暂停后行仍是 downloading（进度定格），按钮文案切成「继续」，否则用户没有恢复入口
+    const running = state === 'downloading';
+    const isPaused = this.hasAttribute('paused');
+    if (this.#pause) {
+      this.#pause.hidden = !running;
+      const label = this.#pause.querySelector('span');
+      if (label) label.textContent = isPaused ? '继续' : '暂停';
+    }
+    if (this.#stop) this.#stop.hidden = !running;
   }
 }
 

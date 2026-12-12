@@ -336,6 +336,52 @@ describe('批量暂停与停止（两条通道一起管）', () => {
   });
 });
 
+describe('暂停状态刷新后仍能取回', () => {
+  it('被暂停的任务认领回来，并显示「继续」而不是「暂停」', async () => {
+    const uri = 'https://files.nexus-cdn.com/1704/500/sample-mod-500-1000-1.0-1762702023.zip';
+    const pausedTask = {
+      gid: 'gid-paused',
+      status: 'paused',
+      completedLength: 512,
+      totalLength: 1024,
+      downloadSpeed: 0,
+      errorMessage: '',
+      dir: '/downloads',
+      files: [{ index: '1', path: '/x', length: '1024', completedLength: '512', selected: 'true', uri }],
+    } as unknown as Aria2Task;
+
+    const { mountFilePanel } = await import('../src/page/file-panel');
+    const container = document.getElementById('dock') as HTMLElement;
+    await mountFilePanel(
+      container,
+      {
+        summary: () => 'Sample Mod',
+        load: async () => ({
+          gameId: '1704',
+          files: [{ fileId: '1000', name: 'Sample Mod 0', version: '1.0', sizeInBytes: 1024, uri, modId: 500 }],
+        }),
+        modIdFor: () => 500,
+        folderFor: () => 'Sample Game/Sample Mod 0',
+        backfillModId: 500,
+      },
+      {
+        gqlTransport: stubTransport(1),
+        fetchImpl: stubFetch(),
+        settings: settingsOf(),
+        aria2Sender: stubSender(),
+        aria2Ready: true,
+        listActiveTasks: async () => [pausedTask],
+      },
+    );
+
+    const root = (document.querySelector('nexus-dl-panel') as HTMLElement).shadowRoot as ShadowRoot;
+    const row = root.querySelector('nexus-dl-file-row') as HTMLElement;
+    // 暂停的任务不算「在跑」，但必须能被认领回来并给出恢复入口
+    await vi.waitFor(() => expect(row.hasAttribute('paused')).toBe(true), { timeout: 5000, interval: 50 });
+    expect(row.shadowRoot?.querySelector('button.pause span')?.textContent).toBe('继续');
+  });
+});
+
 describe('切后台回来能继续恢复订阅', () => {
   it('页面回到前台时重新认领在跑的任务', async () => {
     const uri = 'https://files.nexus-cdn.com/1704/500/sample-mod-500-1000-1.0-1762702023.zip';
