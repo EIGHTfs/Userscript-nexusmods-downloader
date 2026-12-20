@@ -107,7 +107,7 @@ function normalizeDraft(draft: SettingsDraft): SettingsDraft {
  * 设置面板不在其中：它被摘掉后 mapSettingsPanel 里的引用就成了游离节点，
  * 再点设置只会改一个已经不在文档里的元素，界面毫无反应。
  */
-const REPLACED_PANEL_TAGS = [tag('panel'), tag('update-panel')];
+const REPLACED_PANEL_TAGS = [tag('panel'), tag('list-filter-panel')];
 
 /**
  * 设置与文件列表复用同一块位置：打开设置时先把列表藏起来，关掉再放回去。

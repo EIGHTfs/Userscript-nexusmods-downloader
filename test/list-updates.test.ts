@@ -1,6 +1,12 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { scanModTiles, signatureOf, watchListUpdates } from '../src/page/list-updates';
+import {
+  type ListFilter,
+  filterItems,
+  scanModTiles,
+  signatureOf,
+  watchModTiles,
+} from '../src/page/list-updates';
 import { gameNameFromTitle } from '../src/page/list-panel';
 
 /**
@@ -11,15 +17,15 @@ import { gameNameFromTitle } from '../src/page/list-panel';
  *   <div class="group/mod-tile …" data-e2eid="mod-tile">
  *     <a data-e2eid="mod-tile-title" href="https://www.nexusmods.com/<domain>/mods/906">标题</a>
  *     <p data-e2eid="mod-tile-updated"><span><time datetime="2025-11-06T09:55:03.000Z">1 year ago</time></span></p>
- *     <p data-e2eid="mod-tile-uploaded"><span><time datetime="2024-05-04T20:13:29.000Z">05 May 2024</time></span></p>
- *     <span class="sr-only">Updated since last downloaded </span>
  *     <span data-e2eid="mod-tile-update-available">Update available</span>
  *     <p data-e2eid="mod-tile-downloaded"><span class="sr-only">Downloaded </span></p>
+ *     <span class="text-body-sm text-danger-strong"><span>Adult</span></span>
  *   </div>
  *
- * 这里钉住两件事：
- *   ① 「有更新」只认站点标记，不拿时间自己比 —— 站点已经算好了自上次下载以来的变化
- *   ② 更新时间只认 datetime 属性：元素文本是相对时间，且实测与 datetime 并不对应
+ * 钉住三件事：
+ *   ① 三个标记都只认站点 DOM，不自己拿时间比或猜
+ *   ② 更新时间只认 datetime 属性：元素文本是相对时间，实测与 datetime 不对应
+ *   ③ 扫描记录全部卡片，筛选留给面板层做
  */
 
 interface TileSpec {
@@ -29,28 +35,25 @@ interface TileSpec {
   updatedText?: string;
   updateAvailable?: boolean;
   downloaded?: boolean;
+  adult?: boolean;
 }
 
 function tile(spec: TileSpec): string {
   const updateBlock = spec.updateAvailable
-    ? `<div class="absolute top-2.5 left-2.5 z-10 rounded bg-neutral-50 px-1.5 py-1 shadow-md"><span>
-         <p class="text-body-sm flex items-center gap-x-1">
-           <span class="sr-only">Updated since last downloaded </span>
-           <span data-e2eid="mod-tile-update-available">Update available</span>
-         </p>
-       </span></div>`
-    : '';
-  const downloadedBlock = spec.downloaded
-    ? `<p class="text-title-sm"><span class="sr-only">Downloaded </span></p>`
+    ? `<div class="absolute top-2.5 left-2.5"><span data-e2eid="mod-tile-update-available">Update available</span></div>`
     : '';
   const downloadedMarker = spec.downloaded
     ? `<p data-e2eid="mod-tile-downloaded"><span class="sr-only">Downloaded </span></p>`
+    : '';
+  // Adult 在真实站点是红字 span（class 含 text-danger-strong）
+  const adultBlock = spec.adult
+    ? `<span class="text-body-sm text-danger-strong"><span>Adult</span></span>`
     : '';
 
   return `<div class="group/mod-tile flex min-h-108 flex-col rounded bg-surface-mid" data-e2eid="mod-tile">
     <div class="relative">
       <a href="https://www.nexusmods.com/samplegame/mods/${spec.modId}"><div class="group/image flex aspect-video"></div></a>
-      ${updateBlock}${downloadedBlock}
+      ${updateBlock}
     </div>
     <div class="flex grow flex-col px-3 pt-3 pb-5">
       <div class="space-y-1.5 pb-2">
@@ -58,6 +61,7 @@ function tile(spec: TileSpec): string {
       </div>
       <div class="flex flex-col space-y-0.5 py-2">
         <a class="nxm-link" data-e2eid="mod-tile-category" href="https://www.nexusmods.com/games/samplegame/mods?categoryName=Outfits">Outfits</a>
+        ${adultBlock}
       </div>
       <div class="flex flex-col gap-x-4 gap-y-1 py-2">
         <p class="text-body-sm" data-e2eid="mod-tile-updated"><span><time datetime="${spec.updatedAt}">${spec.updatedText ?? '1 year ago'}</time></span></p>
@@ -77,16 +81,26 @@ beforeEach(() => {
 });
 
 describe('卡片扫描', () => {
-  it('只把站点标记了「有更新」的卡片算进更新列表', () => {
+  it('记录全部卡片与四个维度的数量', () => {
     renderTiles([
-      { modId: 159, title: 'Sample Updated Outfit', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
-      { modId: 906, title: 'Sample Downloaded Armor', updatedAt: '2024-05-04T20:13:29.000Z', downloaded: true },
+      { modId: 159, title: 'Updated Adult Downloaded', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true, downloaded: true, adult: true },
+      { modId: 906, title: 'Plain', updatedAt: '2024-05-04T20:13:29.000Z' },
     ]);
 
     const result = scanModTiles();
     expect(result.total).toBe(2);
-    expect(result.downloaded).toBe(1);
-    expect(result.updates.map((item) => item.modId)).toEqual([159]);
+    expect(result.items).toHaveLength(2);
+    expect(result.counts).toEqual({
+      downloaded: 1,
+      notDownloaded: 1,
+      updateAvailable: 1,
+      adult: 1,
+    });
+    const first = result.items[0];
+    expect(first.updateAvailable).toBe(true);
+    expect(first.downloaded).toBe(true);
+    expect(first.adult).toBe(true);
+    expect(result.items[1].adult).toBe(false);
   });
 
   it('更新时间取 datetime 属性，不取元素文本', () => {
@@ -100,24 +114,18 @@ describe('卡片扫描', () => {
       },
     ]);
 
-    const [update] = scanModTiles().updates;
-    expect(update.updatedAt).toBe('2025-11-06T09:55:03.000Z');
-    expect(update.updatedAt).not.toBe('1 year ago');
+    const [item] = scanModTiles().items;
+    expect(item.updatedAt).toBe('2025-11-06T09:55:03.000Z');
+    expect(item.updatedAt).not.toBe('1 year ago');
   });
 
-  it('多个更新按更新时间从新到旧排，缺时间的排最后', () => {
+  it('有更新的排前面；同为有更新时按时间从新到旧，缺时间排最后', () => {
     renderTiles([
-      { modId: 1204, title: 'Older', updatedAt: '2024-01-02T00:00:00.000Z', updateAvailable: true },
-      { modId: 159, title: 'Newest', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
+      { modId: 1204, title: 'Older Update', updatedAt: '2024-01-02T00:00:00.000Z', updateAvailable: true },
+      { modId: 159, title: 'Newest Update', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
+      { modId: 906, title: 'Plain Latest', updatedAt: '2026-01-01T00:00:00.000Z' },
     ]);
-    document.body.insertAdjacentHTML('beforeend', tile({
-      modId: 77,
-      title: 'No Time',
-      updatedAt: '',
-      updateAvailable: true,
-    }));
-
-    expect(scanModTiles().updates.map((item) => item.modId)).toEqual([159, 1204, 77]);
+    expect(scanModTiles().items.map((item) => item.modId)).toEqual([159, 1204, 906]);
   });
 
   it('标题、分类、跳转地址都按卡片取', () => {
@@ -125,47 +133,81 @@ describe('卡片扫描', () => {
       { modId: 159, title: 'Sample Updated Outfit', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
     ]);
 
-    const [update] = scanModTiles().updates;
-    expect(update.title).toBe('Sample Updated Outfit');
-    expect(update.category).toBe('Outfits');
-    expect(update.url).toBe('https://www.nexusmods.com/samplegame/mods/159');
+    const [item] = scanModTiles().items;
+    expect(item.title).toBe('Sample Updated Outfit');
+    expect(item.category).toBe('Outfits');
+    expect(item.url).toBe('https://www.nexusmods.com/samplegame/mods/159');
   });
 
-  it('判不出 modId 的卡片不计入更新，但仍算进卡片总数', () => {
+  it('判不出 modId 的卡片不计入 items，但仍算进卡片总数', () => {
     document.body.innerHTML = `<div class="mods-grid">
       <div data-e2eid="mod-tile">
-        <span data-e2eid="mod-tile-update-available">Update available</span>
         <a data-e2eid="mod-tile-title" href="">没有链接的标题</a>
       </div>
     </div>`;
 
     const result = scanModTiles();
     expect(result.total).toBe(1);
-    expect(result.updates).toEqual([]);
+    expect(result.items).toEqual([]);
   });
 
   it('页面上没有卡片时返回空结果而不是抛错', () => {
     document.body.innerHTML = '<div class="mods-grid"></div>';
-    expect(scanModTiles()).toEqual({ total: 0, downloaded: 0, updates: [] });
+    const result = scanModTiles();
+    expect(result.total).toBe(0);
+    expect(result.items).toEqual([]);
+    expect(result.counts).toEqual({ downloaded: 0, notDownloaded: 0, updateAvailable: 0, adult: 0 });
+  });
+});
+
+describe('筛选（多选 = 并集）', () => {
+  const specs: TileSpec[] = [
+    { modId: 1, title: 'A', updatedAt: '2025-01-01', downloaded: true, adult: true },
+    { modId: 2, title: 'B', updatedAt: '2025-01-02', updateAvailable: true, adult: true },
+    { modId: 3, title: 'C', updatedAt: '2025-01-03', downloaded: true },
+  ];
+
+  function ids(active: ListFilter[]): number[] {
+    return filterItems(scanModTiles().items, new Set(active))
+      .map((item) => item.modId)
+      .sort((left, right) => left - right);
+  }
+
+  beforeEach(() => renderTiles(specs));
+
+  it('单个筛选只返回命中的卡片', () => {
+    expect(ids(['downloaded'])).toEqual([1, 3]);
+    expect(ids(['notDownloaded'])).toEqual([2]);
+    expect(ids(['updateAvailable'])).toEqual([2]);
+    expect(ids(['adult'])).toEqual([1, 2]);
+  });
+
+  it('多选取并集', () => {
+    expect(ids(['notDownloaded', 'adult'])).toEqual([1, 2]);
+    expect(ids(['updateAvailable', 'downloaded'])).toEqual([1, 2, 3]);
+  });
+
+  it('一个都不选就显示全部', () => {
+    expect(ids([])).toEqual([1, 2, 3]);
   });
 });
 
 describe('结果指纹', () => {
-  it('卡片数量、已下载数、更新项任一变化都换指纹', () => {
+  it('任一维度数量变化都换指纹', () => {
     renderTiles([
-      { modId: 159, title: 'Sample Updated Outfit', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
+      { modId: 159, title: 'Sample', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
     ]);
     const before = signatureOf(scanModTiles());
 
     renderTiles([
-      { modId: 159, title: 'Sample Updated Outfit', updatedAt: '2025-12-01T00:00:00.000Z', updateAvailable: true },
+      { modId: 159, title: 'Sample', updatedAt: '2025-11-06T09:55:03.000Z', downloaded: true },
     ]);
     expect(signatureOf(scanModTiles())).not.toBe(before);
   });
 
   it('同样的卡片重复扫描指纹相同', () => {
     renderTiles([
-      { modId: 159, title: 'Sample Updated Outfit', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
+      { modId: 159, title: 'Sample', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
     ]);
     expect(signatureOf(scanModTiles())).toBe(signatureOf(scanModTiles()));
   });
@@ -175,17 +217,16 @@ describe('持续观察', () => {
   it('首次立即回调一次，DOM 变化后再回调', async () => {
     vi.useFakeTimers();
     renderTiles([
-      { modId: 159, title: 'Sample Updated Outfit', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
+      { modId: 159, title: 'Sample', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true },
     ]);
 
     const seen: number[] = [];
-    const stop = watchListUpdates((result) => seen.push(result.total));
+    const stop = watchModTiles((result) => seen.push(result.total));
     expect(seen).toEqual([1]);
 
-    // 新卡片进来：should 触发一次重扫
     document.body.insertAdjacentHTML(
       'beforeend',
-      tile({ modId: 906, title: 'Sample Downloaded Armor', updatedAt: '2024-05-04T20:13:29.000Z', downloaded: true }),
+      tile({ modId: 906, title: 'Another', updatedAt: '2024-05-04T20:13:29.000Z', downloaded: true }),
     );
     await vi.advanceTimersByTimeAsync(400);
     expect(seen).toEqual([1, 2]);
@@ -199,12 +240,12 @@ describe('持续观察', () => {
     renderTiles([]);
 
     const seen: number[] = [];
-    const stop = watchListUpdates((result) => seen.push(result.total));
+    const stop = watchModTiles((result) => seen.push(result.total));
     stop();
 
     document.body.insertAdjacentHTML(
       'beforeend',
-      tile({ modId: 159, title: 'Late Tile', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true }),
+      tile({ modId: 159, title: 'Late', updatedAt: '2025-11-06T09:55:03.000Z', updateAvailable: true }),
     );
     await vi.advanceTimersByTimeAsync(400);
     expect(seen).toEqual([0]);

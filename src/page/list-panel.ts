@@ -6,8 +6,8 @@
  */
 
 import { tag } from '../core/brand';
-import { UpdatePanelElement } from '../components/update-panel';
-import { watchListUpdates } from './list-updates';
+import { ListFilterPanelElement } from '../components/list-filter-panel';
+import { watchModTiles } from './list-updates';
 
 export interface ListPanelController {
   /** 换路由时调用：停掉观察器并摘掉面板，避免旧观察器继续扫描新页面的 DOM */
@@ -26,15 +26,15 @@ export function gameNameFromTitle(title: string): string {
 }
 
 export function mountListPanel(container: HTMLElement): ListPanelController {
-  const panel = document.createElement(tag('update-panel')) as UpdatePanelElement;
-  if (!(panel instanceof UpdatePanelElement)) {
+  const panel = document.createElement(tag('list-filter-panel')) as ListFilterPanelElement;
+  if (!(panel instanceof ListFilterPanelElement)) {
     // 组件没用值导入就会在这里现形：元素退化成 HTMLUnknownElement，面板静默空白
-    throw new Error('update-panel 未注册');
+    throw new Error('list-filter-panel 未注册');
   }
   container.append(panel);
   panel.setGame(gameNameFromTitle(document.title));
 
-  const stopWatching = watchListUpdates((result) => panel.setResult(result));
+  const stopWatching = watchModTiles((result) => panel.setResult(result));
 
   return {
     stop(): void {

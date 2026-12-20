@@ -1,16 +1,23 @@
 /**
- * 列表页的「有更新」面板。
+ * 列表页的 mod 筛选面板。
  *
- * 只做一件事：把站点已经标在卡片上的 Update available 汇总成一份清单。
- * 不重画卡片角标、不自己判断版本 —— 站点角标在卡片左上角已经有了，
- * 再画一个只会让人分不清哪个是站点给的。
+ * 把站点已经标在卡片上的「已下载 / 有更新 / Adult」读出来，做成四个可点 chip：
+ * 多选取并集，一个都不选显示全部。筛选条件直接存在面板上，点完立刻重画，
+ * 不用进设置页；选中状态持久化，下次打开沿用。
  *
- * 组件是纯消费者：扫描结果由外层传进来，点击交给浏览器原生跳转。
+ * 组件是纯消费者：扫描结果由外层传进来，点击交给浏览器原生跳转（新标签页）。
  */
 
 import { eventName, tag } from '../core/brand';
+import { readJson, writeJson } from '../core/storage';
 import { ref } from '../ui/tokens';
-import type { ListScanResult, UpdateItem } from '../page/list-updates';
+import { type ListFilter, type ListScanResult, type ModTile, filterItems } from '../page/list-updates';
+
+/** 四种筛选的默认选择：保持原行为，打开面板只看「有更新」的 */
+const DEFAULT_FILTERS: ListFilter[] = ['updateAvailable'];
+
+/** 筛选选择的存储键（走 core/storage 适配层，跨刷新保留） */
+const FILTER_STORAGE_KEY = 'list-filters';
 
 const UPDATE_TEMPLATE = document.createElement('template');
 UPDATE_TEMPLATE.innerHTML = `
@@ -82,6 +89,38 @@ UPDATE_TEMPLATE.innerHTML = `
       background: ${ref('bg-panel')};
     }
 
+    /* 筛选条：四个 chip 平级，多选=并集，窄屏自动换行 */
+    .filters {
+      flex: none;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding: 7px ${ref('pad')};
+      border-bottom: 1px solid ${ref('border')};
+      background: ${ref('bg-panel')};
+    }
+    .chip {
+      flex: 0 0 auto;
+      padding: 2px 7px;
+      border-radius: 10px;
+      border: 1px solid ${ref('border-strong')};
+      background: transparent;
+      color: ${ref('text-muted')};
+      font: inherit;
+      font-size: ${ref('font-size-xs')};
+      line-height: 1.5;
+      cursor: pointer;
+    }
+    .chip:hover { border-color: ${ref('accent')}; color: ${ref('text')}; }
+    .chip:focus-visible { outline: 2px solid ${ref('accent')}; outline-offset: 1px; }
+    /* 选中态：橙描边 + 浅橙底，与面板其它强调色一致 */
+    .chip[aria-pressed="true"] {
+      color: ${ref('accent')};
+      border-color: ${ref('accent')};
+      background: ${ref('accent-soft')};
+    }
+    .chip-count { opacity: 0.75; margin-left: 3px; }
+
     .list {
       flex: 1 1 auto;
       min-height: 0;
@@ -151,6 +190,12 @@ UPDATE_TEMPLATE.innerHTML = `
     </button>
   </div>
   <div class="status" id="status"></div>
+  <div class="filters" id="filters" role="group" aria-label="筛选 mod">
+    <button class="chip" type="button" data-filter="downloaded" aria-pressed="false">已下载<span class="chip-count"></span></button>
+    <button class="chip" type="button" data-filter="notDownloaded" aria-pressed="false">未下载<span class="chip-count"></span></button>
+    <button class="chip" type="button" data-filter="updateAvailable" aria-pressed="false">可更新<span class="chip-count"></span></button>
+    <button class="chip" type="button" data-filter="adult" aria-pressed="false">Adult<span class="chip-count"></span></button>
+  </div>
   <div class="list" id="list"></div>
   <div class="empty" id="empty" hidden></div>
 `;
@@ -160,14 +205,24 @@ function datePart(iso: string): string {
   return iso ? iso.slice(0, 10) : '';
 }
 
-export class UpdatePanelElement extends HTMLElement {
+export class ListFilterPanelElement extends HTMLElement {
   #game: HTMLElement | null = null;
   #count: HTMLElement | null = null;
   #status: HTMLElement | null = null;
+  #filters: HTMLElement | null = null;
   #list: HTMLElement | null = null;
   #empty: HTMLElement | null = null;
   /** 挂载前设置的值先存这里：createElement 之后、append 之前拿不到 shadow 里的节点 */
   #gameName = '';
+  /** 当前选中的筛选；点 chip 就地改并持久化 */
+  #active: Set<ListFilter>;
+  /** 最近一次扫描结果：筛选变化时据此重画，不用重扫 DOM */
+  #result: ListScanResult | null = null;
+
+  constructor() {
+    super();
+    this.#active = new Set(readJson<ListFilter[]>(FILTER_STORAGE_KEY, DEFAULT_FILTERS));
+  }
 
   connectedCallback(): void {
     if (this.shadowRoot) return;
@@ -176,9 +231,24 @@ export class UpdatePanelElement extends HTMLElement {
     this.#game = root.querySelector('#game');
     this.#count = root.querySelector('#count');
     this.#status = root.querySelector('#status');
+    this.#filters = root.querySelector('#filters');
     this.#list = root.querySelector('#list');
     this.#empty = root.querySelector('#empty');
     if (this.#gameName) this.setGame(this.#gameName);
+
+    // 筛选条：点 chip 切换选中态并立即重画
+    this.#filters?.addEventListener('click', (event) => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-filter]');
+      if (!button) return;
+      const filter = button.dataset.filter as ListFilter;
+      if (this.#active.has(filter)) this.#active.delete(filter);
+      else this.#active.add(filter);
+      // 落库失败不该影响本次筛选：按钮照样生效
+      writeJson(FILTER_STORAGE_KEY, [...this.#active]);
+      this.#renderChips();
+      this.#renderList();
+    });
+    this.#renderChips();
     root.querySelector('#gear')?.addEventListener('click', () => {
       // composed 必须为 true：事件要穿过 shadow 边界给悬浮球那一层处理
       this.dispatchEvent(
@@ -193,36 +263,54 @@ export class UpdatePanelElement extends HTMLElement {
     if (this.#game) this.#game.textContent = name;
   }
 
-  /** 卡片数量每变一次就重画：可更新项、已下载数、总数都可能一起变 */
+  /** 卡片数量每变一次就重画：四个 chip 的计数、当前筛选的结果都可能一起变 */
   setResult(result: ListScanResult): void {
-    const updates = result.updates;
-    if (this.#count) {
-      this.#count.textContent = updates.length ? `${updates.length} 个可更新` : '无需更新';
-      this.#count.dataset.tone = updates.length ? 'alert' : 'calm';
-    }
-    if (this.#status) {
-      this.#status.textContent = result.total
-        ? `本页 ${result.total} 个 mod，其中 ${result.downloaded} 个你下载过`
-        : '这一页还没读到 mod 卡片';
-    }
-    if (!this.#list || !this.#empty) return;
-
-    this.#list.replaceChildren();
-    this.#list.hidden = updates.length === 0;
-    this.#empty.hidden = updates.length > 0;
-    this.#empty.textContent = result.total
-      ? '本页没有站点标记为「有更新」的 mod'
-      : '往下滚动或翻页后再看';
-
-    for (const update of updates) this.#list.append(this.#itemOf(update));
+    this.#result = result;
+    this.#renderChips();
+    this.#renderList();
   }
 
-  #itemOf(update: UpdateItem): HTMLAnchorElement {
+  /** 更新四个 chip 的选中态与计数 */
+  #renderChips(): void {
+    if (!this.#filters || !this.#result) return;
+    for (const button of this.#filters.querySelectorAll<HTMLButtonElement>('button[data-filter]')) {
+      const filter = button.dataset.filter as ListFilter;
+      const selected = this.#active.has(filter);
+      button.setAttribute('aria-pressed', String(selected));
+      const count = button.querySelector('.chip-count');
+      if (count) count.textContent = String(this.#result.counts[filter]);
+    }
+  }
+
+  /** 按当前筛选重画列表与状态行 */
+  #renderList(): void {
+    const result = this.#result;
+    if (!result || !this.#list || !this.#empty || !this.#count || !this.#status) return;
+
+    const shown = filterItems(result.items, this.#active);
+    this.#count.textContent = `${result.total} 个 mod`;
+    this.#count.dataset.tone = 'calm';
+    this.#status.textContent =
+      this.#active.size === 0
+        ? `显示全部 ${shown.length} 个 · 点标题在新标签打开`
+        : `显示 ${shown.length}/${result.total} · 点标题在新标签打开`;
+
+    this.#list.replaceChildren();
+    this.#list.hidden = shown.length === 0;
+    this.#empty.hidden = shown.length > 0;
+    this.#empty.textContent = result.total
+      ? '本页没有符合当前筛选的 mod'
+      : '往下滚动或翻页后再看';
+
+    for (const item of shown) this.#list.append(this.#itemOf(item));
+  }
+
+  #itemOf(item: ModTile): HTMLAnchorElement {
     const anchor = document.createElement('a');
     anchor.className = 'item';
-    anchor.href = update.url;
-    anchor.title = update.title;
-    // 用户点标题是「想看看这个 mod 的详情」，不该把当前列表页冲掉。
+    anchor.href = item.url;
+    anchor.title = item.title;
+    // 用户点标题是「想看看这个 mod 的详情」，不该把当前列表冲掉。
     // 用户手势触发的 <a target="_blank"> 不会被弹窗拦截，不需要动用 GM_openInTab；
     // 保留 href 让右键「新标签页打开」与复制地址照常可用。
     anchor.target = '_blank';
@@ -230,21 +318,24 @@ export class UpdatePanelElement extends HTMLElement {
 
     const title = document.createElement('span');
     title.className = 'item-title';
-    title.textContent = update.title;
+    title.textContent = item.title;
     anchor.append(title);
 
     const meta = document.createElement('span');
     meta.className = 'item-meta';
-    const updated = datePart(update.updatedAt);
-    meta.textContent = [updated ? `更新于 ${updated}` : '更新时间未知', update.category]
-      .filter(Boolean)
-      .join(' · ');
+    const updated = datePart(item.updatedAt);
+    const parts = [updated ? `更新于 ${updated}` : '更新时间未知', item.category];
+    // 标记直接跟在后面，一眼能看出这张卡片为什么被筛出来
+    if (item.downloaded) parts.push('已下载');
+    if (item.updateAvailable) parts.push('有更新');
+    if (item.adult) parts.push('Adult');
+    meta.textContent = parts.filter(Boolean).join(' · ');
     anchor.append(meta);
 
     return anchor;
   }
 }
 
-if (!customElements.get(tag('update-panel'))) {
-  customElements.define(tag('update-panel'), UpdatePanelElement);
+if (!customElements.get(tag('list-filter-panel'))) {
+  customElements.define(tag('list-filter-panel'), ListFilterPanelElement);
 }

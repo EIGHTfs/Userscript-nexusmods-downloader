@@ -4531,6 +4531,121 @@
 			stop: () => controller.stop()
 		};
 	}
+	var MOD_TILE_SELECTOR = "[data-e2eid=\"mod-tile\"]";
+	var TITLE_SELECTOR = "[data-e2eid=\"mod-tile-title\"]";
+	var UPDATE_SELECTOR = "[data-e2eid=\"mod-tile-update-available\"]";
+	var DOWNLOADED_SELECTOR = "[data-e2eid=\"mod-tile-downloaded\"]";
+	var UPDATED_SELECTOR = "[data-e2eid=\"mod-tile-updated\"] time[datetime]";
+	var CATEGORY_SELECTOR = "[data-e2eid=\"mod-tile-category\"]";
+	var ADULT_SELECTOR = ".text-danger-strong";
+	var RESCAN_DEBOUNCE_MS = 250;
+	function textOf(element) {
+		return (element?.textContent ?? "").replace(/\s+/g, " ").trim();
+	}
+	function absoluteUrl(href) {
+		if (!href) return "";
+		try {
+			return new URL(href, location.href).toString();
+		} catch {
+			return "";
+		}
+	}
+	function readModId(href) {
+		const parsed = parsePageContext(absoluteUrl(href));
+		return parsed && parsed.mode === "detail" ? parsed.modId : 0;
+	}
+	function byUpdatedDesc(left, right) {
+		if (left.updatedAt === right.updatedAt) return left.modId - right.modId;
+		if (!left.updatedAt) return 1;
+		if (!right.updatedAt) return -1;
+		return left.updatedAt < right.updatedAt ? 1 : -1;
+	}
+	function scanModTiles(root = document) {
+		const tiles = Array.from(root.querySelectorAll(MOD_TILE_SELECTOR));
+		const items = [];
+		const counts = {
+			downloaded: 0,
+			notDownloaded: 0,
+			updateAvailable: 0,
+			adult: 0
+		};
+		for (const tile of tiles) {
+			const downloaded = Boolean(tile.querySelector(DOWNLOADED_SELECTOR));
+			const updateAvailable = Boolean(tile.querySelector(UPDATE_SELECTOR));
+			const adult = Boolean(tile.querySelector(ADULT_SELECTOR));
+			if (downloaded) counts.downloaded += 1;
+			else counts.notDownloaded += 1;
+			if (updateAvailable) counts.updateAvailable += 1;
+			if (adult) counts.adult += 1;
+			const anchor = tile.querySelector(TITLE_SELECTOR);
+			const href = anchor?.getAttribute("href") ?? "";
+			const modId = readModId(href);
+			if (!modId) continue;
+			items.push({
+				modId,
+				title: textOf(anchor) || `Mod ${modId}`,
+				updatedAt: tile.querySelector(UPDATED_SELECTOR)?.getAttribute("datetime") ?? "",
+				category: textOf(tile.querySelector(CATEGORY_SELECTOR)),
+				url: absoluteUrl(href),
+				downloaded,
+				updateAvailable,
+				adult
+			});
+		}
+		items.sort(byUpdatedDescWithUpdateFlag);
+		return {
+			total: tiles.length,
+			items,
+			counts
+		};
+	}
+	function byUpdatedDescWithUpdateFlag(left, right) {
+		if (left.updateAvailable !== right.updateAvailable) return left.updateAvailable ? -1 : 1;
+		return byUpdatedDesc(left, right);
+	}
+	function filterItems(items, active) {
+		if (!active.size) return items;
+		return items.filter((item) => [...active].some((filter) => {
+			switch (filter) {
+				case "downloaded": return item.downloaded;
+				case "notDownloaded": return !item.downloaded;
+				case "updateAvailable": return item.updateAvailable;
+				case "adult": return item.adult;
+			}
+		}));
+	}
+	function signatureOf(result) {
+		const counts = Object.entries(result.counts).map(([key, count]) => `${key}:${count}`).join(",");
+		const ids = result.items.map((item) => `${item.modId}@${item.updatedAt}`).join(",");
+		return `${result.total}|${counts}|${ids}`;
+	}
+	function watchModTiles(onChange, options = {}) {
+		const root = options.root ?? document;
+		let lastSignature = "";
+		const emit = () => {
+			const result = scanModTiles(root);
+			const signature = signatureOf(result);
+			if (signature === lastSignature) return;
+			lastSignature = signature;
+			onChange(result);
+		};
+		if (options.immediate !== false) emit();
+		let timer = 0;
+		const observer = new MutationObserver(() => {
+			window.clearTimeout(timer);
+			timer = window.setTimeout(emit, RESCAN_DEBOUNCE_MS);
+		});
+		observer.observe(document.body, {
+			childList: true,
+			subtree: true
+		});
+		return () => {
+			window.clearTimeout(timer);
+			observer.disconnect();
+		};
+	}
+	var DEFAULT_FILTERS = ["updateAvailable"];
+	var FILTER_STORAGE_KEY = "list-filters";
 	var UPDATE_TEMPLATE = document.createElement("template");
 	UPDATE_TEMPLATE.innerHTML = `
   <style>
@@ -4601,6 +4716,38 @@
       background: ${ref("bg-panel")};
     }
 
+    /* 筛选条：四个 chip 平级，多选=并集，窄屏自动换行 */
+    .filters {
+      flex: none;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+      padding: 7px ${ref("pad")};
+      border-bottom: 1px solid ${ref("border")};
+      background: ${ref("bg-panel")};
+    }
+    .chip {
+      flex: 0 0 auto;
+      padding: 2px 7px;
+      border-radius: 10px;
+      border: 1px solid ${ref("border-strong")};
+      background: transparent;
+      color: ${ref("text-muted")};
+      font: inherit;
+      font-size: ${ref("font-size-xs")};
+      line-height: 1.5;
+      cursor: pointer;
+    }
+    .chip:hover { border-color: ${ref("accent")}; color: ${ref("text")}; }
+    .chip:focus-visible { outline: 2px solid ${ref("accent")}; outline-offset: 1px; }
+    /* 选中态：橙描边 + 浅橙底，与面板其它强调色一致 */
+    .chip[aria-pressed="true"] {
+      color: ${ref("accent")};
+      border-color: ${ref("accent")};
+      background: ${ref("accent-soft")};
+    }
+    .chip-count { opacity: 0.75; margin-left: 3px; }
+
     .list {
       flex: 1 1 auto;
       min-height: 0;
@@ -4670,19 +4817,32 @@
     </button>
   </div>
   <div class="status" id="status"></div>
+  <div class="filters" id="filters" role="group" aria-label="筛选 mod">
+    <button class="chip" type="button" data-filter="downloaded" aria-pressed="false">已下载<span class="chip-count"></span></button>
+    <button class="chip" type="button" data-filter="notDownloaded" aria-pressed="false">未下载<span class="chip-count"></span></button>
+    <button class="chip" type="button" data-filter="updateAvailable" aria-pressed="false">可更新<span class="chip-count"></span></button>
+    <button class="chip" type="button" data-filter="adult" aria-pressed="false">Adult<span class="chip-count"></span></button>
+  </div>
   <div class="list" id="list"></div>
   <div class="empty" id="empty" hidden></div>
 `;
 	function datePart(iso) {
 		return iso ? iso.slice(0, 10) : "";
 	}
-	var UpdatePanelElement = class extends HTMLElement {
+	var ListFilterPanelElement = class extends HTMLElement {
 		#game = null;
 		#count = null;
 		#status = null;
+		#filters = null;
 		#list = null;
 		#empty = null;
 		#gameName = "";
+		#active;
+		#result = null;
+		constructor() {
+			super();
+			this.#active = new Set(readJson(FILTER_STORAGE_KEY, DEFAULT_FILTERS));
+		}
 		connectedCallback() {
 			if (this.shadowRoot) return;
 			const root = this.attachShadow({ mode: "open" });
@@ -4690,9 +4850,21 @@
 			this.#game = root.querySelector("#game");
 			this.#count = root.querySelector("#count");
 			this.#status = root.querySelector("#status");
+			this.#filters = root.querySelector("#filters");
 			this.#list = root.querySelector("#list");
 			this.#empty = root.querySelector("#empty");
 			if (this.#gameName) this.setGame(this.#gameName);
+			this.#filters?.addEventListener("click", (event) => {
+				const button = event.target.closest("button[data-filter]");
+				if (!button) return;
+				const filter = button.dataset.filter;
+				if (this.#active.has(filter)) this.#active.delete(filter);
+				else this.#active.add(filter);
+				writeJson(FILTER_STORAGE_KEY, [...this.#active]);
+				this.#renderChips();
+				this.#renderList();
+			});
+			this.#renderChips();
 			root.querySelector("#gear")?.addEventListener("click", () => {
 				this.dispatchEvent(new CustomEvent(eventName("toolbar"), {
 					bubbles: true,
@@ -4706,131 +4878,66 @@
 			if (this.#game) this.#game.textContent = name;
 		}
 		setResult(result) {
-			const updates = result.updates;
-			if (this.#count) {
-				this.#count.textContent = updates.length ? `${updates.length} 个可更新` : "无需更新";
-				this.#count.dataset.tone = updates.length ? "alert" : "calm";
-			}
-			if (this.#status) this.#status.textContent = result.total ? `本页 ${result.total} 个 mod，其中 ${result.downloaded} 个你下载过` : "这一页还没读到 mod 卡片";
-			if (!this.#list || !this.#empty) return;
-			this.#list.replaceChildren();
-			this.#list.hidden = updates.length === 0;
-			this.#empty.hidden = updates.length > 0;
-			this.#empty.textContent = result.total ? "本页没有站点标记为「有更新」的 mod" : "往下滚动或翻页后再看";
-			for (const update of updates) this.#list.append(this.#itemOf(update));
+			this.#result = result;
+			this.#renderChips();
+			this.#renderList();
 		}
-		#itemOf(update) {
+		#renderChips() {
+			if (!this.#filters || !this.#result) return;
+			for (const button of this.#filters.querySelectorAll("button[data-filter]")) {
+				const filter = button.dataset.filter;
+				const selected = this.#active.has(filter);
+				button.setAttribute("aria-pressed", String(selected));
+				const count = button.querySelector(".chip-count");
+				if (count) count.textContent = String(this.#result.counts[filter]);
+			}
+		}
+		#renderList() {
+			const result = this.#result;
+			if (!result || !this.#list || !this.#empty || !this.#count || !this.#status) return;
+			const shown = filterItems(result.items, this.#active);
+			this.#count.textContent = `${result.total} 个 mod`;
+			this.#count.dataset.tone = "calm";
+			this.#status.textContent = this.#active.size === 0 ? `显示全部 ${shown.length} 个 · 点标题在新标签打开` : `显示 ${shown.length}/${result.total} · 点标题在新标签打开`;
+			this.#list.replaceChildren();
+			this.#list.hidden = shown.length === 0;
+			this.#empty.hidden = shown.length > 0;
+			this.#empty.textContent = result.total ? "本页没有符合当前筛选的 mod" : "往下滚动或翻页后再看";
+			for (const item of shown) this.#list.append(this.#itemOf(item));
+		}
+		#itemOf(item) {
 			const anchor = document.createElement("a");
 			anchor.className = "item";
-			anchor.href = update.url;
-			anchor.title = update.title;
+			anchor.href = item.url;
+			anchor.title = item.title;
 			anchor.target = "_blank";
 			anchor.rel = "noopener noreferrer";
 			const title = document.createElement("span");
 			title.className = "item-title";
-			title.textContent = update.title;
+			title.textContent = item.title;
 			anchor.append(title);
 			const meta = document.createElement("span");
 			meta.className = "item-meta";
-			const updated = datePart(update.updatedAt);
-			meta.textContent = [updated ? `更新于 ${updated}` : "更新时间未知", update.category].filter(Boolean).join(" · ");
+			const updated = datePart(item.updatedAt);
+			const parts = [updated ? `更新于 ${updated}` : "更新时间未知", item.category];
+			if (item.downloaded) parts.push("已下载");
+			if (item.updateAvailable) parts.push("有更新");
+			if (item.adult) parts.push("Adult");
+			meta.textContent = parts.filter(Boolean).join(" · ");
 			anchor.append(meta);
 			return anchor;
 		}
 	};
-	if (!customElements.get(tag("update-panel"))) customElements.define(tag("update-panel"), UpdatePanelElement);
-	var MOD_TILE_SELECTOR = "[data-e2eid=\"mod-tile\"]";
-	var TITLE_SELECTOR = "[data-e2eid=\"mod-tile-title\"]";
-	var UPDATE_SELECTOR = "[data-e2eid=\"mod-tile-update-available\"]";
-	var DOWNLOADED_SELECTOR = "[data-e2eid=\"mod-tile-downloaded\"]";
-	var UPDATED_SELECTOR = "[data-e2eid=\"mod-tile-updated\"] time[datetime]";
-	var CATEGORY_SELECTOR = "[data-e2eid=\"mod-tile-category\"]";
-	var RESCAN_DEBOUNCE_MS = 250;
-	function textOf(element) {
-		return (element?.textContent ?? "").replace(/\s+/g, " ").trim();
-	}
-	function absoluteUrl(href) {
-		if (!href) return "";
-		try {
-			return new URL(href, location.href).toString();
-		} catch {
-			return "";
-		}
-	}
-	function readModId(href) {
-		const parsed = parsePageContext(absoluteUrl(href));
-		return parsed && parsed.mode === "detail" ? parsed.modId : 0;
-	}
-	function byUpdatedDesc(left, right) {
-		if (left.updatedAt === right.updatedAt) return left.modId - right.modId;
-		if (!left.updatedAt) return 1;
-		if (!right.updatedAt) return -1;
-		return left.updatedAt < right.updatedAt ? 1 : -1;
-	}
-	function scanModTiles(root = document) {
-		const tiles = Array.from(root.querySelectorAll(MOD_TILE_SELECTOR));
-		const updates = [];
-		let downloaded = 0;
-		for (const tile of tiles) {
-			if (tile.querySelector(DOWNLOADED_SELECTOR)) downloaded += 1;
-			if (!tile.querySelector(UPDATE_SELECTOR)) continue;
-			const anchor = tile.querySelector(TITLE_SELECTOR);
-			const href = anchor?.getAttribute("href") ?? "";
-			const modId = readModId(href);
-			if (!modId) continue;
-			updates.push({
-				modId,
-				title: textOf(anchor) || `Mod ${modId}`,
-				updatedAt: tile.querySelector(UPDATED_SELECTOR)?.getAttribute("datetime") ?? "",
-				category: textOf(tile.querySelector(CATEGORY_SELECTOR)),
-				url: absoluteUrl(href)
-			});
-		}
-		updates.sort(byUpdatedDesc);
-		return {
-			total: tiles.length,
-			downloaded,
-			updates
-		};
-	}
-	function signatureOf(result) {
-		const modIds = result.updates.map((item) => `${item.modId}@${item.updatedAt}`).join(",");
-		return `${result.total}|${result.downloaded}|${modIds}`;
-	}
-	function watchListUpdates(onChange, options = {}) {
-		const root = options.root ?? document;
-		let lastSignature = "";
-		const emit = () => {
-			const result = scanModTiles(root);
-			const signature = signatureOf(result);
-			if (signature === lastSignature) return;
-			lastSignature = signature;
-			onChange(result);
-		};
-		if (options.immediate !== false) emit();
-		let timer = 0;
-		const observer = new MutationObserver(() => {
-			window.clearTimeout(timer);
-			timer = window.setTimeout(emit, RESCAN_DEBOUNCE_MS);
-		});
-		observer.observe(document.body, {
-			childList: true,
-			subtree: true
-		});
-		return () => {
-			window.clearTimeout(timer);
-			observer.disconnect();
-		};
-	}
+	if (!customElements.get(tag("list-filter-panel"))) customElements.define(tag("list-filter-panel"), ListFilterPanelElement);
 	function gameNameFromTitle(title) {
 		return title.replace(/\s*[-–—]\s*Nexus Mods\s*$/i, "").trim().replace(/\s+Mods$/i, "").trim();
 	}
 	function mountListPanel(container) {
-		const panel = document.createElement(tag("update-panel"));
-		if (!(panel instanceof UpdatePanelElement)) throw new Error("update-panel 未注册");
+		const panel = document.createElement(tag("list-filter-panel"));
+		if (!(panel instanceof ListFilterPanelElement)) throw new Error("list-filter-panel 未注册");
 		container.append(panel);
 		panel.setGame(gameNameFromTitle(document.title));
-		const stopWatching = watchListUpdates((result) => panel.setResult(result));
+		const stopWatching = watchModTiles((result) => panel.setResult(result));
 		return { stop() {
 			stopWatching();
 			panel.remove();
@@ -5019,7 +5126,7 @@
 			imageFolder: Boolean(draft.imageFolder)
 		};
 	}
-	var REPLACED_PANEL_TAGS = [tag("panel"), tag("update-panel")];
+	var REPLACED_PANEL_TAGS = [tag("panel"), tag("list-filter-panel")];
 	function bindSettingsPanel(dock) {
 		let settingsElement = null;
 		const panelsOfDock = () => REPLACED_PANEL_TAGS.map((tagName) => dock.querySelector(tagName)).filter((element) => !!element);
