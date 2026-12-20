@@ -4724,6 +4724,8 @@
 			anchor.className = "item";
 			anchor.href = update.url;
 			anchor.title = update.title;
+			anchor.target = "_blank";
+			anchor.rel = "noopener noreferrer";
 			const title = document.createElement("span");
 			title.className = "item-title";
 			title.textContent = update.title;

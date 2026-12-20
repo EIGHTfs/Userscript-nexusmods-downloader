@@ -222,6 +222,11 @@ export class UpdatePanelElement extends HTMLElement {
     anchor.className = 'item';
     anchor.href = update.url;
     anchor.title = update.title;
+    // 用户点标题是「想看看这个 mod 的详情」，不该把当前列表页冲掉。
+    // 用户手势触发的 <a target="_blank"> 不会被弹窗拦截，不需要动用 GM_openInTab；
+    // 保留 href 让右键「新标签页打开」与复制地址照常可用。
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
 
     const title = document.createElement('span');
     title.className = 'item-title';
