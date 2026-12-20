@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name            Nexus Mods Downloader
 // @namespace       https://github.com/EIGHTfs/Userscript-nexusmods-downloader
-// @version         0.2.1
+// @version         0.2.2
 // @description     按 mod 建文件夹归档文件与图片，支持 aria2 远程下载、断点续传与已下载标记。
 // @description:en  Per-mod folders for files and images, aria2 remote downloads, resumable transfers and downloaded markers for Nexus Mods.
 // @license         MIT
@@ -4788,11 +4788,25 @@
       font-size: ${ref("font-size-xs")};
       color: ${ref("text-muted")};
       display: flex;
+      align-items: center;
       gap: 8px;
       overflow: hidden;
       white-space: nowrap;
       text-overflow: ellipsis;
     }
+    .meta-text { overflow: hidden; text-overflow: ellipsis; }
+    /* 三个标记用颜色区分，比纯文本一眼就能扫出来 */
+    .flag {
+      flex: none;
+      padding: 0 5px;
+      border-radius: 4px;
+      border: 1px solid currentColor;
+      font-size: 0.92em;
+      line-height: 1.5;
+    }
+    .flag[data-kind="downloaded"] { color: ${ref("success")}; }
+    .flag[data-kind="update"] { color: ${ref("accent")}; }
+    .flag[data-kind="adult"] { color: ${ref("danger")}; }
 
     .empty {
       flex: 1 1 auto;
@@ -4919,13 +4933,22 @@
 			const meta = document.createElement("span");
 			meta.className = "item-meta";
 			const updated = datePart(item.updatedAt);
-			const parts = [updated ? `更新于 ${updated}` : "更新时间未知", item.category];
-			if (item.downloaded) parts.push("已下载");
-			if (item.updateAvailable) parts.push("有更新");
-			if (item.adult) parts.push("Adult");
-			meta.textContent = parts.filter(Boolean).join(" · ");
+			const metaText = document.createElement("span");
+			metaText.className = "meta-text";
+			metaText.textContent = [updated ? `更新于 ${updated}` : "更新时间未知", item.category].filter(Boolean).join(" · ");
+			meta.append(metaText);
+			if (item.downloaded) meta.append(this.#flagOf("downloaded", "已下载"));
+			if (item.updateAvailable) meta.append(this.#flagOf("update", "有更新"));
+			if (item.adult) meta.append(this.#flagOf("adult", "Adult"));
 			anchor.append(meta);
 			return anchor;
+		}
+		#flagOf(kind, label) {
+			const flag = document.createElement("span");
+			flag.className = "flag";
+			flag.dataset.kind = kind;
+			flag.textContent = label;
+			return flag;
 		}
 	};
 	if (!customElements.get(tag("list-filter-panel"))) customElements.define(tag("list-filter-panel"), ListFilterPanelElement);

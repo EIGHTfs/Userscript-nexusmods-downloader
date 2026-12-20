@@ -161,11 +161,25 @@ UPDATE_TEMPLATE.innerHTML = `
       font-size: ${ref('font-size-xs')};
       color: ${ref('text-muted')};
       display: flex;
+      align-items: center;
       gap: 8px;
       overflow: hidden;
       white-space: nowrap;
       text-overflow: ellipsis;
     }
+    .meta-text { overflow: hidden; text-overflow: ellipsis; }
+    /* 三个标记用颜色区分，比纯文本一眼就能扫出来 */
+    .flag {
+      flex: none;
+      padding: 0 5px;
+      border-radius: 4px;
+      border: 1px solid currentColor;
+      font-size: 0.92em;
+      line-height: 1.5;
+    }
+    .flag[data-kind="downloaded"] { color: ${ref('success')}; }
+    .flag[data-kind="update"] { color: ${ref('accent')}; }
+    .flag[data-kind="adult"] { color: ${ref('danger')}; }
 
     .empty {
       flex: 1 1 auto;
@@ -324,15 +338,27 @@ export class ListFilterPanelElement extends HTMLElement {
     const meta = document.createElement('span');
     meta.className = 'item-meta';
     const updated = datePart(item.updatedAt);
-    const parts = [updated ? `更新于 ${updated}` : '更新时间未知', item.category];
-    // 标记直接跟在后面，一眼能看出这张卡片为什么被筛出来
-    if (item.downloaded) parts.push('已下载');
-    if (item.updateAvailable) parts.push('有更新');
-    if (item.adult) parts.push('Adult');
-    meta.textContent = parts.filter(Boolean).join(' · ');
+    const metaText = document.createElement('span');
+    metaText.className = 'meta-text';
+    metaText.textContent = [updated ? `更新于 ${updated}` : '更新时间未知', item.category]
+      .filter(Boolean)
+      .join(' · ');
+    meta.append(metaText);
+    // 标记做成彩色徽章，扫一眼就能看出这张卡为什么被筛出来
+    if (item.downloaded) meta.append(this.#flagOf('downloaded', '已下载'));
+    if (item.updateAvailable) meta.append(this.#flagOf('update', '有更新'));
+    if (item.adult) meta.append(this.#flagOf('adult', 'Adult'));
     anchor.append(meta);
 
     return anchor;
+  }
+
+  #flagOf(kind: 'downloaded' | 'update' | 'adult', label: string): HTMLSpanElement {
+    const flag = document.createElement('span');
+    flag.className = 'flag';
+    flag.dataset.kind = kind;
+    flag.textContent = label;
+    return flag;
   }
 }
 

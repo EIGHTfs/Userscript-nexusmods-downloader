@@ -127,6 +127,34 @@ describe('筛选 chip', () => {
   });
 });
 
+describe('标记徽章', () => {
+  it('三种标记用彩色徽章显示，而不是混在文本里', () => {
+    const panel = createPanel();
+    chip(panel, 'updateAvailable').click(); // 显示全部
+    const first = shadow(panel).querySelector('a.item') as HTMLAnchorElement;
+    const flags = Array.from(first.querySelectorAll<HTMLElement>('.flag')).map((node) => ({
+      kind: node.dataset.kind,
+      text: node.textContent,
+    }));
+    // 第一条同时带三个标记
+    expect(flags).toEqual([
+      { kind: 'downloaded', text: '已下载' },
+      { kind: 'update', text: '有更新' },
+      { kind: 'adult', text: 'Adult' },
+    ]);
+    // 文本部分只留时间与分类，标记不再混在里面
+    expect(first.querySelector('.meta-text')?.textContent).toBe('更新于 2025-11-06 · Outfits');
+  });
+
+  it('没标记的卡片不渲染徽章', () => {
+    const panel = createPanel();
+    chip(panel, 'updateAvailable').click(); // 显示全部
+    const items = Array.from(shadow(panel).querySelectorAll('a.item'));
+    const plain = items.find((item) => item.querySelector('.item-title')?.textContent === 'Plain');
+    expect(plain?.querySelectorAll('.flag').length).toBe(0);
+  });
+});
+
 describe('列表项链接', () => {
   it('在新标签打开，且不把 opener 传给新页面', () => {
     const panel = createPanel();
