@@ -36,6 +36,45 @@
 	function rootAttr(name) {
 		return `data-${PREFIX}-${name}`;
 	}
+	var BYTE_UNITS = [
+		"B",
+		"KB",
+		"MB",
+		"GB",
+		"TB"
+	];
+	function formatBytes(bytes) {
+		const value = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
+		if (value < 1024) return `${Math.round(value)}B`;
+		let size = value;
+		let unitIndex = 0;
+		while (size >= 1024 && unitIndex < BYTE_UNITS.length - 1) {
+			size /= 1024;
+			unitIndex += 1;
+		}
+		const digits = size >= 100 ? 0 : 1;
+		return `${size.toFixed(digits)}${BYTE_UNITS[unitIndex]}`;
+	}
+	function formatSpeed(bytesPerSecond) {
+		if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "0B/s";
+		return `${formatBytes(bytesPerSecond)}/s`;
+	}
+	function percentOf(done, total) {
+		if (!Number.isFinite(total) || total <= 0) return 0;
+		const ratio = done / total * 100;
+		return Math.min(100, Math.max(0, Math.floor(ratio)));
+	}
+	function progressHue(percent) {
+		const value = Math.min(100, Math.max(0, Number(percent) || 0));
+		return Math.round(value / 100 * 120);
+	}
+	function progressGradient(percent) {
+		const hue = progressHue(percent);
+		return `linear-gradient(90deg, hsl(${hue}, 72%, 46%), hsl(${hue + 18}, 80%, 58%))`;
+	}
+	function progressColor(percent) {
+		return `hsl(${progressHue(percent)}, 72%, 46%)`;
+	}
 	var DRAG_THRESHOLD = 4;
 	var DEFAULT_NO_DRAG = "button, select, input, textarea, option, a";
 	function clampToViewport(pos, box) {
@@ -640,7 +679,10 @@
 				this.#speedText.hidden = !downloading || !speedLabel;
 				this.#speedText.textContent = speedLabel;
 			}
-			if (this.#ringBar) this.#ringBar.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - percent / 100));
+			if (this.#ringBar) {
+				this.#ringBar.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - percent / 100));
+				this.#ringBar.style.stroke = progressColor(percent);
+			}
 			if (this.#fab) this.#fab.setAttribute("aria-label", downloading ? `下载中 ${percent}%${speedLabel ? `，速度 ${speedLabel}` : ""}，点击查看详情` : "打开下载面板");
 			if (this.#lastNotified === isOpen) return;
 			this.#lastNotified = isOpen;
@@ -1847,39 +1889,6 @@
 			trimmed = trimmed.slice(0, FILE_NAME_MAX_LENGTH - extension.length) + extension;
 		}
 		return trimmed || fallback || "file.zip";
-	}
-	var BYTE_UNITS = [
-		"B",
-		"KB",
-		"MB",
-		"GB",
-		"TB"
-	];
-	function formatBytes(bytes) {
-		const value = Number.isFinite(bytes) && bytes > 0 ? bytes : 0;
-		if (value < 1024) return `${Math.round(value)}B`;
-		let size = value;
-		let unitIndex = 0;
-		while (size >= 1024 && unitIndex < BYTE_UNITS.length - 1) {
-			size /= 1024;
-			unitIndex += 1;
-		}
-		const digits = size >= 100 ? 0 : 1;
-		return `${size.toFixed(digits)}${BYTE_UNITS[unitIndex]}`;
-	}
-	function formatSpeed(bytesPerSecond) {
-		if (!Number.isFinite(bytesPerSecond) || bytesPerSecond <= 0) return "0B/s";
-		return `${formatBytes(bytesPerSecond)}/s`;
-	}
-	function percentOf(done, total) {
-		if (!Number.isFinite(total) || total <= 0) return 0;
-		const ratio = done / total * 100;
-		return Math.min(100, Math.max(0, Math.floor(ratio)));
-	}
-	function progressGradient(percent) {
-		const value = Math.min(100, Math.max(0, Number(percent) || 0));
-		const hue = Math.round(value / 100 * 120);
-		return `linear-gradient(90deg, hsl(${hue}, 72%, 46%), hsl(${hue + 18}, 80%, 58%))`;
 	}
 	var MAX_SAMPLES = 64;
 	var SpeedMeter = class {

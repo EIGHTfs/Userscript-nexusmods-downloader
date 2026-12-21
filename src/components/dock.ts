@@ -1,4 +1,5 @@
 import { eventName, tag } from '../core/brand';
+import { progressColor } from '../core/format';
 import { clampToViewport, createDraggablePanel, type DraggablePanelHandle, type PanelForm, type Point } from '../ui/draggable-panel';
 import { ref } from '../ui/tokens';
 
@@ -404,6 +405,8 @@ export class DockElement extends HTMLElement {
     }
     if (this.#ringBar) {
       this.#ringBar.style.strokeDashoffset = String(RING_CIRCUMFERENCE * (1 - percent / 100));
+      // 与面板进度条共用色相：0% 红 → 100% 绿，余光扫一眼就知道大概进度
+      this.#ringBar.style.stroke = progressColor(percent);
     }
     if (this.#fab) {
       this.#fab.setAttribute(

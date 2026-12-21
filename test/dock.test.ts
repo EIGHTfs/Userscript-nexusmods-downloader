@@ -232,4 +232,18 @@ describe('dock 拖动与下载态', () => {
     dock.setDownloadState({ active: false });
     expect(fabOf(dock).getAttribute('aria-label')).toBe('打开下载面板');
   });
+
+  it('环形进度条随百分比变色，两端分别是红与绿', () => {
+    const dock = createDock();
+    dock.setDownloadState({ active: true, percent: 0 });
+    const ring = dock.shadowRoot?.querySelector('.ring-bar') as SVGElement;
+    const atZero = ring.style.stroke;
+    // 0% 是红色（hue 0）
+    expect(atZero).toContain('hsl(0');
+
+    dock.setDownloadState({ active: true, percent: 100 });
+    // 100% 是绿色（hue 120）
+    expect(ring.style.stroke).toContain('hsl(120');
+    expect(ring.style.stroke).not.toBe(atZero);
+  });
 });

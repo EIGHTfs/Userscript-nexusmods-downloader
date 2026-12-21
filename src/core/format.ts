@@ -49,13 +49,28 @@ export function percentOf(done: number, total: number): number {
 }
 
 /**
+ * 进度色相：0% 红 → 50% 黄 → 100% 绿。
+ *
+ * 抽成单独函数，让面板进度条（渐变）与悬浮球环形（单一 stroke）共用同一套色相 ——
+ * 两处各写公式，迟早会有一个改了另一个没改。
+ */
+export function progressHue(percent: number): number {
+  const value = Math.min(100, Math.max(0, Number(percent) || 0));
+  return Math.round((value / 100) * 120);
+}
+
+/**
  * 进度条配色：随百分比从红走到绿（0% 红 → 50% 黄 → 100% 绿）。
  *
  * 固定单一颜色只能看出「条变长了」，色相变化能让人余光扫一眼就知道大概进度，
  * 多个任务同时跑时尤其明显。
  */
 export function progressGradient(percent: number): string {
-  const value = Math.min(100, Math.max(0, Number(percent) || 0));
-  const hue = Math.round((value / 100) * 120);
+  const hue = progressHue(percent);
   return `linear-gradient(90deg, hsl(${hue}, 72%, 46%), hsl(${hue + 18}, 80%, 58%))`;
+}
+
+/** 环形进度条用的单一颜色，色相与面板进度条起点一致 */
+export function progressColor(percent: number): string {
+  return `hsl(${progressHue(percent)}, 72%, 46%)`;
 }
