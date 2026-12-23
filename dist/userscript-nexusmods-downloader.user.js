@@ -4674,19 +4674,31 @@
 			}
 			const jump = nav.querySelector(PAGE_JUMP);
 			if (jump) {
-				jump.value = String(target);
+				setReactControlledValue(jump, String(target));
 				const form = jump.closest("form");
 				if (form) {
 					form.requestSubmit();
+					window.setTimeout(() => {
+						if (!(Number.parseInt(new URL(location.href).searchParams.get("page") ?? "", 10) === target || readPageState(root).current !== state.current)) assignPageUrl(target);
+					}, 0);
 					return true;
 				}
 			}
 		}
+		assignPageUrl(target);
+		return true;
+	}
+	function setReactControlledValue(input, value) {
+		const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+		if (setter) setter.call(input, value);
+		else input.value = value;
+		input.dispatchEvent(new Event("input", { bubbles: true }));
+	}
+	function assignPageUrl(target) {
 		const url = new URL(location.href);
 		url.searchParams.set("page", String(target));
 		url.hash = "";
 		location.assign(url.toString());
-		return true;
 	}
 	function signatureOf(result) {
 		const counts = Object.entries(result.counts).map(([key, count]) => `${key}:${count}`).join(",");

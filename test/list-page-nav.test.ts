@@ -79,6 +79,32 @@ describe('站点分页状态', () => {
     expect(submit).toHaveBeenCalledTimes(1);
     expect(input.value).toBe('20');
   });
+
+  it('跳页同步 React 受控 input：派发 input 事件，React 没翻页时 URL 兜底', async () => {
+    vi.useFakeTimers();
+    document.body.innerHTML = pageNavHtml(9, 31);
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Jump to page"]')!;
+    const onInput = vi.fn();
+    input.addEventListener('input', onInput);
+    // 模拟 React 受控组件：onSubmit 若读不到新值就不更新 aria-current
+    const form = input.closest('form')!;
+    form.addEventListener('submit', (event) => event.preventDefault());
+
+    const assign = vi.fn();
+    const spy = vi.spyOn(window.location, 'assign').mockImplementation(assign as never);
+    try {
+      navigateToPage(20);
+      expect(input.value).toBe('20');
+      expect(onInput).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(10);
+      // React 没翻页 → 必须走到 URL 兜底，不能变成死按钮
+      const jumped = assign.mock.calls.some((call) => String(call[0]).includes('page=20'));
+      expect(jumped).toBe(true);
+    } finally {
+      spy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('翻页贡献者（head-actions 槽）', () => {

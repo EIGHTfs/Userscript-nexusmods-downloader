@@ -246,21 +246,50 @@ export function navigateToPage(target: number, root: ParentNode = document): boo
     }
     const jump = nav.querySelector<HTMLInputElement>(PAGE_JUMP);
     if (jump) {
-      jump.value = String(target);
+      setReactControlledValue(jump, String(target));
       const form = jump.closest('form');
       if (form) {
-        // 站点把跳页做成 <form>，submit 才触发 React 的 onSubmit
+        // 站点把跳页做成 <form>，submit 才触发 React 的 onSubmit。
+        // 受控组件的值已在上面同步，onSubmit 能读到目标页码。
         form.requestSubmit();
+        // React 更新 aria-current 可能要等下一帧；延后一帧再判是否真翻了页。
+        // 若 URL 已经带上目标 page 或 aria-current 已变，说明 React 自己翻成功了，
+        // 不再整页刷新；否则兜底改 URL，别让「跳转」变成死按钮。
+        window.setTimeout(() => {
+          const urlPage = Number.parseInt(new URL(location.href).searchParams.get('page') ?? '', 10);
+          const pageChanged =
+            urlPage === target || readPageState(root).current !== state.current;
+          if (!pageChanged) assignPageUrl(target);
+        }, 0);
         return true;
       }
     }
   }
 
+  assignPageUrl(target);
+  return true;
+}
+
+/**
+ * 给 React 受控 input 赋值。
+ *
+ * 直接 `el.value = x` 只改 DOM 属性，React 的 state 仍是旧值；
+ * 必须走原型上的原生 setter 再派发 `input`（React 监听的是它而非 `change`），
+ * 站点 onSubmit 才能读到新页码。
+ */
+function setReactControlledValue(input: HTMLInputElement, value: string): void {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+  if (setter) setter.call(input, value);
+  else input.value = value;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+}
+
+/** 兜底：整页跳到 ?page= 目标 */
+function assignPageUrl(target: number): void {
   const url = new URL(location.href);
   url.searchParams.set('page', String(target));
   url.hash = '';
   location.assign(url.toString());
-  return true;
 }
 
 /**
