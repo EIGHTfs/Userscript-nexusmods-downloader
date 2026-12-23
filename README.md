@@ -2,15 +2,6 @@
 
 Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod名」归档，支持 aria2 远程下载、断点续传与已下载标记。
 
-![下载面板](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/panel-overview.png)
-
-<div align="center">
-
-![悬浮球进度](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/dock-progress.png)
-![横屏布局](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/panel-landscape.png)
-
-</div>
-
 ## 功能
 
 | 功能 | 说明 |
@@ -29,9 +20,23 @@ Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod�
 | 列表页翻页 | 面板顶行提供 `‹ 当前页 / 总页数 ›`，页码可编辑跳页，翻页带动网页主体一起翻 |
 | 合集页清单与下载 | 合集页点悬浮球，列出合集内每个 mod 的文件与体积；可逐个下，也可「全部下载」整批发起（配了 aria2 就交 aria2） |
 
-![列表页筛选](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/list-filter-panel.png)
+## 界面预览
 
-![合集页清单](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/collection-panel.png)
+<div align="center">
+
+| mod 详情页 | 悬浮球进度 |
+|---|---|
+| ![下载面板](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/panel-overview.png) | ![悬浮球进度](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/dock-progress.png) |
+
+| 列表页筛选与翻页 | 合集页清单 |
+|---|---|
+| ![列表页筛选](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/list-filter-panel.png) | ![合集页清单](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/collection-panel.png) |
+
+| 横屏布局 | 设置面板 |
+|---|---|
+| ![横屏布局](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/panel-landscape.png) | ![设置面板](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/settings-panel.png) |
+
+</div>
 
 ## 使用
 
@@ -52,8 +57,6 @@ Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod�
 ## 设置
 
 点面板右上角齿轮打开。
-
-![设置面板](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/settings-panel.png)
 
 | 项 | 说明 |
 |---|---|
