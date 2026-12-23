@@ -9,15 +9,18 @@
  */
 
 import { eventName, tag } from '../core/brand';
-import { readJson, writeJson } from '../core/storage';
 import { ref } from '../ui/tokens';
-import { type ListFilter, type ListScanResult, type ModTile, filterItems } from '../page/list-updates';
+import { type ListFilter, type ListScanResult, type ModTile, filterItems, navigateToPage } from '../page/list-updates';
+import { type PanelSlot, type PanelSlotContribution, type PanelSlotContext } from '../page/list-slots';
+import { defaultFilters } from '../page/list-slot-contributions';
 
-/** 四种筛选的默认选择：保持原行为，打开面板只看「有更新」的 */
-const DEFAULT_FILTERS: ListFilter[] = ['updateAvailable'];
-
-/** 筛选选择的存储键（走 core/storage 适配层，跨刷新保留） */
-const FILTER_STORAGE_KEY = 'list-filters';
+/** 挂载早于首次扫描结果时的占位上下文：贡献者只建 DOM，不依赖数据 */
+const emptyContext: PanelSlotContext = {
+  result: { total: 0, items: [], counts: { downloaded: 0, notDownloaded: 0, updateAvailable: 0, adult: 0 }, page: { current: 1, total: 0, canPrev: false, canNext: false } },
+  active: new Set(),
+  setFilters: () => undefined,
+  goToPage: () => undefined,
+};
 
 const UPDATE_TEMPLATE = document.createElement('template');
 UPDATE_TEMPLATE.innerHTML = `
@@ -64,7 +67,6 @@ UPDATE_TEMPLATE.innerHTML = `
     }
     .gear {
       flex: none;
-      margin-left: auto;
       width: 24px;
       height: 24px;
       padding: 0;
@@ -89,7 +91,70 @@ UPDATE_TEMPLATE.innerHTML = `
       background: ${ref('bg-panel')};
     }
 
-    /* 筛选条：四个 chip 平级，多选=并集，窄屏自动换行 */
+    /* 顶行右侧的控件槽：翻页等贡献者声明式挂进来，面板本身不认识它们 */
+    .head-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex: 0 1 auto;
+      min-width: 0;
+      margin-left: auto;
+    }
+    /* 翻页控件：‹ ｜ 15 / 32（15 可编辑）｜ › */
+    .page-nav {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      font-size: ${ref('font-size-xs')};
+      color: ${ref('text-muted')};
+    }
+    .page-nav[hidden] { display: none !important; }
+    .page-nav-btn {
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid ${ref('border-strong')};
+      border-radius: 4px;
+      background: transparent;
+      color: ${ref('text')};
+      font: inherit;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .page-nav-btn:hover:not(:disabled) { border-color: ${ref('accent')}; color: ${ref('accent')}; }
+    .page-nav-btn:disabled { opacity: 0.35; cursor: default; }
+    .page-nav-indicator {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      white-space: nowrap;
+    }
+    .page-nav-form {
+      display: inline-flex;
+      margin: 0;
+      padding: 0;
+    }
+    .page-nav-input {
+      width: 30px;
+      height: 20px;
+      padding: 0 2px;
+      border: 1px solid ${ref('border-strong')};
+      border-radius: 4px;
+      background: transparent;
+      color: ${ref('text')};
+      font: inherit;
+      font-size: ${ref('font-size-xs')};
+      text-align: center;
+      -moz-appearance: textfield;
+    }
+    .page-nav-input::-webkit-inner-spin-button,
+    .page-nav-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+    .page-nav-input:focus { outline: 1px solid ${ref('accent')}; }
+
     .filters {
       flex: none;
       display: flex;
@@ -196,6 +261,7 @@ UPDATE_TEMPLATE.innerHTML = `
   <div class="head">
     <span class="badge" id="game"></span>
     <span class="badge" id="count"></span>
+    <div class="head-actions" id="slot-head-actions"></div>
     <button class="gear" id="gear" type="button" aria-label="打开设置" title="设置">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="3" />
@@ -204,12 +270,7 @@ UPDATE_TEMPLATE.innerHTML = `
     </button>
   </div>
   <div class="status" id="status"></div>
-  <div class="filters" id="filters" role="group" aria-label="筛选 mod">
-    <button class="chip" type="button" data-filter="downloaded" aria-pressed="false">已下载<span class="chip-count"></span></button>
-    <button class="chip" type="button" data-filter="notDownloaded" aria-pressed="false">未下载<span class="chip-count"></span></button>
-    <button class="chip" type="button" data-filter="updateAvailable" aria-pressed="false">可更新<span class="chip-count"></span></button>
-    <button class="chip" type="button" data-filter="adult" aria-pressed="false">Adult<span class="chip-count"></span></button>
-  </div>
+  <div class="filters" id="filters" role="group" aria-label="筛选 mod"></div>
   <div class="list" id="list"></div>
   <div class="empty" id="empty" hidden></div>
 `;
@@ -226,6 +287,12 @@ export class ListFilterPanelElement extends HTMLElement {
   #filters: HTMLElement | null = null;
   #list: HTMLElement | null = null;
   #empty: HTMLElement | null = null;
+  /** 四个槽位的宿主节点，挂载时才拿得到 shadow 里的元素 */
+  #slots: Partial<Record<PanelSlot, HTMLElement>> = {};
+  /** 已注册的贡献者及其挂载记录，换页时逐个 dispose */
+  #contributions: Array<{ contribution: PanelSlotContribution; host: HTMLElement }> = [];
+  /** 挂载前先注册的贡献者，等槽位宿主建好再挂 */
+  #pending: PanelSlotContribution[] = [];
   /** 挂载前设置的值先存这里：createElement 之后、append 之前拿不到 shadow 里的节点 */
   #gameName = '';
   /** 当前选中的筛选；点 chip 就地改并持久化 */
@@ -235,7 +302,7 @@ export class ListFilterPanelElement extends HTMLElement {
 
   constructor() {
     super();
-    this.#active = new Set(readJson<ListFilter[]>(FILTER_STORAGE_KEY, DEFAULT_FILTERS));
+    this.#active = new Set(defaultFilters());
   }
 
   connectedCallback(): void {
@@ -248,27 +315,43 @@ export class ListFilterPanelElement extends HTMLElement {
     this.#filters = root.querySelector('#filters');
     this.#list = root.querySelector('#list');
     this.#empty = root.querySelector('#empty');
+    this.#slots = {
+      'head-actions': root.querySelector<HTMLElement>('#slot-head-actions') ?? undefined,
+      status: this.#status ?? undefined,
+      filters: this.#filters ?? undefined,
+      list: this.#list ?? undefined,
+    };
     if (this.#gameName) this.setGame(this.#gameName);
 
-    // 筛选条：点 chip 切换选中态并立即重画
-    this.#filters?.addEventListener('click', (event) => {
-      const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-filter]');
-      if (!button) return;
-      const filter = button.dataset.filter as ListFilter;
-      if (this.#active.has(filter)) this.#active.delete(filter);
-      else this.#active.add(filter);
-      // 落库失败不该影响本次筛选：按钮照样生效
-      writeJson(FILTER_STORAGE_KEY, [...this.#active]);
-      this.#renderChips();
-      this.#renderList();
-    });
-    this.#renderChips();
+    // 齿轮保留为面板自带入口（其它控件都走槽位）
     root.querySelector('#gear')?.addEventListener('click', () => {
       // composed 必须为 true：事件要穿过 shadow 边界给悬浮球那一层处理
       this.dispatchEvent(
         new CustomEvent(eventName('toolbar'), { bubbles: true, composed: true, detail: { tool: 'settings' } }),
       );
     });
+
+    // 挂载在 append 之前注册的贡献者：此时还没有扫描结果，先只 mount，
+    // 等 setResult 到了再统一 update
+    for (const contribution of this.#pending) {
+      const host = this.#slots[contribution.slot];
+      if (!host) continue;
+      contribution.mount(host, this.#context() ?? emptyContext);
+      this.#contributions.push({ contribution, host });
+    }
+    this.#pending = [];
+  }
+
+  /** 面板被换掉时通知所有贡献者清理自己的观察器/定时器 */
+  disconnectedCallback(): void {
+    for (const { contribution } of this.#contributions) contribution.dispose?.();
+    this.#contributions = [];
+    this.#pending = [];
+  }
+
+  /** 挂进文档前恢复上次选中的筛选 */
+  setInitialFilters(active: Set<ListFilter>): void {
+    this.#active = active;
   }
 
   /** 游戏名；列表页可能拿不到，拿不到就留空，不显示占位文本 */
@@ -277,23 +360,55 @@ export class ListFilterPanelElement extends HTMLElement {
     if (this.#game) this.#game.textContent = name;
   }
 
-  /** 卡片数量每变一次就重画：四个 chip 的计数、当前筛选的结果都可能一起变 */
-  setResult(result: ListScanResult): void {
-    this.#result = result;
-    this.#renderChips();
-    this.#renderList();
+  /**
+   * 声明式接入一个控件。
+   *
+   * 挂载前调用的先存队列，connectedCallback 之后立即挂进对应槽位；
+   * 已经挂好的情况下，新注册的贡献者会立刻补一次 mount + update。
+   */
+  registerSlot(contribution: PanelSlotContribution): void {
+    const host = this.#slots[contribution.slot];
+    if (host) {
+      const ctx = this.#context();
+      if (ctx) {
+        contribution.mount(host, ctx);
+        contribution.update?.(ctx, host);
+        this.#contributions.push({ contribution, host });
+      }
+      return;
+    }
+    // 还没连上文档：等 connectedCallback 建好槽位宿主后统一挂载
+    this.#pending.push(contribution);
   }
 
-  /** 更新四个 chip 的选中态与计数 */
-  #renderChips(): void {
-    if (!this.#filters || !this.#result) return;
-    for (const button of this.#filters.querySelectorAll<HTMLButtonElement>('button[data-filter]')) {
-      const filter = button.dataset.filter as ListFilter;
-      const selected = this.#active.has(filter);
-      button.setAttribute('aria-pressed', String(selected));
-      const count = button.querySelector('.chip-count');
-      if (count) count.textContent = String(this.#result.counts[filter]);
-    }
+  /** 当前快照，供所有贡献者共享 */
+  #context(): PanelSlotContext | null {
+    if (!this.#result) return null;
+    return {
+      result: this.#result,
+      active: this.#active,
+      setFilters: (next: Set<ListFilter>) => this.#setFilters(next),
+      goToPage: (page: number) => navigateToPage(page),
+    };
+  }
+
+  #setFilters(next: Set<ListFilter>): void {
+    this.#active = next;
+    this.#render();
+  }
+
+  /** 卡片数量每变一次就重画：状态行、列表与所有槽位贡献者一起更新 */
+  setResult(result: ListScanResult): void {
+    this.#result = result;
+    this.#render();
+  }
+
+  /** 统一重画：面板自带的列表/计数 + 每个槽位贡献者的 update */
+  #render(): void {
+    const ctx = this.#context();
+    if (!ctx) return;
+    this.#renderList();
+    for (const { contribution, host } of this.#contributions) contribution.update?.(ctx, host);
   }
 
   /** 按当前筛选重画列表与状态行 */
@@ -304,10 +419,7 @@ export class ListFilterPanelElement extends HTMLElement {
     const shown = filterItems(result.items, this.#active);
     this.#count.textContent = `${result.total} 个 mod`;
     this.#count.dataset.tone = 'calm';
-    this.#status.textContent =
-      this.#active.size === 0
-        ? `显示全部 ${shown.length} 个 · 点标题在新标签打开`
-        : `显示 ${shown.length}/${result.total} · 点标题在新标签打开`;
+    // 状态行交给 status 槽的贡献者，面板只管列表本体
 
     this.#list.replaceChildren();
     this.#list.hidden = shown.length === 0;

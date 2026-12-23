@@ -26,6 +26,7 @@ Nexus Mods 的下载增强油猴脚本：把文件与图片按「游戏名/Mod�
 | 刷新后接回 | 刷新页面后自动认领 aria2 里在跑的任务，并补记已完成的；详情页与合集页都支持 |
 | 站内跳转接管 | 在 mod 之间切换时不刷新页面也能换面板 |
 | 列表页筛选 | 列表页点悬浮球，按「已下载 / 未下载 / 可更新 / Adult」四个 chip 直接筛选本页 mod，多选取并集；点标题在新标签页打开 |
+| 列表页翻页 | 面板顶行提供 `‹ 当前页 / 总页数 ›`，页码可编辑跳页，翻页带动网页主体一起翻 |
 | 合集页清单与下载 | 合集页点悬浮球，列出合集内每个 mod 的文件与体积；可逐个下，也可「全部下载」整批发起（配了 aria2 就交 aria2） |
 
 ![列表页筛选](https://raw.githubusercontent.com/EIGHTfs/Userscript-nexusmods-downloader/main/docs/images/list-filter-panel.png)

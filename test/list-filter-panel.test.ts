@@ -1,8 +1,10 @@
 // @vitest-environment happy-dom
 import { beforeEach, describe, expect, it } from 'vitest';
 import { tag } from '../src/core/brand';
-import { __resetMemoryStore } from '../src/core/storage';
+import { __resetMemoryStore, readJson } from '../src/core/storage';
 import { ListFilterPanelElement } from '../src/components/list-filter-panel';
+import { defaultFilters, defaultListSlots } from '../src/page/list-slot-contributions';
+import type { ListFilter } from '../src/page/list-updates';
 
 /**
  * 列表页筛选面板。
@@ -47,6 +49,7 @@ const RESULT = {
     },
   ],
   counts: { downloaded: 2, notDownloaded: 1, updateAvailable: 1, adult: 1 },
+  page: { current: 15, total: 32, canPrev: true, canNext: true },
 };
 
 function createPanel(): ListFilterPanelElement {
@@ -54,6 +57,8 @@ function createPanel(): ListFilterPanelElement {
     customElements.define(PANEL_TAG, ListFilterPanelElement);
   }
   const panel = document.createElement(PANEL_TAG) as ListFilterPanelElement;
+  panel.setInitialFilters(new Set(readJson<ListFilter[]>('list-filters', defaultFilters())));
+  for (const contribution of defaultListSlots()) panel.registerSlot(contribution);
   document.body.append(panel);
   panel.setResult(RESULT);
   return panel;

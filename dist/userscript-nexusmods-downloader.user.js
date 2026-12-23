@@ -4605,7 +4605,8 @@
 		return {
 			total: tiles.length,
 			items,
-			counts
+			counts,
+			page: readPageState(root)
 		};
 	}
 	function byUpdatedDescWithUpdateFlag(left, right) {
@@ -4623,10 +4624,75 @@
 			}
 		}));
 	}
+	var PAGE_NAV = "nav[aria-label=\"Pagination navigation\"]";
+	var PAGE_PREV = "button[aria-label=\"Go to previous page\"]";
+	var PAGE_NEXT = "button[aria-label=\"Go to next page\"]";
+	var PAGE_JUMP = "input[aria-label=\"Jump to page\"]";
+	var PAGE_CURRENT = "button[aria-current=\"true\"]";
+	function readPageState(root = document) {
+		const nav = root.querySelector(PAGE_NAV);
+		if (!nav) {
+			const fromUrl = Number.parseInt(new URL(location.href).searchParams.get("page") ?? "", 10);
+			return {
+				current: Number.isFinite(fromUrl) && fromUrl > 0 ? fromUrl : 1,
+				total: 0,
+				canPrev: false,
+				canNext: false
+			};
+		}
+		const max = Number.parseInt(nav.querySelector(PAGE_JUMP)?.getAttribute("max") ?? "", 10);
+		const total = Number.isFinite(max) && max > 0 ? max : 0;
+		const marked = Number.parseInt(nav.querySelector(PAGE_CURRENT)?.textContent ?? "", 10);
+		const fromUrl = Number.parseInt(new URL(location.href).searchParams.get("page") ?? "", 10);
+		const current = Number.isFinite(marked) && marked > 0 ? marked : Number.isFinite(fromUrl) && fromUrl > 0 ? fromUrl : 1;
+		const prev = nav.querySelector(PAGE_PREV);
+		const next = nav.querySelector(PAGE_NEXT);
+		return {
+			current,
+			total,
+			canPrev: prev !== null && !prev.disabled,
+			canNext: next !== null && !next.disabled
+		};
+	}
+	function navigateToPage(target, root = document) {
+		const nav = root.querySelector(PAGE_NAV);
+		if (nav) {
+			const state = readPageState(root);
+			if (target < state.current && target === state.current - 1) {
+				const prev = nav.querySelector(PAGE_PREV);
+				if (prev && !prev.disabled) {
+					prev.click();
+					return true;
+				}
+			}
+			if (target > state.current && target === state.current + 1) {
+				const next = nav.querySelector(PAGE_NEXT);
+				if (next && !next.disabled) {
+					next.click();
+					return true;
+				}
+			}
+			const jump = nav.querySelector(PAGE_JUMP);
+			if (jump) {
+				jump.value = String(target);
+				const form = jump.closest("form");
+				if (form) {
+					form.requestSubmit();
+					return true;
+				}
+			}
+		}
+		const url = new URL(location.href);
+		url.searchParams.set("page", String(target));
+		url.hash = "";
+		location.assign(url.toString());
+		return true;
+	}
 	function signatureOf(result) {
 		const counts = Object.entries(result.counts).map(([key, count]) => `${key}:${count}`).join(",");
 		const ids = result.items.map((item) => `${item.modId}@${item.updatedAt}`).join(",");
-		return `${result.total}|${counts}|${ids}`;
+		const page = result.page;
+		return `${result.total}|${counts}|${ids}|${page.current}/${page.total}`;
 	}
 	function watchModTiles(onChange, options = {}) {
 		const root = options.root ?? document;
@@ -4653,8 +4719,186 @@
 			observer.disconnect();
 		};
 	}
+	var FILTER_LABELS = {
+		downloaded: "已下载",
+		notDownloaded: "未下载",
+		updateAvailable: "可更新",
+		adult: "Adult"
+	};
+	var FILTER_STORAGE_KEY$1 = "list-filters";
 	var DEFAULT_FILTERS = ["updateAvailable"];
-	var FILTER_STORAGE_KEY = "list-filters";
+	var contextByHost = new WeakMap();
+	function createFilterChips() {
+		return {
+			slot: "filters",
+			mount(host, ctx) {
+				contextByHost.set(host, ctx);
+				for (const filter of Object.keys(FILTER_LABELS)) {
+					const button = document.createElement("button");
+					button.type = "button";
+					button.className = "chip";
+					button.dataset.filter = filter;
+					button.setAttribute("aria-pressed", "false");
+					button.append(document.createTextNode(FILTER_LABELS[filter]));
+					const count = document.createElement("span");
+					count.className = "chip-count";
+					button.append(count);
+					button.addEventListener("click", () => {
+						const current = contextByHost.get(host);
+						if (!current) return;
+						const next = new Set(current.active);
+						if (next.has(filter)) next.delete(filter);
+						else next.add(filter);
+						writeJson(FILTER_STORAGE_KEY$1, [...next]);
+						current.setFilters(next);
+					});
+					host.append(button);
+				}
+			},
+			update(ctx, host) {
+				contextByHost.set(host, ctx);
+				for (const button of host.querySelectorAll("button[data-filter]")) {
+					const filter = button.dataset.filter;
+					button.setAttribute("aria-pressed", String(ctx.active.has(filter)));
+					const count = button.querySelector(".chip-count");
+					if (count) count.textContent = String(ctx.result.counts[filter]);
+				}
+			}
+		};
+	}
+	function createStatusLine() {
+		return {
+			slot: "status",
+			mount(host) {
+				host.textContent = "";
+			},
+			update(ctx, host) {
+				const { total, items } = ctx.result;
+				const shown = filterItems(items, ctx.active).length;
+				host.textContent = ctx.active.size === 0 ? `显示全部 ${shown} 个 · 点标题在新标签打开` : `显示 ${shown}/${total} · 点标题在新标签打开`;
+			}
+		};
+	}
+	function createPageNav() {
+		return {
+			slot: "head-actions",
+			mount(host, ctx) {
+				contextByHost.set(host, ctx);
+				const wrap = document.createElement("div");
+				wrap.className = "page-nav";
+				wrap.hidden = true;
+				const prev = document.createElement("button");
+				prev.type = "button";
+				prev.className = "page-nav-btn";
+				prev.dataset.dir = "prev";
+				prev.title = "上一页";
+				prev.setAttribute("aria-label", "上一页");
+				prev.textContent = "‹";
+				prev.addEventListener("click", () => {
+					const current = contextByHost.get(host);
+					if (current) current.goToPage(current.result.page.current - 1);
+				});
+				const indicator = document.createElement("span");
+				indicator.className = "page-nav-indicator";
+				const input = document.createElement("input");
+				input.type = "number";
+				input.className = "page-nav-input";
+				input.min = "1";
+				input.setAttribute("aria-label", "当前页码");
+				const jump = () => {
+					const current = contextByHost.get(host);
+					if (!current) return;
+					const value = Number.parseInt(input.value, 10);
+					if (Number.isFinite(value) && value >= 1 && value <= current.result.page.total) current.goToPage(value);
+					else input.value = String(current.result.page.current);
+				};
+				const form = document.createElement("form");
+				form.className = "page-nav-form";
+				form.addEventListener("submit", (event) => {
+					event.preventDefault();
+					jump();
+					input.blur();
+				});
+				input.addEventListener("change", jump);
+				input.addEventListener("keydown", (event) => {
+					if (event.key === "Enter") {
+						event.preventDefault();
+						jump();
+						input.blur();
+					}
+				});
+				const submitButton = document.createElement("button");
+				submitButton.type = "submit";
+				submitButton.hidden = true;
+				form.append(input, submitButton);
+				const totalLabel = document.createElement("span");
+				totalLabel.className = "page-nav-total";
+				indicator.append(form, document.createTextNode(" / "), totalLabel);
+				const next = document.createElement("button");
+				next.type = "button";
+				next.className = "page-nav-btn";
+				next.dataset.dir = "next";
+				next.title = "下一页";
+				next.setAttribute("aria-label", "下一页");
+				next.textContent = "›";
+				next.addEventListener("click", () => {
+					const current = contextByHost.get(host);
+					if (current) current.goToPage(current.result.page.current + 1);
+				});
+				wrap.append(prev, indicator, next);
+				host.append(wrap);
+			},
+			update(ctx, host) {
+				contextByHost.set(host, ctx);
+				const wrap = host.querySelector(".page-nav");
+				if (!wrap) return;
+				const { current, total, canPrev, canNext } = ctx.result.page;
+				wrap.hidden = total <= 0;
+				const prev = wrap.querySelector("button[data-dir=\"prev\"]");
+				const next = wrap.querySelector("button[data-dir=\"next\"]");
+				const input = wrap.querySelector(".page-nav-input");
+				const totalLabel = wrap.querySelector(".page-nav-total");
+				if (prev) prev.disabled = !canPrev;
+				if (next) next.disabled = !canNext;
+				if (input) {
+					input.max = String(Math.max(1, total));
+					if (document.activeElement !== input) input.value = String(current);
+				}
+				if (totalLabel) totalLabel.textContent = String(total);
+			}
+		};
+	}
+	function defaultListSlots() {
+		return [
+			createStatusLine(),
+			createFilterChips(),
+			createPageNav()
+		];
+	}
+	function defaultFilters() {
+		return [...DEFAULT_FILTERS];
+	}
+	var emptyContext = {
+		result: {
+			total: 0,
+			items: [],
+			counts: {
+				downloaded: 0,
+				notDownloaded: 0,
+				updateAvailable: 0,
+				adult: 0
+			},
+			page: {
+				current: 1,
+				total: 0,
+				canPrev: false,
+				canNext: false
+			}
+		},
+		active: new Set(),
+		setFilters: () => void 0,
+		goToPage: () => void 0
+	};
 	var UPDATE_TEMPLATE = document.createElement("template");
 	UPDATE_TEMPLATE.innerHTML = `
   <style>
@@ -4700,7 +4944,6 @@
     }
     .gear {
       flex: none;
-      margin-left: auto;
       width: 24px;
       height: 24px;
       padding: 0;
@@ -4725,7 +4968,70 @@
       background: ${ref("bg-panel")};
     }
 
-    /* 筛选条：四个 chip 平级，多选=并集，窄屏自动换行 */
+    /* 顶行右侧的控件槽：翻页等贡献者声明式挂进来，面板本身不认识它们 */
+    .head-actions {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex: 0 1 auto;
+      min-width: 0;
+      margin-left: auto;
+    }
+    /* 翻页控件：‹ ｜ 15 / 32（15 可编辑）｜ › */
+    .page-nav {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      font-size: ${ref("font-size-xs")};
+      color: ${ref("text-muted")};
+    }
+    .page-nav[hidden] { display: none !important; }
+    .page-nav-btn {
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid ${ref("border-strong")};
+      border-radius: 4px;
+      background: transparent;
+      color: ${ref("text")};
+      font: inherit;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+    }
+    .page-nav-btn:hover:not(:disabled) { border-color: ${ref("accent")}; color: ${ref("accent")}; }
+    .page-nav-btn:disabled { opacity: 0.35; cursor: default; }
+    .page-nav-indicator {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      white-space: nowrap;
+    }
+    .page-nav-form {
+      display: inline-flex;
+      margin: 0;
+      padding: 0;
+    }
+    .page-nav-input {
+      width: 30px;
+      height: 20px;
+      padding: 0 2px;
+      border: 1px solid ${ref("border-strong")};
+      border-radius: 4px;
+      background: transparent;
+      color: ${ref("text")};
+      font: inherit;
+      font-size: ${ref("font-size-xs")};
+      text-align: center;
+      -moz-appearance: textfield;
+    }
+    .page-nav-input::-webkit-inner-spin-button,
+    .page-nav-input::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+    .page-nav-input:focus { outline: 1px solid ${ref("accent")}; }
+
     .filters {
       flex: none;
       display: flex;
@@ -4832,6 +5138,7 @@
   <div class="head">
     <span class="badge" id="game"></span>
     <span class="badge" id="count"></span>
+    <div class="head-actions" id="slot-head-actions"></div>
     <button class="gear" id="gear" type="button" aria-label="打开设置" title="设置">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="3" />
@@ -4840,12 +5147,7 @@
     </button>
   </div>
   <div class="status" id="status"></div>
-  <div class="filters" id="filters" role="group" aria-label="筛选 mod">
-    <button class="chip" type="button" data-filter="downloaded" aria-pressed="false">已下载<span class="chip-count"></span></button>
-    <button class="chip" type="button" data-filter="notDownloaded" aria-pressed="false">未下载<span class="chip-count"></span></button>
-    <button class="chip" type="button" data-filter="updateAvailable" aria-pressed="false">可更新<span class="chip-count"></span></button>
-    <button class="chip" type="button" data-filter="adult" aria-pressed="false">Adult<span class="chip-count"></span></button>
-  </div>
+  <div class="filters" id="filters" role="group" aria-label="筛选 mod"></div>
   <div class="list" id="list"></div>
   <div class="empty" id="empty" hidden></div>
 `;
@@ -4859,12 +5161,15 @@
 		#filters = null;
 		#list = null;
 		#empty = null;
+		#slots = {};
+		#contributions = [];
+		#pending = [];
 		#gameName = "";
 		#active;
 		#result = null;
 		constructor() {
 			super();
-			this.#active = new Set(readJson(FILTER_STORAGE_KEY, DEFAULT_FILTERS));
+			this.#active = new Set(defaultFilters());
 		}
 		connectedCallback() {
 			if (this.shadowRoot) return;
@@ -4876,18 +5181,13 @@
 			this.#filters = root.querySelector("#filters");
 			this.#list = root.querySelector("#list");
 			this.#empty = root.querySelector("#empty");
+			this.#slots = {
+				"head-actions": root.querySelector("#slot-head-actions") ?? void 0,
+				status: this.#status ?? void 0,
+				filters: this.#filters ?? void 0,
+				list: this.#list ?? void 0
+			};
 			if (this.#gameName) this.setGame(this.#gameName);
-			this.#filters?.addEventListener("click", (event) => {
-				const button = event.target.closest("button[data-filter]");
-				if (!button) return;
-				const filter = button.dataset.filter;
-				if (this.#active.has(filter)) this.#active.delete(filter);
-				else this.#active.add(filter);
-				writeJson(FILTER_STORAGE_KEY, [...this.#active]);
-				this.#renderChips();
-				this.#renderList();
-			});
-			this.#renderChips();
 			root.querySelector("#gear")?.addEventListener("click", () => {
 				this.dispatchEvent(new CustomEvent(eventName("toolbar"), {
 					bubbles: true,
@@ -4895,25 +5195,67 @@
 					detail: { tool: "settings" }
 				}));
 			});
+			for (const contribution of this.#pending) {
+				const host = this.#slots[contribution.slot];
+				if (!host) continue;
+				contribution.mount(host, this.#context() ?? emptyContext);
+				this.#contributions.push({
+					contribution,
+					host
+				});
+			}
+			this.#pending = [];
+		}
+		disconnectedCallback() {
+			for (const { contribution } of this.#contributions) contribution.dispose?.();
+			this.#contributions = [];
+			this.#pending = [];
+		}
+		setInitialFilters(active) {
+			this.#active = active;
 		}
 		setGame(name) {
 			this.#gameName = name;
 			if (this.#game) this.#game.textContent = name;
 		}
+		registerSlot(contribution) {
+			const host = this.#slots[contribution.slot];
+			if (host) {
+				const ctx = this.#context();
+				if (ctx) {
+					contribution.mount(host, ctx);
+					contribution.update?.(ctx, host);
+					this.#contributions.push({
+						contribution,
+						host
+					});
+				}
+				return;
+			}
+			this.#pending.push(contribution);
+		}
+		#context() {
+			if (!this.#result) return null;
+			return {
+				result: this.#result,
+				active: this.#active,
+				setFilters: (next) => this.#setFilters(next),
+				goToPage: (page) => navigateToPage(page)
+			};
+		}
+		#setFilters(next) {
+			this.#active = next;
+			this.#render();
+		}
 		setResult(result) {
 			this.#result = result;
-			this.#renderChips();
-			this.#renderList();
+			this.#render();
 		}
-		#renderChips() {
-			if (!this.#filters || !this.#result) return;
-			for (const button of this.#filters.querySelectorAll("button[data-filter]")) {
-				const filter = button.dataset.filter;
-				const selected = this.#active.has(filter);
-				button.setAttribute("aria-pressed", String(selected));
-				const count = button.querySelector(".chip-count");
-				if (count) count.textContent = String(this.#result.counts[filter]);
-			}
+		#render() {
+			const ctx = this.#context();
+			if (!ctx) return;
+			this.#renderList();
+			for (const { contribution, host } of this.#contributions) contribution.update?.(ctx, host);
 		}
 		#renderList() {
 			const result = this.#result;
@@ -4921,7 +5263,6 @@
 			const shown = filterItems(result.items, this.#active);
 			this.#count.textContent = `${result.total} 个 mod`;
 			this.#count.dataset.tone = "calm";
-			this.#status.textContent = this.#active.size === 0 ? `显示全部 ${shown.length} 个 · 点标题在新标签打开` : `显示 ${shown.length}/${result.total} · 点标题在新标签打开`;
 			this.#list.replaceChildren();
 			this.#list.hidden = shown.length === 0;
 			this.#empty.hidden = shown.length > 0;
@@ -4961,12 +5302,15 @@
 		}
 	};
 	if (!customElements.get(tag("list-filter-panel"))) customElements.define(tag("list-filter-panel"), ListFilterPanelElement);
+	var FILTER_STORAGE_KEY = "list-filters";
 	function gameNameFromTitle(title) {
 		return title.replace(/\s*[-–—]\s*Nexus Mods\s*$/i, "").trim().replace(/\s+Mods$/i, "").trim();
 	}
 	function mountListPanel(container) {
 		const panel = document.createElement(tag("list-filter-panel"));
 		if (!(panel instanceof ListFilterPanelElement)) throw new Error("list-filter-panel 未注册");
+		panel.setInitialFilters(new Set(readJson(FILTER_STORAGE_KEY, defaultFilters())));
+		for (const contribution of defaultListSlots()) panel.registerSlot(contribution);
 		container.append(panel);
 		panel.setGame(gameNameFromTitle(document.title));
 		const stopWatching = watchModTiles((result) => panel.setResult(result));

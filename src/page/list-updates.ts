@@ -58,6 +58,8 @@ export interface ListScanResult {
   /** 页面上所有卡片（筛选在面板层做，这里只负责忠实记录） */
   items: ModTile[];
   counts: Record<ListFilter, number>;
+  /** 站点分页状态，与卡片一起扫出来供翻页贡献者显示 */
+  page: PageState;
 }
 
 function textOf(element: Element | null): string {
@@ -130,7 +132,7 @@ export function scanModTiles(root: ParentNode = document): ListScanResult {
 
   // 有更新的排前面，同状态按更新时间从新到旧；这一顺序与筛选无关
   items.sort(byUpdatedDescWithUpdateFlag);
-  return { total: tiles.length, items, counts };
+  return { total: tiles.length, items, counts, page: readPageState(root) };
 }
 
 /** 有更新的优先，其次按更新时间降序；缺时间的排最后 */
@@ -158,13 +160,120 @@ export function filterItems(items: ModTile[], active: Set<ListFilter>): ModTile[
   );
 }
 
-/** 结果指纹：卡片数量与各维度数量都没变时，调用方不必重画面板 */
+/** 站点分页控件 */
+const PAGE_NAV = 'nav[aria-label="Pagination navigation"]';
+const PAGE_PREV = 'button[aria-label="Go to previous page"]';
+const PAGE_NEXT = 'button[aria-label="Go to next page"]';
+const PAGE_JUMP = 'input[aria-label="Jump to page"]';
+const PAGE_CURRENT = 'button[aria-current="true"]';
+
+export interface PageState {
+  /** 当前页；站点没渲染分页时按 URL 的 ?page= 或 1 算 */
+  current: number;
+  /** 总页数；站点没渲染分页时为 0（面板据此隐藏翻页控件） */
+  total: number;
+  /** 「上一页」按钮是否可用 */
+  canPrev: boolean;
+  /** 「下一页」按钮是否可用 */
+  canNext: boolean;
+}
+
+/**
+ * 读站点自己的分页状态。
+ *
+ * 不自己算总数（结果数 / 每页条数会受服务端约束与筛选影响），
+ * 全读站点已经渲染好的控件：
+ *   - 总页数在 `input[Jump to page]` 的 max 上
+ *   - 当前页在 `aria-current="true"` 上，取不到再退回 URL 的 ?page=
+ *   - 首尾页由 prev/next 按钮的 disabled 决定
+ */
+export function readPageState(root: ParentNode = document): PageState {
+  const nav = root.querySelector(PAGE_NAV);
+  if (!nav) {
+    const fromUrl = Number.parseInt(new URL(location.href).searchParams.get('page') ?? '', 10);
+    return {
+      current: Number.isFinite(fromUrl) && fromUrl > 0 ? fromUrl : 1,
+      total: 0,
+      canPrev: false,
+      canNext: false,
+    };
+  }
+
+  const max = Number.parseInt(nav.querySelector(PAGE_JUMP)?.getAttribute('max') ?? '', 10);
+  const total = Number.isFinite(max) && max > 0 ? max : 0;
+  const marked = Number.parseInt(nav.querySelector(PAGE_CURRENT)?.textContent ?? '', 10);
+  const fromUrl = Number.parseInt(new URL(location.href).searchParams.get('page') ?? '', 10);
+  const current = Number.isFinite(marked) && marked > 0
+    ? marked
+    : Number.isFinite(fromUrl) && fromUrl > 0
+      ? fromUrl
+      : 1;
+  const prev = nav.querySelector<HTMLButtonElement>(PAGE_PREV);
+  const next = nav.querySelector<HTMLButtonElement>(PAGE_NEXT);
+
+  return {
+    current,
+    total,
+    canPrev: prev !== null && !prev.disabled,
+    canNext: next !== null && !next.disabled,
+  };
+}
+
+/**
+ * 让站点翻页。
+ *
+ * 优先直接点站点自己的按钮/提交它的跳页表单 —— 翻页是 React 事件，
+ * 原生 click 能完整走它的数据加载与 URL 更新；我们的观察器随后会重扫新页卡片。
+ * 拿不到控件时退回改 URL 的 ?page=，保证控件不变成死按钮。
+ */
+export function navigateToPage(target: number, root: ParentNode = document): boolean {
+  const nav = root.querySelector(PAGE_NAV);
+  if (nav) {
+    const state = readPageState(root);
+    if (target < state.current && target === state.current - 1) {
+      const prev = nav.querySelector<HTMLButtonElement>(PAGE_PREV);
+      if (prev && !prev.disabled) {
+        prev.click();
+        return true;
+      }
+    }
+    if (target > state.current && target === state.current + 1) {
+      const next = nav.querySelector<HTMLButtonElement>(PAGE_NEXT);
+      if (next && !next.disabled) {
+        next.click();
+        return true;
+      }
+    }
+    const jump = nav.querySelector<HTMLInputElement>(PAGE_JUMP);
+    if (jump) {
+      jump.value = String(target);
+      const form = jump.closest('form');
+      if (form) {
+        // 站点把跳页做成 <form>，submit 才触发 React 的 onSubmit
+        form.requestSubmit();
+        return true;
+      }
+    }
+  }
+
+  const url = new URL(location.href);
+  url.searchParams.set('page', String(target));
+  url.hash = '';
+  location.assign(url.toString());
+  return true;
+}
+
+/**
+ * 扫描结果指纹：卡片数量与各维度数量都没变时，调用方不必重画面板。
+ * 分页状态也进指纹：翻页后即便恰好都是 20 张卡，页码也要跟着更新。
+ */
 export function signatureOf(result: ListScanResult): string {
   const counts = Object.entries(result.counts)
     .map(([key, count]) => `${key}:${count}`)
     .join(',');
   const ids = result.items.map((item) => `${item.modId}@${item.updatedAt}`).join(',');
-  return `${result.total}|${counts}|${ids}`;
+  const page = result.page;
+  return `${result.total}|${counts}|${ids}|${page.current}/${page.total}`;
 }
 
 export interface WatchOptions {
